@@ -3,9 +3,9 @@ use std::net::Ipv4Addr;
 use toml::Value;
 
 pub struct FirmwareConfig {
-    pub wifi_ssid: String,
+    pub wifi_ssid:   String,
     pub wifi_passwd: String,
-    pub server_ip: Ipv4Addr,
+    pub server_ip:   Ipv4Addr,
     pub server_port: u16,
 }
 
@@ -14,9 +14,9 @@ pub fn parse_config(toml_str: &str) -> FirmwareConfig {
     let fw = &doc["firmware"];
 
     FirmwareConfig {
-        wifi_ssid: fw["wifi_ssid"].as_str().unwrap().to_string(),
+        wifi_ssid:   fw["wifi_ssid"].as_str().unwrap().to_string(),
         wifi_passwd: fw["wifi_passwd"].as_str().unwrap().to_string(),
-        server_ip: fw["server_ip"].as_str().unwrap().parse().unwrap(),
+        server_ip:   fw["server_ip"].as_str().unwrap().parse().unwrap(),
         server_port: fw["server_port"].as_integer().unwrap() as u16,
     }
 }

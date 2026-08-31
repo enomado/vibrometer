@@ -31,9 +31,9 @@ use crate::format::format_compact_value;
 #[derive(Clone, Copy, Debug)]
 struct Axis {
     /// Начало видимого диапазона в мировых координатах.
-    world_min: f64,
+    world_min:  f64,
     /// Конец видимого диапазона.
-    world_max: f64,
+    world_max:  f64,
     /// Начало в пикселях.
     screen_min: f32,
     /// Конец в пикселях.
@@ -42,7 +42,12 @@ struct Axis {
 
 impl Axis {
     fn new(world_min: f64, world_max: f64, screen_min: f32, screen_max: f32) -> Self {
-        Self { world_min, world_max, screen_min, screen_max }
+        Self {
+            world_min,
+            world_max,
+            screen_min,
+            screen_max,
+        }
     }
 
     /// Мировая длительность видимого диапазона.
@@ -128,7 +133,7 @@ impl Transform {
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Selection {
     pub(crate) t_from: f64,
-    pub(crate) t_to: f64,
+    pub(crate) t_to:   f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -138,9 +143,9 @@ pub(crate) struct Selection {
 /// Per-lane Y viewport state.
 struct YView {
     /// Центр видимого Y-диапазона (мировые координаты).
-    center: f64,
+    center:       f64,
     /// Полуширина видимого Y-диапазона.
-    half_range: f64,
+    half_range:   f64,
     /// Пользователь вручную менял Y (drag/zoom) — не перезаписывать center из данных.
     user_touched: bool,
 }
@@ -160,15 +165,23 @@ impl YView {
         let old_range = old_max - old_min;
         let new_range = (old_range / factor).max(1e-12);
         // Сохраняем пропорцию: y_center остаётся на том же месте экрана.
-        let ratio = if old_range > 1e-15 { (y_center - old_min) / old_range } else { 0.5 };
+        let ratio = if old_range > 1e-15 {
+            (y_center - old_min) / old_range
+        } else {
+            0.5
+        };
         let new_min = y_center - ratio * new_range;
         self.center = new_min + new_range * 0.5;
         self.half_range = new_range * 0.5;
         self.user_touched = true;
     }
 
-    fn min(&self) -> f64 { self.center - self.half_range }
-    fn max(&self) -> f64 { self.center + self.half_range }
+    fn min(&self) -> f64 {
+        self.center - self.half_range
+    }
+    fn max(&self) -> f64 {
+        self.center + self.half_range
+    }
 
     /// Обновить из данных (auto-fit). Сбрасывает user_touched.
     fn fit(&mut self, data_min: f64, data_max: f64) {
@@ -205,15 +218,15 @@ pub(crate) struct StripChart {
 impl StripChart {
     pub(crate) fn new(t_total: f64) -> Self {
         Self {
-            x_min: 0.0,
-            x_max: t_total,
-            x_total: t_total,
-            auto_follow_x: true,
-            y_views: Vec::new(),
-            selection: None,
-            selecting: false,
-            sel_anchor: 0.0,
-            cursor_t: None,
+            x_min:           0.0,
+            x_max:           t_total,
+            x_total:         t_total,
+            auto_follow_x:   true,
+            y_views:         Vec::new(),
+            selection:       None,
+            selecting:       false,
+            sel_anchor:      0.0,
+            cursor_t:        None,
             locked_cursor_t: None,
         }
     }
@@ -292,7 +305,11 @@ impl StripChart {
     /// Гарантировать что y_views.len() >= n, дополняя из data ranges.
     fn ensure_y_views(&mut self, n: usize) {
         while self.y_views.len() < n {
-            self.y_views.push(YView { center: 0.0, half_range: 1.0, user_touched: false });
+            self.y_views.push(YView {
+                center:       0.0,
+                half_range:   1.0,
+                user_touched: false,
+            });
         }
     }
 
@@ -312,12 +329,12 @@ impl StripChart {
 
 /// Данные одного lane для отрисовки.
 pub(crate) struct LaneData<'a> {
-    pub(crate) label: &'a str,
-    pub(crate) color: Color32,
+    pub(crate) label:      &'a str,
+    pub(crate) color:      Color32,
     /// Y-диапазон данных (min, max). Используется для auto-fit.
-    pub(crate) y_range: Option<(f64, f64)>,
+    pub(crate) y_range:    Option<(f64, f64)>,
     /// Отрисовка содержимого lane.
-    pub(crate) draw: Box<dyn FnOnce(&LanePainter) + 'a>,
+    pub(crate) draw:       Box<dyn FnOnce(&LanePainter) + 'a>,
     /// Индекс в y_views[] (стабильный, не зависит от фильтрации видимых lane'ов).
     pub(crate) y_view_idx: usize,
 }
@@ -325,8 +342,8 @@ pub(crate) struct LaneData<'a> {
 /// Контекст для рисования внутри одного lane.
 pub(crate) struct LanePainter<'a> {
     pub(crate) painter: &'a egui::Painter,
-    pub(crate) rect: Rect,
-    pub(crate) tr: Transform,
+    pub(crate) rect:    Rect,
+    pub(crate) tr:      Transform,
 }
 
 impl<'a> LanePainter<'a> {
@@ -349,12 +366,8 @@ impl<'a> LanePainter<'a> {
         let t_lo = self.tr.x.world_min;
         let t_hi = self.tr.x.world_max;
 
-        let start = points
-            .partition_point(|p| p.0 < t_lo)
-            .saturating_sub(1);
-        let end = points
-            .partition_point(|p| p.0 <= t_hi)
-            .min(points.len());
+        let start = points.partition_point(|p| p.0 < t_lo).saturating_sub(1);
+        let end = points.partition_point(|p| p.0 <= t_hi).min(points.len());
 
         if start >= end {
             return;
@@ -376,8 +389,12 @@ impl<'a> LanePainter<'a> {
             let mut t_last = t_first;
             let mut y_last = chunk[0].1;
             for &(t, y) in chunk {
-                if y < y_min { y_min = y; }
-                if y > y_max { y_max = y; }
+                if y < y_min {
+                    y_min = y;
+                }
+                if y > y_max {
+                    y_max = y;
+                }
                 t_last = t;
                 y_last = y;
             }
@@ -525,14 +542,12 @@ const SELECTION_COLOR: Color32 = Color32::from_rgba_premultiplied(20, 40, 80, 9)
 const SELECTION_BORDER: Color32 = Color32::from_rgba_premultiplied(35, 65, 128, 50);
 const AXIS_COLOR: Color32 = Color32::from_rgb(120, 120, 130);
 
-pub(crate) fn show_strip_chart(
-    ui: &mut egui::Ui,
-    chart: &mut StripChart,
-    lanes: Vec<LaneData<'_>>,
-) -> Rect {
+pub(crate) fn show_strip_chart(ui: &mut egui::Ui, chart: &mut StripChart, lanes: Vec<LaneData<'_>>) -> Rect {
     let n_lanes = lanes.len().max(1);
     let available = ui.available_size();
-    let total_height = available.y.max(LANE_MIN_HEIGHT * n_lanes as f32 + TIME_AXIS_HEIGHT);
+    let total_height = available
+        .y
+        .max(LANE_MIN_HEIGHT * n_lanes as f32 + TIME_AXIS_HEIGHT);
     let lane_height = (total_height - TIME_AXIS_HEIGHT) / n_lanes as f32;
 
     let (response, painter) =
@@ -578,7 +593,10 @@ pub(crate) fn show_strip_chart(
         // Разделитель.
         if i > 0 {
             painter.line_segment(
-                [Pos2::new(full_rect.left(), lane_rect.top()), Pos2::new(full_rect.right(), lane_rect.top())],
+                [
+                    Pos2::new(full_rect.left(), lane_rect.top()),
+                    Pos2::new(full_rect.right(), lane_rect.top()),
+                ],
                 Stroke::new(1.0, GRID_COLOR),
             );
         }
@@ -634,11 +652,17 @@ pub(crate) fn show_strip_chart(
             let sel_rect = Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), lane_rect.y_range());
             clipped.rect_filled(sel_rect, CornerRadius::ZERO, SELECTION_COLOR);
             clipped.line_segment(
-                [Pos2::new(x0.min(x1), lane_rect.top()), Pos2::new(x0.min(x1), lane_rect.bottom())],
+                [
+                    Pos2::new(x0.min(x1), lane_rect.top()),
+                    Pos2::new(x0.min(x1), lane_rect.bottom()),
+                ],
                 Stroke::new(1.0, SELECTION_BORDER),
             );
             clipped.line_segment(
-                [Pos2::new(x0.max(x1), lane_rect.top()), Pos2::new(x0.max(x1), lane_rect.bottom())],
+                [
+                    Pos2::new(x0.max(x1), lane_rect.top()),
+                    Pos2::new(x0.max(x1), lane_rect.bottom()),
+                ],
                 Stroke::new(1.0, SELECTION_BORDER),
             );
         }
@@ -702,10 +726,12 @@ fn handle_input(
     // Одинарный правый клик по графику переключает фиксацию вертикального курсора:
     // если курсор не зафиксирован — фиксируем в точке клика,
     // если уже зафиксирован — снимаем фиксацию повторным кликом.
-    if response.clicked_by(PointerButton::Secondary)
-        && !response.double_clicked_by(PointerButton::Secondary)
+    if response.clicked_by(PointerButton::Secondary) && !response.double_clicked_by(PointerButton::Secondary)
     {
-        if let Some(pos) = response.interact_pointer_pos().filter(|p| chart_rect.contains(*p)) {
+        if let Some(pos) = response
+            .interact_pointer_pos()
+            .filter(|p| chart_rect.contains(*p))
+        {
             chart.locked_cursor_t = if chart.locked_cursor_t.is_some() {
                 None
             } else {
@@ -754,9 +780,7 @@ fn handle_input(
                 chart.sel_anchor = x_axis.to_world(start_x);
             }
             let x_axis = chart.x_axis(chart_rect);
-            let current_x = pointer_pos
-                .map(|p| p.x)
-                .unwrap_or(chart_rect.center().x);
+            let current_x = pointer_pos.map(|p| p.x).unwrap_or(chart_rect.center().x);
             let t_now = x_axis.to_world(current_x);
             let (a, b) = if chart.sel_anchor < t_now {
                 (chart.sel_anchor, t_now)
@@ -821,7 +845,10 @@ fn draw_time_axis(painter: &egui::Painter, chart_rect: Rect, x_axis: &Axis) {
     let axis_top = chart_rect.bottom();
 
     painter.line_segment(
-        [Pos2::new(chart_rect.left(), axis_top), Pos2::new(chart_rect.right(), axis_top)],
+        [
+            Pos2::new(chart_rect.left(), axis_top),
+            Pos2::new(chart_rect.right(), axis_top),
+        ],
         Stroke::new(1.0, AXIS_COLOR),
     );
 
@@ -961,7 +988,11 @@ mod tests {
 
     #[test]
     fn y_view_zoom() {
-        let mut yv = YView { center: 100.0, half_range: 50.0, user_touched: false };
+        let mut yv = YView {
+            center:       100.0,
+            half_range:   50.0,
+            user_touched: false,
+        };
         // Zoom in ×2 вокруг центра — half_range уменьшается вдвое.
         yv.zoom(2.0, 100.0);
         assert!((yv.half_range - 25.0).abs() < 1e-9);

@@ -6,7 +6,6 @@ mod strip;
 mod tcp;
 mod ui_polar;
 
-
 use std::sync::{
     Arc,
     Mutex,
@@ -29,16 +28,16 @@ use vibro_protocol::{
 };
 use vibro_types::SampleRateHz;
 
+use crate::analysis::{
+    order_track,
+    smooth_order_points,
+};
 use crate::recording::{
     ConnStatus,
     RecordMode,
     Shared,
     finish_recording,
     load_all_recordings,
-};
-use crate::analysis::{
-    order_track,
-    smooth_order_points,
 };
 use crate::strip::{
     LaneData,
@@ -80,8 +79,8 @@ use crate::recording::SYSTIMER_HZ;
 /// Один оборот: начало, конец (секунды), мгновенная RPM.
 struct TachoStep {
     t_start: f64,
-    t_end: f64,
-    rpm: f64,
+    t_end:   f64,
+    rpm:     f64,
 }
 
 /// Конвертировать абсолютные kp_ticks в позиции на timeline (секунды от начала данных).
@@ -109,7 +108,7 @@ fn cursor_rotor_phase(cursor_t: f64, kp_ticks: &[u64], start_tick: u64) -> Optio
         return None;
     }
     let t_before = kp_ticks[idx_after - 1];
-    let t_after  = kp_ticks[idx_after];
+    let t_after = kp_ticks[idx_after];
     let period = (t_after - t_before) as f64;
     if period < 1.0 {
         return None;
@@ -204,63 +203,69 @@ impl ViewData {
 /// Сохраняется между сессиями через eframe::Storage.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SectionState {
-    record:  bool,
-    adc:     bool,
-    chart:   bool,
-    phase:   bool,
-    polar:   bool,
+    record: bool,
+    adc:    bool,
+    chart:  bool,
+    phase:  bool,
+    polar:  bool,
 }
 
 impl Default for SectionState {
     fn default() -> Self {
-        Self { record: true, adc: true, chart: true, phase: true, polar: true }
+        Self {
+            record: true,
+            adc:    true,
+            chart:  true,
+            phase:  true,
+            polar:  true,
+        }
     }
 }
 
 struct VibroApp {
-    shared:        Arc<Mutex<Shared>>,
-    pga_idx:       usize,
-    data_rate_idx: usize,
+    shared:              Arc<Mutex<Shared>>,
+    pga_idx:             usize,
+    data_rate_idx:       usize,
     /// Strip chart для записи. None если нет данных.
-    chart:         StripChart,
+    chart:               StripChart,
     /// Какую запись смотрим (None = live/текущая).
-    view_recording: Option<usize>,
+    view_recording:      Option<usize>,
     /// PLL smoothing (обороты). Больше → глаже RPM.
-    pll_smoothing: f64,
+    pll_smoothing:       f64,
     /// Whittaker lambda для spline-сглаживания.
-    spline_lambda: f64,
+    spline_lambda:       f64,
     /// true = Whittaker spline, false = PLL.
-    use_spline: bool,
+    use_spline:          bool,
     /// Усреднение 1x-вектора: количество оборотов скользящего среднего.
-    smooth_1x: usize,
+    smooth_1x:           usize,
     /// Зеркалирование polar plot (отражение по оси X).
-    polar_mirror: bool,
+    polar_mirror:        bool,
     /// Инверсия CH0 (отладка полярности датчика).
-    invert_ch0: bool,
+    invert_ch0:          bool,
     /// Velocity transducer: зеркало фазы + 90° (velocity опережает displacement на π/2).
-    velocity_sensor: bool,
-    balance_mass_g: f64,
-    balance_radius_mm: f64,
+    velocity_sensor:     bool,
+    balance_mass_g:      f64,
+    balance_radius_mm:   f64,
     /// Видимость lane'ов: [Tacho, CH0, 1xA, 1xΦ, 2xA, 2xΦ].
-    lane_visible: [bool; 6],
+    lane_visible:        [bool; 6],
     /// Collapse-стейт секций side panel (сохраняется между сессиями).
-    sections: SectionState,
+    sections:            SectionState,
     /// Комментарии к записям: filename → comment text.
     /// Хранятся в recordings/comments.json, загружаются при старте.
-    rec_comments: std::collections::HashMap<String, String>,
+    rec_comments:        std::collections::HashMap<String, String>,
     /// Буфер редактирования комментария для текущей выбранной записи.
     /// Синхронизируется с rec_comments при смене выбора.
-    editing_comment: String,
+    editing_comment:     String,
     /// Кеш списка записей: (имя без .parquet, filename).
     /// Пересчитывается только когда длина recordings изменилась.
-    rec_list_cache: Vec<(String, String)>,
+    rec_list_cache:      Vec<(String, String)>,
     /// Длина recordings на момент последнего пересчёта кеша.
     rec_list_cached_len: usize,
     /// Кеш средних 1x-векторов по selection-области: recording idx → VibroVector.
     /// Заполняется при просмотре записи (если есть selection и order_points).
-    rec_mean_1x: std::collections::HashMap<usize, vibro_analysis::math::complex::VibroVector>,
+    rec_mean_1x:         std::collections::HashMap<usize, vibro_analysis::math::complex::VibroVector>,
     /// Длина recordings на предыдущем кадре — для детекции завершения записи.
-    prev_rec_count: usize,
+    prev_rec_count:      usize,
 }
 
 impl VibroApp {
@@ -269,7 +274,11 @@ impl VibroApp {
 
         // Загрузить ранее сохранённые записи с диска.
         let loaded = load_all_recordings();
-        let last_idx = if loaded.is_empty() { None } else { Some(loaded.len() - 1) };
+        let last_idx = if loaded.is_empty() {
+            None
+        } else {
+            Some(loaded.len() - 1)
+        };
         shared.lock().unwrap().recordings = loaded;
 
         // Начальные желаемые настройки ADC — TCP-поток отправит их firmware при коннекте.
@@ -284,7 +293,8 @@ impl VibroApp {
         std::thread::spawn(move || tcp_listener_thread(shared_clone, ctx));
 
         // Загрузить SectionState из eframe persistent storage.
-        let sections = cc.storage
+        let sections = cc
+            .storage
             .and_then(|s| s.get_string("section_state"))
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
@@ -297,9 +307,9 @@ impl VibroApp {
         let editing_comment = last_idx
             .and_then(|i| {
                 let sh = shared.lock().unwrap();
-                sh.recordings.get(i).map(|r| {
-                    rec_comments.get(&r.filename).cloned().unwrap_or_default()
-                })
+                sh.recordings
+                    .get(i)
+                    .map(|r| rec_comments.get(&r.filename).cloned().unwrap_or_default())
             })
             .unwrap_or_default();
 
@@ -410,10 +420,10 @@ impl VibroApp {
             Some(idx) => {
                 let rec = sh.recordings.get(idx)?;
                 Some(ViewData {
-                    samples: rec.samples.clone(),
+                    samples:     rec.samples.clone(),
                     sample_rate: rec.sample_rate,
-                    pga: rec.pga,
-                    kp_ticks: rec.kp_ticks.clone(),
+                    pga:         rec.pga,
+                    kp_ticks:    rec.kp_ticks.clone(),
                 })
             }
         }
@@ -430,8 +440,8 @@ impl VibroApp {
             spline_to_pll(&spline)
         } else {
             let pll_params = PllParams {
-                smoothing: self.pll_smoothing,
-                damping: 0.707,
+                smoothing:   self.pll_smoothing,
+                damping:     0.707,
                 systimer_hz: SYSTIMER_HZ,
             };
             run_pll(kp_ticks, &pll_params)
@@ -508,8 +518,13 @@ impl eframe::App for VibroApp {
             .filter(|vd| !vd.samples.is_empty() && pll_points.len() >= 2)
             .map(|vd| {
                 let raw = order_track(
-                    &vd.samples, &pll_points, vd.start_tick(), SYSTIMER_HZ,
-                    vd.pga, self.invert_ch0, self.velocity_sensor,
+                    &vd.samples,
+                    &pll_points,
+                    vd.start_tick(),
+                    SYSTIMER_HZ,
+                    vd.pga,
+                    self.invert_ch0,
+                    self.velocity_sensor,
                 );
                 smooth_order_points(raw, self.smooth_1x)
             })
@@ -967,7 +982,6 @@ impl eframe::App for VibroApp {
                 Vec::new()
             };
 
-
             let (rpm_min, rpm_max) = {
                 // Y-range из всех источников RPM через квантили —
                 // выбрасываем пики (артефакты при старте/стопе вала).
@@ -984,7 +998,9 @@ impl eframe::App for VibroApp {
                     rpms.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
                     // 2-й и 98-й перцентили: обрезаем хвосты с артефактами.
                     let lo_idx = (rpms.len() as f64 * 0.02) as usize;
-                    let hi_idx = ((rpms.len() as f64 * 0.98) as usize).max(lo_idx + 1).min(rpms.len() - 1);
+                    let hi_idx = ((rpms.len() as f64 * 0.98) as usize)
+                        .max(lo_idx + 1)
+                        .min(rpms.len() - 1);
                     let lo = rpms[lo_idx];
                     let hi = rpms[hi_idx];
                     let margin = (hi - lo).max(10.0) * 0.1;
@@ -1021,10 +1037,7 @@ impl eframe::App for VibroApp {
             };
 
             // Данные для step_line: (t_start, t_end, rpm).
-            let step_data: Vec<(f64, f64, f64)> = steps
-                .iter()
-                .map(|s| (s.t_start, s.t_end, s.rpm))
-                .collect();
+            let step_data: Vec<(f64, f64, f64)> = steps.iter().map(|s| (s.t_start, s.t_end, s.rpm)).collect();
 
             // Waveform ch0 (нормализован на PGA → LSB при PGA=1).
             let pga_f = vd.pga as f64;
@@ -1036,10 +1049,12 @@ impl eframe::App for VibroApp {
             let start_tick_f = vd.start_tick() as f64;
             let wave_ch0: Vec<(f64, f64)> = samples
                 .iter()
-                .map(|s| (
-                    (s.tick as f64 - start_tick_f) / SYSTIMER_HZ,
-                    ch0_sign * s.ch0.as_f64() / pga_f,
-                ))
+                .map(|s| {
+                    (
+                        (s.tick as f64 - start_tick_f) / SYSTIMER_HZ,
+                        ch0_sign * s.ch0.as_f64() / pga_f,
+                    )
+                })
                 .collect();
 
             let (ch0_min, ch0_max) = if wave_ch0.is_empty() {
@@ -1048,8 +1063,12 @@ impl eframe::App for VibroApp {
                 let mut lo = f64::MAX;
                 let mut hi = f64::MIN;
                 for &(_, y) in &wave_ch0 {
-                    if y < lo { lo = y; }
-                    if y > hi { hi = y; }
+                    if y < lo {
+                        lo = y;
+                    }
+                    if y > hi {
+                        hi = y;
+                    }
                 }
                 let margin = (hi - lo).max(1.0) * 0.05;
                 (lo - margin, hi + margin)
@@ -1080,7 +1099,9 @@ impl eframe::App for VibroApp {
             } else {
                 let mut hi = f64::MIN;
                 for &(_, y) in &amp_line {
-                    if y > hi { hi = y; }
+                    if y > hi {
+                        hi = y;
+                    }
                 }
                 let margin = hi.max(1.0) * 0.05;
                 (0.0, hi + margin)
@@ -1090,7 +1111,9 @@ impl eframe::App for VibroApp {
             } else {
                 let mut hi = f64::MIN;
                 for &(_, y) in &amp_2x_line {
-                    if y > hi { hi = y; }
+                    if y > hi {
+                        hi = y;
+                    }
                 }
                 let margin = hi.max(1.0) * 0.05;
                 (0.0, hi + margin)
@@ -1116,11 +1139,11 @@ impl eframe::App for VibroApp {
 
             let lanes = vec![
                 LaneData {
-                    label: "Tacho",
-                    color: rpm_color,
-                    y_range: Some((rpm_min, rpm_max)),
+                    label:      "Tacho",
+                    color:      rpm_color,
+                    y_range:    Some((rpm_min, rpm_max)),
                     y_view_idx: 0,
-                    draw: Box::new(move |lp| {
+                    draw:       Box::new(move |lp| {
                         // KP flag/event Y позиции: нижние 10% экрана lane (привязка к пикселям).
                         let kp_y_lo = lp.screen_frac_to_y(0.0);
                         let kp_y_hi = lp.screen_frac_to_y(0.10);
@@ -1128,9 +1151,7 @@ impl eframe::App for VibroApp {
                         // KP flag level — прямоугольники (ширина метки на валу).
                         let kp_flag_steps: Vec<(f64, f64, f64)> = kp_flag_levels
                             .iter()
-                            .map(|&(t0, t1, lvl)| {
-                                (t0, t1, if lvl == 0 { kp_y_lo } else { kp_y_hi })
-                            })
+                            .map(|&(t0, t1, lvl)| (t0, t1, if lvl == 0 { kp_y_lo } else { kp_y_hi }))
                             .collect();
                         lp.step_line(&kp_flag_steps, flag_color, 0.5);
                         // KP events — сырые фронты.
@@ -1151,53 +1172,53 @@ impl eframe::App for VibroApp {
                     }),
                 },
                 LaneData {
-                    label: "CH0",
-                    color: ch0_color,
-                    y_range: Some((ch0_min, ch0_max)),
+                    label:      "CH0",
+                    color:      ch0_color,
+                    y_range:    Some((ch0_min, ch0_max)),
                     y_view_idx: 1,
-                    draw: Box::new(move |lp| {
+                    draw:       Box::new(move |lp| {
                         lp.line(&wave_ch0, ch0_color, 1.0);
                     }),
                 },
                 LaneData {
-                    label: "1x A",
-                    color: amp_color,
-                    y_range: Some((amp_min, amp_max)),
+                    label:      "1x A",
+                    color:      amp_color,
+                    y_range:    Some((amp_min, amp_max)),
                     y_view_idx: 2,
-                    draw: Box::new(move |lp| {
+                    draw:       Box::new(move |lp| {
                         let zero_color = egui::Color32::from_rgb(60, 60, 65);
                         lp.hline(0.0, zero_color, 0.5);
                         lp.line(&amp_line, amp_color, 1.5);
                     }),
                 },
                 LaneData {
-                    label: "1x Φ",
-                    color: phase_color,
-                    y_range: Some((phase_min, phase_max)),
+                    label:      "1x Φ",
+                    color:      phase_color,
+                    y_range:    Some((phase_min, phase_max)),
                     y_view_idx: 3,
-                    draw: Box::new(move |lp| {
+                    draw:       Box::new(move |lp| {
                         let zero_color = egui::Color32::from_rgb(60, 60, 65);
                         lp.hline(0.0, zero_color, 0.5);
                         lp.line(&phase_line, phase_color, 1.5);
                     }),
                 },
                 LaneData {
-                    label: "2x A",
-                    color: amp_2x_color,
-                    y_range: Some((amp_2x_min, amp_2x_max)),
+                    label:      "2x A",
+                    color:      amp_2x_color,
+                    y_range:    Some((amp_2x_min, amp_2x_max)),
                     y_view_idx: 4,
-                    draw: Box::new(move |lp| {
+                    draw:       Box::new(move |lp| {
                         let zero_color = egui::Color32::from_rgb(60, 60, 65);
                         lp.hline(0.0, zero_color, 0.5);
                         lp.line(&amp_2x_line, amp_2x_color, 1.5);
                     }),
                 },
                 LaneData {
-                    label: "2x Φ",
-                    color: phase_2x_color,
-                    y_range: Some((phase_min, phase_max)),
+                    label:      "2x Φ",
+                    color:      phase_2x_color,
+                    y_range:    Some((phase_min, phase_max)),
                     y_view_idx: 5,
-                    draw: Box::new(move |lp| {
+                    draw:       Box::new(move |lp| {
                         let zero_color = egui::Color32::from_rgb(60, 60, 65);
                         lp.hline(0.0, zero_color, 0.5);
                         lp.line(&phase_2x_line, phase_2x_color, 1.5);
@@ -1244,7 +1265,6 @@ fn save_comments(comments: &std::collections::HashMap<String, String>) {
     let json = serde_json::to_string_pretty(comments).unwrap();
     std::fs::write(&path, json).unwrap();
 }
-
 
 // ---------------------------------------------------------------------------
 // Phase → color mapping
@@ -1301,10 +1321,10 @@ mod tests {
 
     fn sample(ch0: i32, ch1: i32, keyphasor: bool) -> Sample {
         Sample {
-            ch0: AdcCount(ch0),
-            ch1: AdcCount(ch1),
+            ch0:   AdcCount(ch0),
+            ch1:   AdcCount(ch1),
             flags: if keyphasor { Sample::KEYPHASOR_FLAG } else { 0 },
-            tick: 0,
+            tick:  0,
         }
     }
 

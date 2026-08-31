@@ -16,21 +16,34 @@
 ///   т.к. ISR non-reentrant и async не может прервать ISR Priority2).
 /// - ISR сам вызывает `critical_section::with` — на single-core RISC-V
 ///   повторное отключение прерываний из ISR — безопасный no-op.
-
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{
+    AtomicU16,
+    Ordering,
+};
 
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use esp_hal::gpio::{Event, Input, Output};
+use esp_hal::gpio::{
+    Event,
+    Input,
+    Output,
+};
 use esp_hal::ram;
 use esp_hal::spi::master::SpiDma;
 use esp_hal::timer::systimer::SystemTimer;
 use heapless::spsc::Producer;
-use vibro_protocol::{KpEvent, Sample};
+use vibro_protocol::{
+    KpEvent,
+    Sample,
+};
 use vibro_types::AdcCount;
 
-use crate::ads1256::{CMD_RDATA, decode_i24, delay_us};
+use crate::ads1256::{
+    CMD_RDATA,
+    decode_i24,
+    delay_us,
+};
 use crate::stream::KP_LEVEL;
 
 // ---------------------------------------------------------------------------
@@ -47,8 +60,7 @@ struct IsrState {
     kp_producer: Producer<'static, KpEvent>,
 }
 
-static ISR_STATE: Mutex<CriticalSectionRawMutex, RefCell<Option<IsrState>>> =
-    Mutex::new(RefCell::new(None));
+static ISR_STATE: Mutex<CriticalSectionRawMutex, RefCell<Option<IsrState>>> = Mutex::new(RefCell::new(None));
 
 /// Счётчик вызовов ISR — для диагностики потерь.
 pub static ISR_COUNT: AtomicU16 = AtomicU16::new(0);
@@ -84,7 +96,7 @@ fn drdy_isr() {
         };
 
         let drdy_fired = st.drdy.is_interrupt_set();
-        let kp_fired   = st.kp_pin.is_interrupt_set();
+        let kp_fired = st.kp_pin.is_interrupt_set();
 
         if !drdy_fired && !kp_fired {
             return;
@@ -122,10 +134,16 @@ fn drdy_isr() {
                 tick,
             };
 
-            ISR_COUNT.store(ISR_COUNT.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+            ISR_COUNT.store(
+                ISR_COUNT.load(Ordering::Relaxed).wrapping_add(1),
+                Ordering::Relaxed,
+            );
 
             if st.tx.enqueue(sample).is_err() {
-                ISR_DROP_COUNT.store(ISR_DROP_COUNT.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+                ISR_DROP_COUNT.store(
+                    ISR_DROP_COUNT.load(Ordering::Relaxed).wrapping_add(1),
+                    Ordering::Relaxed,
+                );
             }
         }
 
@@ -137,9 +155,15 @@ fn drdy_isr() {
             KP_LEVEL.store(level, Ordering::Relaxed);
             if level {
                 // Rising edge — точный тик keyphasor.
-                KP_COUNT.store(KP_COUNT.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+                KP_COUNT.store(
+                    KP_COUNT.load(Ordering::Relaxed).wrapping_add(1),
+                    Ordering::Relaxed,
+                );
                 if st.kp_producer.enqueue(KpEvent { tick }).is_err() {
-                    KP_DROP_COUNT.store(KP_DROP_COUNT.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+                    KP_DROP_COUNT.store(
+                        KP_DROP_COUNT.load(Ordering::Relaxed).wrapping_add(1),
+                        Ordering::Relaxed,
+                    );
                 }
             }
         }
@@ -153,13 +177,13 @@ fn drdy_isr() {
 /// Передать периферию в ISR и включить прерывания DRDY и keyphasor.
 /// Вызывать один раз из main после init ADS1256.
 pub fn start(
-    spi:         SpiDma<'static, esp_hal::Blocking>,
-    cs_pin:      Output<'static>,
-    drdy:        Input<'static>,
-    tx:          Producer<'static, Sample>,
-    kp_pin:      Input<'static>,
+    spi: SpiDma<'static, esp_hal::Blocking>,
+    cs_pin: Output<'static>,
+    drdy: Input<'static>,
+    tx: Producer<'static, Sample>,
+    kp_pin: Input<'static>,
     kp_producer: Producer<'static, KpEvent>,
-    io:          &mut esp_hal::gpio::Io<'_>,
+    io: &mut esp_hal::gpio::Io<'_>,
 ) {
     io.set_interrupt_handler(drdy_isr);
 
@@ -167,7 +191,14 @@ pub fn start(
     // Обратный порядок (listen до state) → livelock: ISR на Priority2 при state=None не чистит
     // pending bit, re-triggers бесконечно, Priority1 код не может записать state.
     critical_section::with(|cs| {
-        *ISR_STATE.borrow(cs).borrow_mut() = Some(IsrState { spi, cs_pin, drdy, tx, kp_pin, kp_producer });
+        *ISR_STATE.borrow(cs).borrow_mut() = Some(IsrState {
+            spi,
+            cs_pin,
+            drdy,
+            tx,
+            kp_pin,
+            kp_producer,
+        });
     });
 
     // listen() после записи state — ISR сразу корректно обработает edge.
@@ -204,16 +235,16 @@ pub fn take_peripherals() -> (
 
 /// Вернуть периферию в ISR после reconfig и снова включить прерывания.
 pub fn give_back(
-    spi:         SpiDma<'static, esp_hal::Blocking>,
-    cs_pin:      Output<'static>,
-    drdy:        Input<'static>,
-    tx:          Producer<'static, Sample>,
-    kp_pin:      Input<'static>,
+    spi: SpiDma<'static, esp_hal::Blocking>,
+    cs_pin: Output<'static>,
+    drdy: Input<'static>,
+    tx: Producer<'static, Sample>,
+    kp_pin: Input<'static>,
     kp_producer: Producer<'static, KpEvent>,
 ) {
-    let mut spi    = spi;
+    let mut spi = spi;
     let mut cs_pin = cs_pin;
-    let mut drdy   = drdy;
+    let mut drdy = drdy;
     let mut kp_pin = kp_pin;
 
     // Если во время reconfig/skip DRDY уже успел упасть в LOW, то одного
@@ -240,7 +271,14 @@ pub fn give_back(
     kp_pin.clear_interrupt();
 
     critical_section::with(|cs| {
-        *ISR_STATE.borrow(cs).borrow_mut() = Some(IsrState { spi, cs_pin, drdy, tx, kp_pin, kp_producer });
+        *ISR_STATE.borrow(cs).borrow_mut() = Some(IsrState {
+            spi,
+            cs_pin,
+            drdy,
+            tx,
+            kp_pin,
+            kp_producer,
+        });
     });
 
     // listen() включает прерывания — ISR теперь гарантированно видит state = Some.

@@ -1,4 +1,8 @@
-use std::{env, fs, path::PathBuf};
+use std::path::PathBuf;
+use std::{
+    env,
+    fs,
+};
 
 mod build_helpers;
 
@@ -11,11 +15,13 @@ fn main() {
 
     let toml_str = match fs::read_to_string("config.toml") {
         Ok(s) => s,
-        Err(e) => panic!(
-            "не могу прочитать firmware/config.toml ({e}).\n\
+        Err(e) => {
+            panic!(
+                "не могу прочитать firmware/config.toml ({e}).\n\
              Скопируйте шаблон и впишите свои параметры:\n\
              \n    cp config.toml.template config.toml\n"
-        ),
+            )
+        }
     };
     let fw = build_helpers::parse_config(&toml_str);
     let ip_lit = build_helpers::ipv4_literal(fw.server_ip);

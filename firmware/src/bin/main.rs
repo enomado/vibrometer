@@ -1,44 +1,70 @@
 #![no_std]
 #![no_main]
 
+use embassy_executor::Spawner;
+use embassy_net::StackResources;
+use embassy_time::{
+    Duration,
+    Timer,
+};
+use esp_alloc as _;
+use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
-use esp_hal::{dma_rx_buffer, dma_tx_buffer};
-use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
-use esp_hal::interrupt::software::SoftwareInterruptControl;
+use esp_hal::gpio::{
+    Input,
+    InputConfig,
+    Level,
+    Output,
+    OutputConfig,
+    Pull,
+};
 use esp_hal::rng::Rng;
-use esp_hal::spi::{
-    Mode,
-    master::{Config as SpiConfig, Spi},
+use esp_hal::spi::Mode;
+use esp_hal::spi::master::{
+    Config as SpiConfig,
+    Spi,
 };
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
-
-use embassy_executor::Spawner;
-use embassy_net::StackResources;
-use embassy_time::{Duration, Timer};
-
+use esp_hal::{
+    dma_rx_buffer,
+    dma_tx_buffer,
+};
 use esp_println as _;
-use esp_backtrace as _;
-use esp_alloc as _;
-use esp_rtos as _;
-
-use esp_radio::wifi::{Config, ControllerConfig, sta::StationConfig};
 #[allow(unused_imports)]
 use esp_radio::ble::controller::BleConnector;
+use esp_radio::wifi::sta::StationConfig;
+use esp_radio::wifi::{
+    AuthenticationMethodConfig,
+    Config,
+    ControllerConfig,
+};
+use esp_rtos as _;
 #[allow(unused_imports)]
 use trouble_host::prelude::*;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 use esp_hal::gpio::Io;
-
-use vibrometer_fw::mk_static;
 use vibrometer_fw::ads1256::Ads1256;
 #[allow(unused_imports)]
 use vibrometer_fw::ble;
-use vibrometer_fw::isr_capture;
-use vibrometer_fw::network::{connection, net_task, stream_loop};
-use vibrometer_fw::stream::{CURRENT_PGA, CURRENT_SAMPLE_RATE, adc_command_task, init_queues, isr_stats_task};
+use vibrometer_fw::network::{
+    connection,
+    net_task,
+    stream_loop,
+};
+use vibrometer_fw::stream::{
+    CURRENT_PGA,
+    CURRENT_SAMPLE_RATE,
+    adc_command_task,
+    init_queues,
+    isr_stats_task,
+};
+use vibrometer_fw::{
+    isr_capture,
+    mk_static,
+};
 
 include!(concat!(env!("OUT_DIR"), "/constants.rs"));
 
@@ -59,16 +85,17 @@ async fn main(spawner: Spawner) -> ! {
     esp_alloc::heap_allocator!(size: 96 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    let software_interrupt = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     let rng = Rng::new();
 
     // --- WiFi ---
     let station_config = Config::Station(
         StationConfig::default()
-            .with_ssid(WIFI_SSID)
-            .with_password(WIFI_PASSWD.into()),
+            .with_ssid(WIFI_SSID.try_into().expect("WiFi SSID fits 32 bytes"))
+            .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
+                WIFI_PASSWD.try_into().expect("WiFi password fits 64 bytes"),
+            )),
     );
 
     // esp-radio: контроллер и интерфейсы теперь создаются раздельно —
@@ -120,14 +147,8 @@ async fn main(spawner: Spawner) -> ! {
     let spi = spi.with_buffers(dma_rx_buf, dma_tx_buf);
 
     let cs = Output::new(peripherals.GPIO7, Level::High, OutputConfig::default());
-    let drdy = Input::new(
-        peripherals.GPIO10,
-        InputConfig::default().with_pull(Pull::None),
-    );
-    let keyphasor = Input::new(
-        peripherals.GPIO1,
-        InputConfig::default().with_pull(Pull::None),
-    );
+    let drdy = Input::new(peripherals.GPIO10, InputConfig::default().with_pull(Pull::None));
+    let keyphasor = Input::new(peripherals.GPIO1, InputConfig::default().with_pull(Pull::None));
 
     esp_println::println!(
         "ADS1256 pins: IO4=SCLK IO6=DIN IO5=DOUT IO7=CS IO10=DRDY PDWN=3V3 | keyphasor: IO1=TCRT5000 D0"
@@ -145,7 +166,10 @@ async fn main(spawner: Spawner) -> ! {
     let (status, mux, adcon, drate) = adc.debug_registers();
     esp_println::println!(
         "ADS1256: init ok STATUS=0x{:02x} MUX=0x{:02x} ADCON=0x{:02x} DRATE=0x{:02x}",
-        status, mux, adcon, drate
+        status,
+        mux,
+        adcon,
+        drate
     );
 
     // Передать периферию в ISR — захват по DRDY↓ interrupt.

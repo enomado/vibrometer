@@ -1,3 +1,8 @@
+use esp_hal::gpio::{
+    Input,
+    Output,
+};
+use esp_hal::spi::master::SpiDma;
 /// Драйвер ADS1256 (24-бит sigma-delta ADC, SPI).
 ///
 /// SPI master работает через DMA, а `DRDY` захватывается GPIO interrupt.
@@ -8,10 +13,7 @@
 /// - Команды: WREG, RREG, RDATA, RDATAC, SYNC, WAKEUP, MUX select
 /// - DRDY пин: low когда данные готовы
 /// - После переключения MUX нужен SYNC + WAKEUP + ожидание DRDY
-
 use esp_hal::timer::systimer::SystemTimer;
-use esp_hal::gpio::{Input, Output};
-use esp_hal::spi::master::SpiDma;
 
 // Регистры ADS1256
 const REG_STATUS: u8 = 0x00;
@@ -20,11 +22,11 @@ const REG_ADCON: u8 = 0x02;
 const REG_DRATE: u8 = 0x03;
 
 // Команды
-const CMD_RREG: u8 = 0x10;  // Read register:  0x10 | reg, 0x00
-const CMD_WREG: u8 = 0x50;  // Write register: 0x50 | reg, 0x00, data
+const CMD_RREG: u8 = 0x10; // Read register:  0x10 | reg, 0x00
+const CMD_WREG: u8 = 0x50; // Write register: 0x50 | reg, 0x00, data
 pub(crate) const CMD_RDATA: u8 = 0x01; // Read data once
 const CMD_SDATAC: u8 = 0x0F; // Stop read data continuously
-const CMD_SYNC: u8 = 0xFC;  // Sync
+const CMD_SYNC: u8 = 0xFC; // Sync
 const CMD_WAKEUP: u8 = 0x00; // Wakeup (also: 0xFF)
 const CMD_SELFCAL: u8 = 0xF0;
 const CMD_RESET: u8 = 0xFE;
@@ -90,8 +92,8 @@ pub(crate) fn delay_us(us: u32) {
 }
 
 pub struct Ads1256<'a> {
-    spi: SpiDma<'a, esp_hal::Blocking>,
-    cs: Output<'a>,
+    spi:  SpiDma<'a, esp_hal::Blocking>,
+    cs:   Output<'a>,
     drdy: Input<'a>,
 }
 
@@ -144,13 +146,13 @@ impl<'a> Ads1256<'a> {
         self.cs_high();
     }
 
-    fn wait_drdy_low(
-        &mut self,
-        timeout_ms: u32,
-        context: &str,
-    ) -> Option<u64> {
+    fn wait_drdy_low(&mut self, timeout_ms: u32, context: &str) -> Option<u64> {
         let initial_state = if self.drdy.is_high() { "HIGH" } else { "LOW" };
-        esp_println::println!("ADS1256: wait_drdy_low({}) start, DRDY={}", context, initial_state);
+        esp_println::println!(
+            "ADS1256: wait_drdy_low({}) start, DRDY={}",
+            context,
+            initial_state
+        );
         let start = esp_hal::time::Instant::now();
         let timeout = esp_hal::time::Duration::from_millis(timeout_ms as u64);
         while self.drdy.is_high() {
@@ -219,7 +221,10 @@ impl<'a> Ads1256<'a> {
     }
 
     fn recalibrate(&mut self) -> bool {
-        esp_println::println!("ADS1256: SELFCAL start, DRDY={}", if self.drdy.is_high() { "HIGH" } else { "LOW" });
+        esp_println::println!(
+            "ADS1256: SELFCAL start, DRDY={}",
+            if self.drdy.is_high() { "HIGH" } else { "LOW" }
+        );
         self.recalibrate_sync();
         if self.wait_drdy_poll().is_none() {
             esp_println::println!("ADS1256: SELFCAL failed");
@@ -263,16 +268,16 @@ impl<'a> Ads1256<'a> {
             let actual = self.read_reg(reg);
             if actual == value {
                 if attempt > 0 {
-                    esp_println::println!(
-                        "ADS1256: reg 0x{:02x} verify ok on attempt {}",
-                        reg, attempt + 1
-                    );
+                    esp_println::println!("ADS1256: reg 0x{:02x} verify ok on attempt {}", reg, attempt + 1);
                 }
                 return true;
             }
             esp_println::println!(
                 "ADS1256: reg 0x{:02x} verify mismatch (wrote=0x{:02x} read=0x{:02x}), retry {}",
-                reg, value, actual, attempt + 1
+                reg,
+                value,
+                actual,
+                attempt + 1
             );
             if attempt % 4 == 3 {
                 // перезапись регистра на случай если и WREG был повреждён
@@ -282,7 +287,8 @@ impl<'a> Ads1256<'a> {
         }
         esp_println::println!(
             "ADS1256 ERROR: reg 0x{:02x} write failed after {} attempts",
-            reg, MAX_ATTEMPTS
+            reg,
+            MAX_ATTEMPTS
         );
         false
     }
@@ -380,8 +386,11 @@ impl<'a> Ads1256<'a> {
         }
         esp_println::println!("ADS1256: draining 3 samples after PGA change...");
         for i in 0..3u8 {
-            esp_println::println!("ADS1256: drain sample {}/3, DRDY={}", i + 1,
-                if self.drdy.is_high() { "HIGH" } else { "LOW" });
+            esp_println::println!(
+                "ADS1256: drain sample {}/3, DRDY={}",
+                i + 1,
+                if self.drdy.is_high() { "HIGH" } else { "LOW" }
+            );
             if self.read_single_channel().is_none() {
                 esp_println::println!("ADS1256: drain after PGA change failed at sample {}/3", i + 1);
                 return false;

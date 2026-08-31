@@ -21,8 +21,10 @@ use vibro_protocol::{
     PACKED_CH0_SAMPLE_SIZE,
     Sample,
 };
-use vibro_types::SampleRateHz;
-use vibro_types::AdcCount;
+use vibro_types::{
+    AdcCount,
+    SampleRateHz,
+};
 
 use crate::recording::{
     AUTO_REC_IDLE_TIMEOUT,
@@ -43,25 +45,25 @@ const DIAG_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const REPAINT_PERIOD: std::time::Duration = std::time::Duration::from_millis(33);
 
 struct SessionDiag {
-    started_at: Instant,
-    last_print_at: Instant,
+    started_at:      Instant,
+    last_print_at:   Instant,
     last_repaint_at: Instant,
-    packets: u64,
-    samples: u64,
-    keyphasors: u64,
-    seq_gaps: u64,
+    packets:         u64,
+    samples:         u64,
+    keyphasors:      u64,
+    seq_gaps:        u64,
 }
 
 impl SessionDiag {
     fn new(now: Instant) -> Self {
         Self {
-            started_at: now,
-            last_print_at: now,
+            started_at:      now,
+            last_print_at:   now,
             last_repaint_at: now,
-            packets: 0,
-            samples: 0,
-            keyphasors: 0,
-            seq_gaps: 0,
+            packets:         0,
+            samples:         0,
+            keyphasors:      0,
+            seq_gaps:        0,
         }
     }
 
@@ -111,10 +113,7 @@ impl SessionDiag {
     }
 }
 
-fn read_frame(
-    stream: &mut TcpStream,
-    recv_buf: &mut Vec<u8>,
-) -> anyhow::Result<FrameOwned> {
+fn read_frame(stream: &mut TcpStream, recv_buf: &mut Vec<u8>) -> anyhow::Result<FrameOwned> {
     let mut len_buf = [0u8; HEADER_SIZE];
     stream.read_exact(&mut len_buf)?;
     let payload_len = u32::from_be_bytes(len_buf) as usize;
@@ -122,9 +121,7 @@ fn read_frame(
     // Защита от рассинхронизации фрейминга: если payload_len явно мусор,
     // не аллоцируем гигабайт, а сразу обрываем соединение.
     if payload_len > MAX_PAYLOAD {
-        anyhow::bail!(
-            "payload_len={payload_len} exceeds MAX_PAYLOAD={MAX_PAYLOAD}, framing lost"
-        );
+        anyhow::bail!("payload_len={payload_len} exceeds MAX_PAYLOAD={MAX_PAYLOAD}, framing lost");
     }
 
     recv_buf.resize(payload_len, 0);

@@ -6,7 +6,13 @@
 
 use std::io::Cursor;
 use std::sync::OnceLock;
-use rodio::{Decoder, DeviceSinkBuilder, mixer::Mixer, stream::MixerDeviceSink};
+
+use rodio::mixer::Mixer;
+use rodio::stream::MixerDeviceSink;
+use rodio::{
+    Decoder,
+    DeviceSinkBuilder,
+};
 
 /// Встроенные WAV-файлы (include_bytes компилирует в бинарник).
 static START_WAV: &[u8] = include_bytes!("../assets/rec_start.wav");

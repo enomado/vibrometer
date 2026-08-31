@@ -68,7 +68,11 @@ impl GoertzelResult {
 /// Точная формула для дробного k: вычисляем один DFT-коэффициент
 /// X(f) = sum_{n=0}^{N-1} x[n] * e^{-j*2*pi*f*n/fs}
 /// через рекурсию Goertzel.
-pub fn goertzel(samples: &[f64], target_freq: impl Into<Hertz>, sample_rate: impl Into<Hertz>) -> GoertzelResult {
+pub fn goertzel(
+    samples: &[f64],
+    target_freq: impl Into<Hertz>,
+    sample_rate: impl Into<Hertz>,
+) -> GoertzelResult {
     let target_freq = target_freq.into();
     let sample_rate = sample_rate.into();
     let n = samples.len();
@@ -117,7 +121,11 @@ pub fn goertzel(samples: &[f64], target_freq: impl Into<Hertz>, sample_rate: imp
 ///
 /// Нормировка: amplitude = |raw| * 2 / N / coherent_gain
 /// Для Hanning: coherent_gain = 0.5 → amplitude = |raw| * 4 / N.
-pub fn goertzel_hanning(samples: &[f64], target_freq: impl Into<Hertz>, sample_rate: impl Into<Hertz>) -> GoertzelResult {
+pub fn goertzel_hanning(
+    samples: &[f64],
+    target_freq: impl Into<Hertz>,
+    sample_rate: impl Into<Hertz>,
+) -> GoertzelResult {
     let target_freq = target_freq.into();
     let sample_rate = sample_rate.into();
     let n = samples.len();
@@ -152,7 +160,11 @@ pub fn goertzel_hanning(samples: &[f64], target_freq: impl Into<Hertz>, sample_r
 /// Вибровектор на заданной частоте через Goertzel (без окна).
 ///
 /// Аналог `Spectrum::vibro_at`, но работает на произвольной (дробной) частоте.
-pub fn vibro_goertzel(samples: &[f64], target_freq: impl Into<Hertz>, sample_rate: impl Into<Hertz>) -> VibroVector {
+pub fn vibro_goertzel(
+    samples: &[f64],
+    target_freq: impl Into<Hertz>,
+    sample_rate: impl Into<Hertz>,
+) -> VibroVector {
     goertzel(samples, target_freq, sample_rate).vibro()
 }
 

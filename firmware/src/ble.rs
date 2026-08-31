@@ -3,7 +3,6 @@
 /// Поднимает peripheral с именем "Vibrometer", advertises один сервис
 /// с характеристикой status (read/notify). Пока просто шлёт счётчик
 /// каждые 2 секунды — заглушка для проверки связи с Android.
-
 use embassy_futures::join::join;
 use embassy_futures::select::select;
 use embassy_time::Timer;
@@ -41,7 +40,7 @@ pub async fn run<C: Controller>(controller: C) {
     let mut peripheral = stack.peripheral();
 
     let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: "Vibrometer",
+        name:       "Vibrometer",
         appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
     }))
     .unwrap();
@@ -92,7 +91,7 @@ async fn advertise<'v, 's, C: Controller>(
         .advertise(
             &Default::default(),
             Advertisement::ConnectableScannableUndirected {
-                adv_data: &adv_data[..len],
+                adv_data:  &adv_data[..len],
                 scan_data: &[],
             },
         )
@@ -103,7 +102,7 @@ async fn advertise<'v, 's, C: Controller>(
 
 /// Обрабатывает GATT read/write events до отключения.
 async fn gatt_events<P: PacketPool>(
-    server: &Server<'_>,
+    _server: &Server<'_>,
     conn: &GattConnection<'_, '_, P>,
 ) -> Result<(), Error> {
     loop {
@@ -122,10 +121,7 @@ async fn gatt_events<P: PacketPool>(
 }
 
 /// Шлёт notify со счётчиком каждые 2 секунды — заглушка.
-async fn notify_loop<P: PacketPool>(
-    server: &Server<'_>,
-    conn: &GattConnection<'_, '_, P>,
-) {
+async fn notify_loop<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>) {
     let status = server.vibrometer_service.status;
     let mut tick: u8 = 0;
     loop {

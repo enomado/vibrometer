@@ -31,9 +31,7 @@ use vibro_analysis::signal::average::{
 };
 use vibro_analysis::signal::fft::compute_spectrum;
 use vibro_analysis::signal::xy_pair::process_xy_pair;
-use vibro_types::{
-    Rpm,
-};
+use vibro_types::Rpm;
 
 // ─── Генератор шума ─────────────────────────────────────────────────────────
 //
@@ -476,7 +474,7 @@ fn e2e_bode_regime_detection() {
         let vv_measured = sp.vibro_at(f_rot);
 
         bode.push(BodePoint {
-            rpm: Rpm::new(rpm),
+            rpm:    Rpm::new(rpm),
             vector: vv_measured,
         });
     }

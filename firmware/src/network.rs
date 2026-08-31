@@ -1,12 +1,20 @@
 /// WiFi подключение и TCP стриминг сэмплов на receiver.
-
 use core::sync::atomic::Ordering;
 
-use embassy_net::{Runner, Stack, tcp::TcpSocket};
-use embassy_time::{Duration, Timer};
+use embassy_net::tcp::TcpSocket;
+use embassy_net::{
+    Runner,
+    Stack,
+};
+use embassy_time::{
+    Duration,
+    Timer,
+};
 use esp_println::println;
-use esp_radio::wifi::{Interface, WifiController};
-
+use esp_radio::wifi::{
+    Interface,
+    WifiController,
+};
 use heapless::spsc::Consumer;
 use vibro_protocol::{
     Command,
@@ -18,9 +26,17 @@ use vibro_protocol::{
     PackedPacket,
     Sample,
 };
-use vibro_types::{PacketSeq, SampleRateHz};
+use vibro_types::{
+    PacketSeq,
+    SampleRateHz,
+};
 
-use crate::stream::{CMD_SIGNAL, CURRENT_PGA, CURRENT_SAMPLE_RATE, RECONFIG_IN_PROGRESS};
+use crate::stream::{
+    CMD_SIGNAL,
+    CURRENT_PGA,
+    CURRENT_SAMPLE_RATE,
+    RECONFIG_IN_PROGRESS,
+};
 
 include!(concat!(env!("OUT_DIR"), "/constants.rs"));
 
@@ -49,10 +65,7 @@ pub async fn net_task(mut runner: Runner<'static, Interface>) {
 }
 
 /// Забрать из очереди до MAX_BATCH_SIZE сэмплов (lock-free).
-fn drain_samples(
-    rx: &mut Consumer<'static, Sample>,
-    buf: &mut heapless::Vec<Sample, MAX_BATCH_SIZE>,
-) {
+fn drain_samples(rx: &mut Consumer<'static, Sample>, buf: &mut heapless::Vec<Sample, MAX_BATCH_SIZE>) {
     while !buf.is_full() {
         if let Some(s) = rx.dequeue() {
             buf.push(s).unwrap();
@@ -68,10 +81,7 @@ fn encode_i24_be(value: i32, out: &mut [u8; 3]) {
     out[2] = (value & 0xFF) as u8;
 }
 
-fn pack_samples_ch0(
-    samples: &[Sample],
-    packed: &mut heapless::Vec<u8, MAX_PACKED_BATCH_SIZE>,
-) -> u64 {
+fn pack_samples_ch0(samples: &[Sample], packed: &mut heapless::Vec<u8, MAX_PACKED_BATCH_SIZE>) -> u64 {
     packed.clear();
     let base_tick = samples.first().map(|s| s.tick).unwrap_or(0);
     let mut prev_tick = base_tick;
@@ -104,11 +114,7 @@ fn pack_samples_ch0(
 ///
 /// Здесь мы накапливаем байты в локальном parser-buffer и разбираем команду
 /// только когда в буфере уже есть весь framed packet.
-async fn try_recv_command(
-    socket: &mut TcpSocket<'_>,
-    buf: &mut [u8; 256],
-    used: &mut usize,
-) -> bool {
+async fn try_recv_command(socket: &mut TcpSocket<'_>, buf: &mut [u8; 256], used: &mut usize) -> bool {
     if !socket.can_recv() {
         return false;
     }

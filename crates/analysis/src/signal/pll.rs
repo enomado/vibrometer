@@ -30,9 +30,9 @@ const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
 #[derive(Clone, Debug)]
 pub struct PllParams {
     /// Число оборотов на установку (settling time).
-    pub smoothing: f64,
+    pub smoothing:   f64,
     /// Коэффициент демпфирования. 0.707 = Butterworth, 1.0 = критическое.
-    pub damping: f64,
+    pub damping:     f64,
     /// Частота SystemTimer (Hz). 16 МГц для ESP32-C3.
     pub systimer_hz: f64,
 }
@@ -40,8 +40,8 @@ pub struct PllParams {
 impl PllParams {
     pub fn default_16mhz() -> Self {
         Self {
-            smoothing: 20.0,
-            damping: 0.707,
+            smoothing:   20.0,
+            damping:     0.707,
             systimer_hz: 16_000_000.0,
         }
     }
@@ -63,14 +63,14 @@ fn pll_gains(params: &PllParams) -> (f64, f64) {
 #[derive(Clone, Debug)]
 pub struct PllPoint {
     /// Сырой tick этого KP-события (из hardware timer).
-    pub tick: u64,
+    pub tick:          u64,
     /// Оценённый "истинный" tick оборота (aligned).
     /// Компромисс между предсказанием PLL и сырым фронтом.
-    pub aligned_tick: f64,
+    pub aligned_tick:  f64,
     /// Оценённый период (тики на оборот).
     /// При alternating jitter period oscillates.
     /// Для RPM используй smooth_period (среднее двух последних).
-    pub period: f64,
+    pub period:        f64,
     /// Сглаженный период — среднее текущего и предыдущего.
     /// Убирает Ki-oscillation при alternating jitter.
     pub smooth_period: f64,
@@ -119,11 +119,18 @@ pub fn run_pll(kp_ticks: &[u64], params: &PllParams) -> Vec<PllPoint> {
     let prev_period = period;
     period += ki * time_error;
     let aligned = predicted + kp * time_error;
-    if period < 1.0 { period = 1.0; }
+    if period < 1.0 {
+        period = 1.0;
+    }
     let smooth_period = (prev_period + period) / 2.0;
 
     let mut out = Vec::with_capacity(kp_ticks.len() - 1);
-    out.push(PllPoint { tick: kp_ticks[1], aligned_tick: aligned, period, smooth_period });
+    out.push(PllPoint {
+        tick: kp_ticks[1],
+        aligned_tick: aligned,
+        period,
+        smooth_period,
+    });
 
     for i in 2..kp_ticks.len() {
         let raw_period = (kp_ticks[i] - kp_ticks[i - 1]) as f64;
@@ -140,14 +147,21 @@ pub fn run_pll(kp_ticks: &[u64], params: &PllParams) -> Vec<PllPoint> {
         period += PERIOD_OBSERVER_BLEND * (raw_period - period);
         let aligned = predicted + kp * time_error;
 
-        if period < 1.0 { period = 1.0; }
+        if period < 1.0 {
+            period = 1.0;
+        }
 
         // smooth_period: среднее pre/post Ki-correction.
         // При alternating jitter period oscillates ±Ki·error.
         // Среднее двух соседних = точное значение (bias = 0).
         let smooth_period = (prev_period + period) / 2.0;
 
-        out.push(PllPoint { tick: kp_ticks[i], aligned_tick: aligned, period, smooth_period });
+        out.push(PllPoint {
+            tick: kp_ticks[i],
+            aligned_tick: aligned,
+            period,
+            smooth_period,
+        });
     }
 
     out
@@ -187,7 +201,9 @@ pub fn interpolate_phase(pll: &[PllPoint], tick: u64, systimer_hz: f64) -> (f64,
     }
 
     // Бинарный поиск интервала.
-    let j = pll.partition_point(|p| p.aligned_tick <= tick_f).saturating_sub(1);
+    let j = pll
+        .partition_point(|p| p.aligned_tick <= tick_f)
+        .saturating_sub(1);
     let a = &pll[j];
     let b = &pll[j + 1];
     let dt_ab = b.aligned_tick - a.aligned_tick;
@@ -206,11 +222,7 @@ pub fn interpolate_phase(pll: &[PllPoint], tick: u64, systimer_hz: f64) -> (f64,
 /// Вычислить фазу PLL для каждого сэмпла.
 ///
 /// Для resampling time→angle domain (order tracking).
-pub fn sample_phases(
-    pll: &[PllPoint],
-    sample_ticks: &[u64],
-    systimer_hz: f64,
-) -> Vec<f64> {
+pub fn sample_phases(pll: &[PllPoint], sample_ticks: &[u64], systimer_hz: f64) -> Vec<f64> {
     sample_ticks
         .iter()
         .map(|&tick| interpolate_phase(pll, tick, systimer_hz).1)
@@ -248,11 +260,7 @@ mod tests {
 
         for p in &pll[5..] {
             let rpm = p.rpm(SYS_HZ);
-            assert!(
-                (rpm - 3000.0).abs() < 30.0,
-                "rpm = {:.1}, expected ~3000",
-                rpm
-            );
+            assert!((rpm - 3000.0).abs() < 30.0, "rpm = {:.1}, expected ~3000", rpm);
         }
     }
 
@@ -262,8 +270,8 @@ mod tests {
         let period = 320_000u64;
         let kp = jittery_kp(200, period, 0.30, 0);
         let params = PllParams {
-            smoothing: 20.0,
-            damping: 0.707,
+            smoothing:   20.0,
+            damping:     0.707,
             systimer_hz: SYS_HZ,
         };
         let pll = run_pll(&kp, &params);
@@ -335,8 +343,8 @@ mod tests {
         let start = 0u64;
         let kp = jittery_kp(100, period, 0.25, start);
         let params = PllParams {
-            smoothing: 10.0,
-            damping: 0.707,
+            smoothing:   10.0,
+            damping:     0.707,
             systimer_hz: SYS_HZ,
         };
         let pll = run_pll(&kp, &params);
@@ -344,16 +352,10 @@ mod tests {
         let aligned = aligned_kp_times(&pll, start, SYS_HZ);
 
         // Aligned интервалы после settling.
-        let intervals: Vec<f64> = aligned.windows(2)
-            .skip(20)
-            .map(|w| w[1] - w[0])
-            .collect();
+        let intervals: Vec<f64> = aligned.windows(2).skip(20).map(|w| w[1] - w[0]).collect();
 
         let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
-        let std = (intervals.iter()
-            .map(|x| (x - mean).powi(2))
-            .sum::<f64>() / intervals.len() as f64)
-            .sqrt();
+        let std = (intervals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / intervals.len() as f64).sqrt();
         let cv = std / mean;
 
         // Aligned CV < Kp * jitter_frac ≈ 0.4 * 25% = 10%.
@@ -376,8 +378,8 @@ mod tests {
         let period = 320_000u64; // 50 Hz
         let kp = jittery_kp(200, period, 0.30, 0);
         let params = PllParams {
-            smoothing: 20.0,
-            damping: 0.707,
+            smoothing:   20.0,
+            damping:     0.707,
             systimer_hz: SYS_HZ,
         };
         let pll = run_pll(&kp, &params);
@@ -399,10 +401,9 @@ mod tests {
             .collect();
 
         // Среднее diff не должно расти (т.е. нет drift).
-        let first_half: f64 = diffs[..diffs.len()/2].iter().sum::<f64>()
-            / (diffs.len()/2) as f64;
-        let second_half: f64 = diffs[diffs.len()/2..].iter().sum::<f64>()
-            / (diffs.len() - diffs.len()/2) as f64;
+        let first_half: f64 = diffs[..diffs.len() / 2].iter().sum::<f64>() / (diffs.len() / 2) as f64;
+        let second_half: f64 =
+            diffs[diffs.len() / 2..].iter().sum::<f64>() / (diffs.len() - diffs.len() / 2) as f64;
         let drift = (second_half - first_half).abs();
 
         assert!(
@@ -452,8 +453,8 @@ mod tests {
         }
 
         let params = PllParams {
-            smoothing: 20.0,
-            damping: 0.707,
+            smoothing:   20.0,
+            damping:     0.707,
             systimer_hz: SYS_HZ,
         };
         let pll = run_pll(&kp, &params);
@@ -463,9 +464,7 @@ mod tests {
         let expected_rpm = plateau_freq * 60.0;
 
         // Mean RPM bias < 1.5%.
-        let mean_rpm: f64 = plateau.iter()
-            .map(|p| p.rpm(SYS_HZ))
-            .sum::<f64>() / plateau.len() as f64;
+        let mean_rpm: f64 = plateau.iter().map(|p| p.rpm(SYS_HZ)).sum::<f64>() / plateau.len() as f64;
         let bias = (mean_rpm - expected_rpm).abs() / expected_rpm;
         assert!(
             bias < 0.015,
@@ -475,25 +474,15 @@ mod tests {
         );
 
         // Aligned метки на плато равномерны.
-        let aligned: Vec<f64> = plateau.iter()
-            .map(|p| p.aligned_tick / SYS_HZ)
-            .collect();
-        let intervals: Vec<f64> = aligned.windows(2)
-            .map(|w| w[1] - w[0])
-            .collect();
+        let aligned: Vec<f64> = plateau.iter().map(|p| p.aligned_tick / SYS_HZ).collect();
+        let intervals: Vec<f64> = aligned.windows(2).map(|w| w[1] - w[0]).collect();
         if intervals.len() >= 3 {
             let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
-            let std = (intervals.iter()
-                .map(|x| (x - mean).powi(2))
-                .sum::<f64>() / intervals.len() as f64)
-                .sqrt();
+            let std =
+                (intervals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / intervals.len() as f64).sqrt();
             let cv = std / mean;
             // CV < Kp * jitter ≈ 0.4 * 30% = 12%.
-            assert!(
-                cv < 0.12,
-                "plateau aligned CV = {:.2}%",
-                cv * 100.0
-            );
+            assert!(cv < 0.12, "plateau aligned CV = {:.2}%", cv * 100.0);
         }
     }
 
@@ -520,10 +509,7 @@ mod tests {
         let pll = run_pll(&kp, &params);
 
         // На пачке частота должна расти плавно, без возвратов назад.
-        let burst_freqs: Vec<f64> = pll[6..]
-            .iter()
-            .map(|p| p.freq(SYS_HZ))
-            .collect();
+        let burst_freqs: Vec<f64> = pll[6..].iter().map(|p| p.freq(SYS_HZ)).collect();
         for w in burst_freqs.windows(2) {
             assert!(
                 w[1] >= w[0] - 1e-6,
@@ -552,11 +538,7 @@ mod tests {
         let mid_tick = ((pll[4].aligned_tick + pll[5].aligned_tick) / 2.0) as u64;
         let (freq, phase) = interpolate_phase(&pll, mid_tick, SYS_HZ);
 
-        assert!(
-            (freq - 50.0).abs() < 1.0,
-            "freq = {:.3}, expected ~50",
-            freq
-        );
+        assert!((freq - 50.0).abs() < 1.0, "freq = {:.3}, expected ~50", freq);
         let phase_4 = TWO_PI * 5.0;
         let phase_5 = TWO_PI * 6.0;
         assert!(
@@ -598,9 +580,11 @@ mod tests {
 
         // 1. Количество: aligned = kp.len() - 1 (pll пропускает kp[0]).
         assert_eq!(
-            aligned.len(), kp.len() - 1,
+            aligned.len(),
+            kp.len() - 1,
             "aligned count {} != kp count - 1 = {}",
-            aligned.len(), kp.len() - 1
+            aligned.len(),
+            kp.len() - 1
         );
 
         // 2. На плато (последние 20 rev): aligned[i] ≈ raw_kp[i+1] ± 20% period.
@@ -613,7 +597,11 @@ mod tests {
             assert!(
                 diff < 0.20 * period_sec,
                 "plateau[{}]: aligned={:.6}s, raw={:.6}s, diff={:.6}s ({:.1}% of period)",
-                i, ali_sec, raw_sec, diff, diff / period_sec * 100.0
+                i,
+                ali_sec,
+                raw_sec,
+                diff,
+                diff / period_sec * 100.0
             );
         }
 
@@ -624,7 +612,10 @@ mod tests {
             let ali_sec = aligned[i];
             eprintln!(
                 "  [{:3}] raw={:.6}s  aligned={:.6}s  diff={:+.6}s",
-                i, raw_sec, ali_sec, ali_sec - raw_sec
+                i,
+                raw_sec,
+                ali_sec,
+                ali_sec - raw_sec
             );
         }
         if pll.len() > 20 {
@@ -634,7 +625,10 @@ mod tests {
                 let ali_sec = aligned[i];
                 eprintln!(
                     "  [{:3}] raw={:.6}s  aligned={:.6}s  diff={:+.6}s",
-                    i, raw_sec, ali_sec, ali_sec - raw_sec
+                    i,
+                    raw_sec,
+                    ali_sec,
+                    ali_sec - raw_sec
                 );
             }
         }

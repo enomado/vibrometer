@@ -24,14 +24,14 @@
 #[derive(Clone, Debug)]
 pub struct SplinePoint {
     /// Индекс оборота (0-based, соответствует kp_ticks[i]).
-    pub rev: usize,
+    pub rev:         usize,
     /// Сырой tick этого KP-события.
-    pub tick: u64,
+    pub tick:        u64,
     /// Сглаженный tick.
     pub smooth_tick: f64,
     /// Первая производная (тики/оборот = период).
     /// Вычислена как центральная разность smooth_tick.
-    pub period: f64,
+    pub period:      f64,
 }
 
 impl SplinePoint {
@@ -54,11 +54,7 @@ impl SplinePoint {
 /// (В отличие от PLL, где pll[0] соответствует kp[1], здесь points[0] = kp[0].)
 ///
 /// Возвращает (freq_hz, phase_rad).
-pub fn spline_interpolate_phase(
-    points: &[SplinePoint],
-    tick: u64,
-    systimer_hz: f64,
-) -> (f64, f64) {
+pub fn spline_interpolate_phase(points: &[SplinePoint], tick: u64, systimer_hz: f64) -> (f64, f64) {
     assert!(!points.is_empty(), "spline result is empty");
 
     let tick_f = tick as f64;
@@ -112,14 +108,16 @@ pub fn spline_to_pll(points: &[SplinePoint]) -> Vec<crate::signal::pll::PllPoint
     // Пропускаем points[0] — аналог PLL, который начинает с kp[1].
     points[1..]
         .iter()
-        .map(|sp| crate::signal::pll::PllPoint {
-            tick: sp.tick,
-            // aligned_tick = smooth_tick: граница оборота из Whittaker, без jitter.
-            // interpolate_phase() считает что в этой точке фаза = 2π·(j+1),
-            // и интерполирует внутри оборота по smooth_period.
-            aligned_tick: sp.smooth_tick,
-            period: sp.period,
-            smooth_period: sp.period, // Whittaker period уже сглажен
+        .map(|sp| {
+            crate::signal::pll::PllPoint {
+                tick:          sp.tick,
+                // aligned_tick = smooth_tick: граница оборота из Whittaker, без jitter.
+                // interpolate_phase() считает что в этой точке фаза = 2π·(j+1),
+                // и интерполирует внутри оборота по smooth_period.
+                aligned_tick:  sp.smooth_tick,
+                period:        sp.period,
+                smooth_period: sp.period, // Whittaker period уже сглажен
+            }
         })
         .collect()
 }
@@ -166,11 +164,13 @@ pub fn smoothing_spline(kp_ticks: &[u64], lambda: f64) -> Vec<SplinePoint> {
     }
 
     (0..n)
-        .map(|i| SplinePoint {
-            rev: i,
-            tick: kp_ticks[i],
-            smooth_tick: z[i],
-            period: period[i],
+        .map(|i| {
+            SplinePoint {
+                rev:         i,
+                tick:        kp_ticks[i],
+                smooth_tick: z[i],
+                period:      period[i],
+            }
         })
         .collect()
 }
@@ -187,8 +187,8 @@ fn whittaker_solve(y: &[f64], lambda: f64) -> Vec<f64> {
     // d[i] — главная диагональ A[i,i].
     // e[i] — A[i, i+1] (first superdiagonal).
     // f[i] — A[i, i+2] (second superdiagonal).
-    let mut d = vec![1.0; n];  // I on diagonal
-    let mut e = vec![0.0; n];  // off-diagonal starts at 0
+    let mut d = vec![1.0; n]; // I on diagonal
+    let mut e = vec![0.0; n]; // off-diagonal starts at 0
     let mut f = vec![0.0; n];
 
     // D₂ᵀ·D₂ contributions.
@@ -269,11 +269,7 @@ fn whittaker_solve(y: &[f64], lambda: f64) -> Vec<f64> {
 }
 
 /// Вычислить aligned keyphasor-тики в секундах от start_tick.
-pub fn spline_aligned_times(
-    points: &[SplinePoint],
-    start_tick: u64,
-    systimer_hz: f64,
-) -> Vec<f64> {
+pub fn spline_aligned_times(points: &[SplinePoint], start_tick: u64, systimer_hz: f64) -> Vec<f64> {
     points
         .iter()
         .map(|p| (p.smooth_tick - start_tick as f64) / systimer_hz)
@@ -287,17 +283,10 @@ mod tests {
     const SYS_HZ: f64 = 16_000_000.0;
 
     fn uniform_kp(n_revs: usize, period_ticks: u64, start: u64) -> Vec<u64> {
-        (0..=n_revs)
-            .map(|i| start + i as u64 * period_ticks)
-            .collect()
+        (0..=n_revs).map(|i| start + i as u64 * period_ticks).collect()
     }
 
-    fn jittery_kp(
-        n_revs: usize,
-        period_ticks: u64,
-        jitter_frac: f64,
-        start: u64,
-    ) -> Vec<u64> {
+    fn jittery_kp(n_revs: usize, period_ticks: u64, jitter_frac: f64, start: u64) -> Vec<u64> {
         let mut ticks = vec![start];
         let mut t = start;
         for i in 0..n_revs {
@@ -311,9 +300,7 @@ mod tests {
 
     fn cv_of(vals: &[f64]) -> f64 {
         let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-        let std = (vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
-            / vals.len() as f64)
-            .sqrt();
+        let std = (vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / vals.len() as f64).sqrt();
         std / mean
     }
 
@@ -353,11 +340,7 @@ mod tests {
         eprintln!("whittaker λ=100, jitter=30%: CV = {:.4}%", cv * 100.0);
 
         // Raw CV = 30%. Whittaker должен значительно уменьшить.
-        assert!(
-            cv < 0.05,
-            "CV = {:.2}%, expected < 5% (raw CV = 30%)",
-            cv * 100.0
-        );
+        assert!(cv < 0.05, "CV = {:.2}%, expected < 5% (raw CV = 30%)", cv * 100.0);
 
         // Средний период ≈ raw period (нет bias).
         let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
@@ -451,7 +434,10 @@ mod tests {
     fn whittaker_vs_pll_on_stable_plateau() {
         // Главный тест: на стабильном участке Whittaker даёт более равномерные
         // интервалы чем PLL (non-causal + global optimization).
-        use crate::signal::pll::{PllParams, run_pll};
+        use crate::signal::pll::{
+            PllParams,
+            run_pll,
+        };
 
         let period = 320_000u64; // 50 Hz
         // Разгон 25→50 за 30 rev + 170 rev плато с ±30% jitter.
@@ -472,8 +458,8 @@ mod tests {
 
         // PLL.
         let params = PllParams {
-            smoothing: 20.0,
-            damping: 0.707,
+            smoothing:   20.0,
+            damping:     0.707,
             systimer_hz: SYS_HZ,
         };
         let pll = run_pll(&kp, &params);
@@ -511,11 +497,7 @@ mod tests {
 
         // Оба CV должны быть разумными.
         assert!(pll_cv < 0.15, "PLL CV too high: {:.2}%", pll_cv * 100.0);
-        assert!(
-            spline_cv < 0.01,
-            "spline CV too high: {:.2}%",
-            spline_cv * 100.0
-        );
+        assert!(spline_cv < 0.01, "spline CV too high: {:.2}%", spline_cv * 100.0);
     }
 
     #[test]
@@ -528,11 +510,7 @@ mod tests {
         let mid_tick = ((result[10].smooth_tick + result[11].smooth_tick) / 2.0) as u64;
         let (freq, phase) = spline_interpolate_phase(&result, mid_tick, SYS_HZ);
 
-        assert!(
-            (freq - 50.0).abs() < 2.0,
-            "freq = {:.3}, expected ~50",
-            freq
-        );
+        assert!((freq - 50.0).abs() < 2.0, "freq = {:.3}, expected ~50", freq);
 
         // points[10] = phase 2π·10, points[11] = phase 2π·11.
         // Середина → phase ≈ 2π·10.5.
@@ -566,11 +544,7 @@ mod tests {
         let drift = (second_half - first_half).abs();
         let drift_pct = drift / period as f64 * 100.0;
 
-        eprintln!(
-            "drift = {:.0} ticks ({:.2}% of period)",
-            drift,
-            drift_pct
-        );
+        eprintln!("drift = {:.0} ticks ({:.2}% of period)", drift, drift_pct);
         assert!(
             drift_pct < 5.0,
             "drift = {:.0} ticks ({:.2}% of period)",
@@ -593,14 +567,19 @@ mod tests {
     /// 3. Ни один из методов не дрейфует
     #[test]
     fn realistic_recording_profile() {
-        use crate::signal::pll::{PllParams, run_pll};
+        use crate::signal::pll::{
+            PllParams,
+            run_pll,
+        };
 
         let jitter_frac = 0.35; // реалистичный jitter от широкой метки
 
         // LCG для pseudo-random jitter (не только alternating).
         let mut rng: u64 = 42;
         let mut next_jitter = || -> f64 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             // Uniform в [-jitter_frac, +jitter_frac].
             let u = (rng >> 33) as f64 / (1u64 << 31) as f64; // [0, 1)
             (u * 2.0 - 1.0) * jitter_frac
@@ -648,8 +627,8 @@ mod tests {
 
         // PLL.
         let params = PllParams {
-            smoothing: 20.0,
-            damping: 0.707,
+            smoothing:   20.0,
+            damping:     0.707,
             systimer_hz: SYS_HZ,
         };
         let pll = run_pll(&kp, &params);
@@ -702,10 +681,7 @@ mod tests {
         // RPM accuracy на плато.
         let expected_rpm = 3000.0;
 
-        let pll_rpms: Vec<f64> = pll[pll_from..pll_to]
-            .iter()
-            .map(|p| p.rpm(SYS_HZ))
-            .collect();
+        let pll_rpms: Vec<f64> = pll[pll_from..pll_to].iter().map(|p| p.rpm(SYS_HZ)).collect();
         let pll_mean_rpm = pll_rpms.iter().sum::<f64>() / pll_rpms.len() as f64;
         let pll_rpm_bias = (pll_mean_rpm - expected_rpm).abs() / expected_rpm;
 
@@ -731,11 +707,7 @@ mod tests {
         // Оба bias < 2%.
         // (С random jitter 35% есть небольшой bias из-за Jensen's inequality:
         // E[1/T] ≠ 1/E[T] для нелинейного преобразования период→частота.)
-        assert!(
-            pll_rpm_bias < 0.02,
-            "PLL RPM bias = {:.3}%",
-            pll_rpm_bias * 100.0
-        );
+        assert!(pll_rpm_bias < 0.02, "PLL RPM bias = {:.3}%", pll_rpm_bias * 100.0);
         assert!(
             sp100_rpm_bias < 0.02,
             "Whittaker RPM bias = {:.3}%",
@@ -745,12 +717,7 @@ mod tests {
         // RPM std: Whittaker должен быть стабильнее.
         let rpm_std = |rpms: &[f64]| -> f64 {
             let mean = rpms.iter().sum::<f64>() / rpms.len() as f64;
-            (rpms
-                .iter()
-                .map(|x| (x - mean).powi(2))
-                .sum::<f64>()
-                / rpms.len() as f64)
-                .sqrt()
+            (rpms.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / rpms.len() as f64).sqrt()
         };
         let pll_rpm_std = rpm_std(&pll_rpms);
         let sp100_rpm_std = rpm_std(&sp100_rpms);

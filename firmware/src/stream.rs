@@ -1,24 +1,36 @@
+use core::sync::atomic::{
+    AtomicBool,
+    AtomicU8,
+    AtomicU16,
+    Ordering,
+};
+
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{
+    Duration,
+    Timer,
+};
+use esp_hal::timer::systimer::SystemTimer;
+use heapless::spsc::{
+    Consumer,
+    Producer,
+    Queue,
+};
+use libm::sinf;
+use static_cell::StaticCell;
+use vibro_protocol::{
+    Command,
+    KpEvent,
+    Sample,
+};
+use vibro_types::AdcCount;
+
 /// Задачи сбора данных:
 /// - ISR (isr_capture): DRDY↓ и keyphasor edges → Priority2 ISR → Sample/KpEvent в SPSC.
 ///   Keyphasor tick захватывается прямо в ISR — точность на уровне ISR entry latency (~µs).
 /// - adc_command_task: обработка команд (SetPga, SetDataRate) — забирает периферию из ISR.
-
 use crate::ads1256::Ads1256;
-
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
-
-use embassy_sync::{
-    blocking_mutex::raw::CriticalSectionRawMutex,
-    signal::Signal,
-};
-use embassy_time::{Duration, Timer};
-
-use heapless::spsc::{Consumer, Producer, Queue};
-use esp_hal::timer::systimer::SystemTimer;
-use libm::sinf;
-use static_cell::StaticCell;
-use vibro_protocol::{Command, KpEvent, Sample};
-use vibro_types::AdcCount;
 
 /// Размер lock-free SPSC очереди сэмплов.
 /// 4096 сэмплов ≈ 546 мс при 7500 SPS, 2 сек при 2000 SPS.
@@ -53,7 +65,6 @@ pub static RECONFIG_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 /// читается adc_loop для KEYPHASOR_LEVEL_FLAG (отладка).
 pub static KP_LEVEL: AtomicBool = AtomicBool::new(false);
 
-
 /// Инициализировать SPSC очереди и вернуть (sample_producer, sample_consumer, kp_producer, kp_consumer).
 /// Вызывать один раз из main перед spawn задач.
 pub fn init_queues() -> (
@@ -84,10 +95,7 @@ pub fn init_queues() -> (
 ///
 /// ADS1256 24-бит: диапазон ±8_388_607. Типичный сигнал виброметра — тысячи LSB.
 #[embassy_executor::task]
-pub async fn adc_loop_stub(
-    mut sample_tx: Producer<'static, Sample>,
-    mut kp_tx: Producer<'static, KpEvent>,
-) {
+pub async fn adc_loop_stub(mut sample_tx: Producer<'static, Sample>, mut kp_tx: Producer<'static, KpEvent>) {
     // Период одного сэмпла: 500 мкс = 2 кГц
     const PERIOD_US: u64 = 500;
 
@@ -126,7 +134,12 @@ pub async fn adc_loop_stub(
         }
 
         let tick = SystemTimer::unit_value(esp_hal::timer::systimer::Unit::Unit0);
-        let sample = Sample { ch0: AdcCount(ch0), ch1: AdcCount(ch1), flags: 0, tick };
+        let sample = Sample {
+            ch0: AdcCount(ch0),
+            ch1: AdcCount(ch1),
+            flags: 0,
+            tick,
+        };
         let _ = sample_tx.enqueue(sample);
 
         angle += OMEGA_STEP;
@@ -138,7 +151,6 @@ pub async fn adc_loop_stub(
         Timer::after(Duration::from_micros(PERIOD_US)).await;
     }
 }
-
 
 /// Диагностика ISR: печатает ISR calls/sec и drop count каждую секунду.
 #[embassy_executor::task]
@@ -153,7 +165,13 @@ pub async fn isr_stats_task() {
         crate::isr_capture::KP_COUNT.store(0, Ordering::Relaxed);
         let kp_drops = crate::isr_capture::KP_DROP_COUNT.load(Ordering::Relaxed);
         crate::isr_capture::KP_DROP_COUNT.store(0, Ordering::Relaxed);
-        esp_println::println!("ISR: {}/s  drops: {}  KP: {}/s  kp_drops: {}", count, drops, kp_count, kp_drops);
+        esp_println::println!(
+            "ISR: {}/s  drops: {}  KP: {}/s  kp_drops: {}",
+            count,
+            drops,
+            kp_count,
+            kp_drops
+        );
     }
 }
 

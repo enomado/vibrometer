@@ -7,12 +7,25 @@
 /// 4. IQ-демодуляция 1x по каждому обороту участка.
 /// 5. Усреднение амплитуды + circular mean фазы.
 use std::f64::consts::PI;
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 
-use arrow::array::{Int32Array, RecordBatchReader as _, UInt64Array, UInt8Array};
+use arrow::array::{
+    Int32Array,
+    RecordBatchReader as _,
+    UInt8Array,
+    UInt64Array,
+};
 use clap::Parser;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use vibro_analysis::signal::pll::{PllParams, PllPoint, interpolate_phase, run_pll};
+use vibro_analysis::signal::pll::{
+    PllParams,
+    PllPoint,
+    interpolate_phase,
+    run_pll,
+};
 
 const SYSTIMER_HZ: f64 = 16_000_000.0;
 
@@ -71,9 +84,7 @@ fn load_parquet(path: &Path) -> RecordingData {
             .and_then(|kv| kv.value.clone())
     };
 
-    let pga: f64 = meta_str("pga")
-        .and_then(|v| v.parse::<u8>().ok())
-        .unwrap_or(1) as f64;
+    let pga: f64 = meta_str("pga").and_then(|v| v.parse::<u8>().ok()).unwrap_or(1) as f64;
 
     // kp_ticks хранятся как JSON-массив "[123,456,...]"
     let kp_ticks: Vec<u64> = meta_str("kp_ticks")
@@ -92,7 +103,7 @@ fn load_parquet(path: &Path) -> RecordingData {
     let mut samples = Vec::new();
     for batch in reader {
         let batch = batch.unwrap();
-        let ch0_arr   = batch.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        let ch0_arr = batch.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
         let flags_arr = batch.column(2).as_any().downcast_ref::<UInt8Array>().unwrap();
 
         if has_tick {
@@ -143,11 +154,7 @@ fn detect_kp_ticks_from_flags(samples: &[Sample]) -> Vec<u64> {
 
 /// Возвращает (start_idx, end_idx) в массиве pll — диапазон оборотов с CV < threshold.
 /// Ищет наибольший непрерывный участок.
-fn find_steady_segment(
-    pll: &[PllPoint],
-    cv_threshold: f64,
-    min_revs: usize,
-) -> Option<(usize, usize)> {
+fn find_steady_segment(pll: &[PllPoint], cv_threshold: f64, min_revs: usize) -> Option<(usize, usize)> {
     // periods[i] = pll[i+1].smooth_period
     let periods: Vec<f64> = pll.windows(2).map(|w| w[0].smooth_period).collect();
     let n = periods.len();
@@ -161,8 +168,7 @@ fn find_steady_segment(
         while j <= n {
             let seg = &periods[i..j];
             let mean = seg.iter().copied().sum::<f64>() / seg.len() as f64;
-            let std = (seg.iter().map(|&p| (p - mean).powi(2)).sum::<f64>() / seg.len() as f64)
-                .sqrt();
+            let std = (seg.iter().map(|&p| (p - mean).powi(2)).sum::<f64>() / seg.len() as f64).sqrt();
             if std / mean < cv_threshold {
                 j += 1;
             } else {
@@ -188,13 +194,9 @@ fn find_steady_segment(
 ///
 /// phase=0 → пик вибрации совпадает с keyphasor mark.
 /// amplitude × 2 т.к. ‹cos²θ› = 0.5
-fn iq_1x_rev(
-    samples: &[Sample],
-    pll: &[PllPoint],
-    rev_k: usize,
-) -> (f64, f64) {
+fn iq_1x_rev(samples: &[Sample], pll: &[PllPoint], rev_k: usize) -> (f64, f64) {
     let tick_from = pll[rev_k].aligned_tick;
-    let tick_to   = pll[rev_k + 1].aligned_tick;
+    let tick_to = pll[rev_k + 1].aligned_tick;
 
     let mut i_sum = 0.0f64;
     let mut q_sum = 0.0f64;
@@ -297,7 +299,7 @@ fn analyze(path: &Path, num: u32, cv: f64, min_revs: usize) -> Result<AnalysisRe
 
     // IQ по каждому обороту участка
     let start_tick = rec.samples[0].tick;
-    let mut amps   = Vec::with_capacity(revs);
+    let mut amps = Vec::with_capacity(revs);
     let mut phases = Vec::with_capacity(revs);
     for k in seg_start..seg_end {
         let (amp, phase) = iq_1x_rev(&rec.samples, &pll, k);
@@ -305,15 +307,24 @@ fn analyze(path: &Path, num: u32, cv: f64, min_revs: usize) -> Result<AnalysisRe
         phases.push(phase);
     }
 
-    let mean_amp  = amps.iter().copied().sum::<f64>() / amps.len() as f64;
+    let mean_amp = amps.iter().copied().sum::<f64>() / amps.len() as f64;
     let phase_deg = circular_mean_deg(&phases);
-    let mean_rad  = phase_deg.to_radians();
+    let mean_rad = phase_deg.to_radians();
     let phase_std = circular_std_deg(&phases, mean_rad);
 
     let t_start_s = (pll[seg_start].aligned_tick - start_tick as f64) / SYSTIMER_HZ;
-    let t_end_s   = (pll[seg_end].aligned_tick   - start_tick as f64) / SYSTIMER_HZ;
+    let t_end_s = (pll[seg_end].aligned_tick - start_tick as f64) / SYSTIMER_HZ;
 
-    Ok(AnalysisResult { num, rpm, revs, amp: mean_amp, phase_deg, phase_std, t_start_s, t_end_s })
+    Ok(AnalysisResult {
+        num,
+        rpm,
+        revs,
+        amp: mean_amp,
+        phase_deg,
+        phase_std,
+        t_start_s,
+        t_end_s,
+    })
 }
 
 // --------------------------------------------------------------------------- //
@@ -357,7 +368,10 @@ fn main() {
         all_files
     } else {
         let wanted: std::collections::HashSet<u32> = cli.nums.iter().copied().collect();
-        all_files.into_iter().filter(|(n, _)| wanted.contains(n)).collect()
+        all_files
+            .into_iter()
+            .filter(|(n, _)| wanted.contains(n))
+            .collect()
     };
 
     if targets.is_empty() {
@@ -372,15 +386,16 @@ fn main() {
     println!("{}", "-".repeat(80));
 
     for (num, path) in targets {
-        let key     = format!("{:03}.parquet", num);
+        let key = format!("{:03}.parquet", num);
         let comment = comments.get(&key).map(|s| s.as_str()).unwrap_or("—");
 
         match analyze(&path, num, cli.cv, cli.min_revs) {
-            Ok(r) => println!(
-                "{:>3}  {:<16}  {:>6.1}  {:>5}  {:>12.1}  {:>7.1}  {:>5.1}  {:.1}–{:.1} с",
-                r.num, comment, r.rpm, r.revs, r.amp, r.phase_deg, r.phase_std,
-                r.t_start_s, r.t_end_s,
-            ),
+            Ok(r) => {
+                println!(
+                    "{:>3}  {:<16}  {:>6.1}  {:>5}  {:>12.1}  {:>7.1}  {:>5.1}  {:.1}–{:.1} с",
+                    r.num, comment, r.rpm, r.revs, r.amp, r.phase_deg, r.phase_std, r.t_start_s, r.t_end_s,
+                )
+            }
             Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),
         }
     }

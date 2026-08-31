@@ -159,7 +159,8 @@ pub(crate) fn current_measurement(
     range: RecRange,
 ) -> Option<(Rpm, &'static str, [VibroVector; 2])> {
     let (samples, sample_rate, pga) = current_view_samples(shared, view_recording, range)?;
-    let (rpm, source, vv_ch0, vv_ch1) = analyze_block(&samples, sample_rate, pga, rpm_search_min, rpm_search_max)?;
+    let (rpm, source, vv_ch0, vv_ch1) =
+        analyze_block(&samples, sample_rate, pga, rpm_search_min, rpm_search_max)?;
     Some((rpm, source, [vv_ch0, vv_ch1]))
 }
 
@@ -170,7 +171,7 @@ pub(crate) fn current_measurement(
 /// Результат IQ-демодуляции в одной точке (один оборот).
 pub(crate) struct OrderPoint {
     /// Время середины оборота (секунды от start_tick).
-    pub(crate) t_mid: f64,
+    pub(crate) t_mid:     f64,
     /// 1x вибровектор ch0 (после LPF).
     pub(crate) vv_ch0_1x: VibroVector,
     /// 1x вибровектор ch1 (после LPF).
@@ -180,7 +181,7 @@ pub(crate) struct OrderPoint {
     /// 2x вибровектор ch1 (после LPF).
     pub(crate) vv_ch1_2x: VibroVector,
     /// RPM этого оборота (из PLL smooth_period).
-    pub(crate) rpm: f64,
+    pub(crate) rpm:       f64,
 }
 
 /// IQ-демодуляция 1x/2x по оборотам.
@@ -215,10 +216,14 @@ pub(crate) fn order_track(
         let tick_from = w[0].aligned_tick;
         let tick_to = w[1].aligned_tick;
 
-        let mut i0_1x = 0.0f64; let mut q0_1x = 0.0f64;
-        let mut i1_1x = 0.0f64; let mut q1_1x = 0.0f64;
-        let mut i0_2x = 0.0f64; let mut q0_2x = 0.0f64;
-        let mut i1_2x = 0.0f64; let mut q1_2x = 0.0f64;
+        let mut i0_1x = 0.0f64;
+        let mut q0_1x = 0.0f64;
+        let mut i1_1x = 0.0f64;
+        let mut q1_1x = 0.0f64;
+        let mut i0_2x = 0.0f64;
+        let mut q0_2x = 0.0f64;
+        let mut i1_2x = 0.0f64;
+        let mut q1_2x = 0.0f64;
         let mut n = 0usize;
 
         // Пропускаем сэмплы до начала этого оборота (на случай если
@@ -242,10 +247,14 @@ pub(crate) fn order_track(
             let (sin1, cos1) = theta.sin_cos();
             let (sin2, cos2) = (2.0 * theta).sin_cos();
 
-            i0_1x += x0 * cos1; q0_1x += x0 * sin1;
-            i1_1x += x1 * cos1; q1_1x += x1 * sin1;
-            i0_2x += x0 * cos2; q0_2x += x0 * sin2;
-            i1_2x += x1 * cos2; q1_2x += x1 * sin2;
+            i0_1x += x0 * cos1;
+            q0_1x += x0 * sin1;
+            i1_1x += x1 * cos1;
+            q1_1x += x1 * sin1;
+            i0_2x += x0 * cos2;
+            q0_2x += x0 * sin2;
+            i1_2x += x1 * cos2;
+            q1_2x += x1 * sin2;
             n += 1;
             j += 1;
         }
@@ -254,9 +263,7 @@ pub(crate) fn order_track(
             continue;
         }
         let c = n as f64;
-        let iq_to_vv = |i: f64, q: f64| {
-            VibroVector::new(2.0 * ((i / c).hypot(q / c)), (q / c).atan2(i / c))
-        };
+        let iq_to_vv = |i: f64, q: f64| VibroVector::new(2.0 * ((i / c).hypot(q / c)), (q / c).atan2(i / c));
 
         let mut vv_ch0_1x = iq_to_vv(i0_1x, q0_1x);
         let mut vv_ch1_1x = iq_to_vv(i1_1x, q1_1x);
@@ -267,9 +274,8 @@ pub(crate) fn order_track(
         // плюс зеркало направления отсчёта фазы.
         // Коррекция: corrected = −phase + π/2.
         if velocity_sensor {
-            let correct = |vv: VibroVector| {
-                VibroVector::new(vv.amplitude, -vv.phase + std::f64::consts::FRAC_PI_2)
-            };
+            let correct =
+                |vv: VibroVector| VibroVector::new(vv.amplitude, -vv.phase + std::f64::consts::FRAC_PI_2);
             vv_ch0_1x = correct(vv_ch0_1x);
             vv_ch1_1x = correct(vv_ch1_1x);
             vv_ch0_2x = correct(vv_ch0_2x);
@@ -277,8 +283,8 @@ pub(crate) fn order_track(
         }
 
         results.push(OrderPoint {
-            t_mid:     (tick_from - start_tick as f64) / systimer_hz,
-            rpm:       w[0].rpm(systimer_hz),
+            t_mid: (tick_from - start_tick as f64) / systimer_hz,
+            rpm: w[0].rpm(systimer_hz),
             vv_ch0_1x,
             vv_ch1_1x,
             vv_ch0_2x,
@@ -308,10 +314,14 @@ pub(crate) fn smooth_order_points(pts: Vec<OrderPoint>, window: usize) -> Vec<Or
         let to = (i + window - half).min(n);
         let count = (to - from) as f64;
 
-        let mut i0_1x = 0.0f64; let mut q0_1x = 0.0f64;
-        let mut i1_1x = 0.0f64; let mut q1_1x = 0.0f64;
-        let mut i0_2x = 0.0f64; let mut q0_2x = 0.0f64;
-        let mut i1_2x = 0.0f64; let mut q1_2x = 0.0f64;
+        let mut i0_1x = 0.0f64;
+        let mut q0_1x = 0.0f64;
+        let mut i1_1x = 0.0f64;
+        let mut q1_1x = 0.0f64;
+        let mut i0_2x = 0.0f64;
+        let mut q0_2x = 0.0f64;
+        let mut i1_2x = 0.0f64;
+        let mut q1_2x = 0.0f64;
 
         for p in &pts[from..to] {
             i0_1x += p.vv_ch0_1x.amplitude * p.vv_ch0_1x.phase.cos();
@@ -324,9 +334,8 @@ pub(crate) fn smooth_order_points(pts: Vec<OrderPoint>, window: usize) -> Vec<Or
             q1_2x += p.vv_ch1_2x.amplitude * p.vv_ch1_2x.phase.sin();
         }
 
-        let avg = |i: f64, q: f64| {
-            VibroVector::new((i / count).hypot(q / count), (q / count).atan2(i / count))
-        };
+        let avg =
+            |i: f64, q: f64| VibroVector::new((i / count).hypot(q / count), (q / count).atan2(i / count));
 
         out.push(OrderPoint {
             t_mid:     pts[i].t_mid,
@@ -354,7 +363,12 @@ pub(crate) fn mean_1x_in_range(pts: &[OrderPoint], t_from: f64, t_to: f64) -> Op
             count += 1;
         }
     }
-    if count == 0 { return None; }
+    if count == 0 {
+        return None;
+    }
     let n = count as f64;
-    Some(VibroVector::new((i_acc / n).hypot(q_acc / n), (q_acc / n).atan2(i_acc / n)))
+    Some(VibroVector::new(
+        (i_acc / n).hypot(q_acc / n),
+        (q_acc / n).atan2(i_acc / n),
+    ))
 }

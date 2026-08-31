@@ -1,11 +1,26 @@
 use std::collections::VecDeque;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{
+    Duration,
+    Instant,
+};
 
-use arrow::array::{Int32Array, RecordBatchReader as _, UInt64Array, UInt8Array};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{
+    Int32Array,
+    RecordBatchReader as _,
+    UInt8Array,
+    UInt64Array,
+};
+use arrow::datatypes::{
+    DataType,
+    Field,
+    Schema,
+};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -122,13 +137,19 @@ pub(crate) fn save_recording(rec: &Recording) -> PathBuf {
 
     write_parquet(&path, rec);
 
-    eprintln!("saved recording: {} ({} samples)", path.display(), rec.samples.len());
+    eprintln!(
+        "saved recording: {} ({} samples)",
+        path.display(),
+        rec.samples.len()
+    );
     path
 }
 
 /// Перезаписать существующий parquet-файл (обновление metadata, например selection).
 pub(crate) fn resave_recording(rec: &Recording) {
-    if rec.filename.is_empty() { return; }
+    if rec.filename.is_empty() {
+        return;
+    }
     let path = recordings_dir().join(&rec.filename);
     write_parquet(&path, rec);
 }
@@ -150,7 +171,11 @@ fn write_parquet(path: &Path, rec: &Recording) {
 
     let kp_ticks_json = format!(
         "[{}]",
-        rec.kp_ticks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",")
+        rec.kp_ticks
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
     );
     let mut meta = vec![
         parquet::file::metadata::KeyValue {
@@ -187,10 +212,7 @@ fn parquet_meta_str<'a>(
     kv: Option<&'a Vec<parquet::file::metadata::KeyValue>>,
     key: &str,
 ) -> Option<&'a str> {
-    kv?.iter()
-        .find(|e| e.key == key)?
-        .value
-        .as_deref()
+    kv?.iter().find(|e| e.key == key)?.value.as_deref()
 }
 
 /// Загрузить одну запись из parquet-файла.
@@ -198,10 +220,7 @@ fn load_recording(path: &Path) -> Recording {
     let file = fs::File::open(path).unwrap();
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
 
-    let kv = builder
-        .metadata()
-        .file_metadata()
-        .key_value_metadata();
+    let kv = builder.metadata().file_metadata().key_value_metadata();
 
     let sample_rate = parquet_meta_str(kv, "sample_rate")
         .and_then(|v| v.parse::<u16>().ok())
@@ -230,8 +249,8 @@ fn load_recording(path: &Path) -> Recording {
         .unwrap_or(1);
 
     // Selection из metadata (JSON, опционально).
-    let selection: Option<crate::strip::Selection> = parquet_meta_str(kv, "selection")
-        .and_then(|s| serde_json::from_str(s).ok());
+    let selection: Option<crate::strip::Selection> =
+        parquet_meta_str(kv, "selection").and_then(|s| serde_json::from_str(s).ok());
 
     let reader = builder.build().unwrap();
 
@@ -271,7 +290,14 @@ fn load_recording(path: &Path) -> Recording {
     }
 
     let filename = path.file_name().unwrap().to_string_lossy().into_owned();
-    Recording { samples, sample_rate, pga, kp_ticks, filename, selection }
+    Recording {
+        samples,
+        sample_rate,
+        pga,
+        kp_ticks,
+        filename,
+        selection,
+    }
 }
 
 /// Загрузить все записи из recordings/ (сортировка по имени файла).
@@ -292,7 +318,12 @@ pub(crate) fn load_all_recordings() -> Vec<Recording> {
     let mut recordings = Vec::with_capacity(paths.len());
     for path in &paths {
         let rec = load_recording(path);
-        eprintln!("loaded: {} ({} samples, {}Hz)", path.display(), rec.samples.len(), rec.sample_rate);
+        eprintln!(
+            "loaded: {} ({} samples, {}Hz)",
+            path.display(),
+            rec.samples.len(),
+            rec.sample_rate
+        );
         recordings.push(rec);
     }
     recordings
@@ -307,69 +338,69 @@ pub(crate) enum RecordMode {
 pub(crate) struct Shared {
     /// Кольцевой буфер последних сэмплов для live-осциллограммы.
     /// Хранит до LIVE_BUF_SIZE сэмплов. Каждый Sample несёт свой tick.
-    pub(crate) live_buf:          VecDeque<Sample>,
+    pub(crate) live_buf:            VecDeque<Sample>,
     /// Текущий sample_rate (из последнего пакета)
-    pub(crate) sample_rate:       SampleRateHz,
+    pub(crate) sample_rate:         SampleRateHz,
     /// Статус TCP
-    pub(crate) status:            ConnStatus,
+    pub(crate) status:              ConnStatus,
     /// Идёт ли запись
-    pub(crate) recording:         bool,
+    pub(crate) recording:           bool,
     /// Режим записи: непрерывно или фиксированное число оборотов.
-    pub(crate) record_mode:       RecordMode,
+    pub(crate) record_mode:         RecordMode,
     /// Сколько оборотов нужно записать в режиме Revolutions.
-    pub(crate) record_revs:       usize,
+    pub(crate) record_revs:         usize,
     /// Ждём ли стартового keyphasor для записи по оборотам.
-    pub(crate) rec_waiting_kp:    bool,
+    pub(crate) rec_waiting_kp:      bool,
     /// Сколько полных оборотов уже захвачено в текущей записи.
-    pub(crate) rec_captured_revs: usize,
+    pub(crate) rec_captured_revs:   usize,
     /// Буфер записи (каждый Sample несёт свой tick)
-    pub(crate) rec_buf:           Vec<Sample>,
+    pub(crate) rec_buf:             Vec<Sample>,
     /// Keyphasor-тики, попавшие в текущую запись.
-    pub(crate) rec_kp_ticks:      Vec<u64>,
+    pub(crate) rec_kp_ticks:        Vec<u64>,
     /// Завершённые записи (Record → Stop)
-    pub(crate) recordings:        Vec<Recording>,
+    pub(crate) recordings:          Vec<Recording>,
     /// Счётчик принятых сэмплов
-    pub(crate) total_samples:     u64,
+    pub(crate) total_samples:       u64,
     /// Счётчик keyphasor-событий
-    pub(crate) keyphasor_count:   u64,
+    pub(crate) keyphasor_count:     u64,
     /// Последний seq
-    pub(crate) last_seq:          PacketSeq,
+    pub(crate) last_seq:            PacketSeq,
     /// Время прихода последнего пакета
-    pub(crate) last_packet_at:    Option<Instant>,
+    pub(crate) last_packet_at:      Option<Instant>,
     /// Время прихода последнего keyphasor-импульса (для индикатора в UI).
-    pub(crate) last_keyphasor_at: Option<Instant>,
+    pub(crate) last_keyphasor_at:   Option<Instant>,
     /// Авто-запись: ждём первого KP-фронта для старта записи.
     /// Устанавливается кнопкой "Auto" в UI; сбрасывается при старте или отмене.
-    pub(crate) auto_rec_armed: bool,
+    pub(crate) auto_rec_armed:      bool,
     /// Время последнего KP во время авто-записи.
     /// Авто-остановка если elapsed > AUTO_REC_IDLE_TIMEOUT.
     pub(crate) auto_rec_last_kp_at: Option<Instant>,
     /// Режим Auto+: после завершения записи автоматически re-arm (ждём следующий триггер).
     /// Цикл: armed → запись → finish → re-arm → armed → …
-    pub(crate) auto_rec_plus: bool,
+    pub(crate) auto_rec_plus:       bool,
     /// Очередь команд для отправки firmware.
     /// UI пишет, TCP-поток вычитывает и отправляет.
-    pub(crate) cmd_queue:         Vec<Command>,
+    pub(crate) cmd_queue:           Vec<Command>,
     /// Последняя отправленная, но ещё не подтверждённая потоком команда PGA.
-    pub(crate) pending_pga:       Option<u8>,
+    pub(crate) pending_pga:         Option<u8>,
     /// Последняя отправленная, но ещё не подтверждённая потоком команда rate.
-    pub(crate) pending_rate:      Option<SampleRateHz>,
+    pub(crate) pending_rate:        Option<SampleRateHz>,
     /// Когда последний SetDataRate ушёл в firmware и мы ждём новый packet_rate.
-    pending_rate_since:           Option<Instant>,
+    pending_rate_since:             Option<Instant>,
     /// Кольцевой буфер вибровекторов по оборотам (live-тренд).
-    pub(crate) rev_trend:         VecDeque<RevMeasurement>,
+    pub(crate) rev_trend:           VecDeque<RevMeasurement>,
     /// Сэмплы текущего (незавершённого) оборота для live-тренда.
-    pub(crate) rev_buf:           Vec<Sample>,
+    pub(crate) rev_buf:             Vec<Sample>,
     /// Все keyphasor-тики за сессию (абсолютные systimer ticks).
-    pub(crate) kp_ticks:          Vec<u64>,
+    pub(crate) kp_ticks:            Vec<u64>,
     /// total_samples на момент предыдущего KP (для подсчёта семплов между пульсами).
-    pub(crate) kp_last_total:     u64,
+    pub(crate) kp_last_total:       u64,
     /// Текущий PGA (из последнего пакета firmware). Для нормализации: raw / pga.
-    pub(crate) pga:               u8,
+    pub(crate) pga:                 u8,
     /// Желаемый PGA — UI задаёт при старте, TCP-поток отправляет при коннекте.
-    pub(crate) desired_pga:       u8,
+    pub(crate) desired_pga:         u8,
     /// Желаемый sample rate — UI задаёт при старте, TCP-поток отправляет при коннекте.
-    pub(crate) desired_rate:      SampleRateHz,
+    pub(crate) desired_rate:        SampleRateHz,
 }
 
 /// Размер live-буфера: ~4 секунды при 2 кГц.
@@ -425,12 +456,14 @@ fn auto_trigger_check(kp_ticks: &[u64]) -> bool {
     }
 
     // Стабильность: coefficient of variation < порога.
-    let variance = periods.iter()
+    let variance = periods
+        .iter()
         .map(|&p| {
             let diff = p as f64 - mean;
             diff * diff
         })
-        .sum::<f64>() / periods.len() as f64;
+        .sum::<f64>()
+        / periods.len() as f64;
     let cv = variance.sqrt() / mean;
     if cv > AUTO_TRIGGER_MAX_PERIOD_CV {
         return false;
@@ -442,36 +475,36 @@ fn auto_trigger_check(kp_ticks: &[u64]) -> bool {
 impl Shared {
     pub(crate) fn new() -> Self {
         Self {
-            live_buf:          VecDeque::with_capacity(LIVE_BUF_SIZE),
-            sample_rate:       SampleRateHz::ZERO,
-            status:            ConnStatus::Listening,
-            recording:         false,
-            record_mode:       RecordMode::Continuous,
-            record_revs:       1,
-            rec_waiting_kp:    false,
-            rec_captured_revs: 0,
-            rec_buf:           Vec::new(),
-            rec_kp_ticks:      Vec::new(),
-            recordings:        Vec::new(),
-            total_samples:     0,
-            keyphasor_count:   0,
-            last_seq:          PacketSeq::ZERO,
-            last_packet_at:    None,
-            last_keyphasor_at: None,
-            auto_rec_armed: false,
+            live_buf:            VecDeque::with_capacity(LIVE_BUF_SIZE),
+            sample_rate:         SampleRateHz::ZERO,
+            status:              ConnStatus::Listening,
+            recording:           false,
+            record_mode:         RecordMode::Continuous,
+            record_revs:         1,
+            rec_waiting_kp:      false,
+            rec_captured_revs:   0,
+            rec_buf:             Vec::new(),
+            rec_kp_ticks:        Vec::new(),
+            recordings:          Vec::new(),
+            total_samples:       0,
+            keyphasor_count:     0,
+            last_seq:            PacketSeq::ZERO,
+            last_packet_at:      None,
+            last_keyphasor_at:   None,
+            auto_rec_armed:      false,
             auto_rec_last_kp_at: None,
-            auto_rec_plus: false,
-            cmd_queue:         Vec::new(),
-            pending_pga:       None,
-            pending_rate:      None,
-            pending_rate_since: None,
-            rev_trend:         VecDeque::with_capacity(REV_TREND_SIZE),
-            rev_buf:           Vec::new(),
-            kp_ticks:          Vec::new(),
-            kp_last_total:     0,
-            pga:               1,
-            desired_pga:       1,
-            desired_rate:      SampleRateHz::ZERO,
+            auto_rec_plus:       false,
+            cmd_queue:           Vec::new(),
+            pending_pga:         None,
+            pending_rate:        None,
+            pending_rate_since:  None,
+            rev_trend:           VecDeque::with_capacity(REV_TREND_SIZE),
+            rev_buf:             Vec::new(),
+            kp_ticks:            Vec::new(),
+            kp_last_total:       0,
+            pga:                 1,
+            desired_pga:         1,
+            desired_rate:        SampleRateHz::ZERO,
         }
     }
 
@@ -619,10 +652,15 @@ pub(crate) fn process_recording_sample(shared: &mut Shared, sample: Sample) {
 
 #[cfg(test)]
 mod tests {
-    use super::Shared;
-    use std::time::{Duration, Instant};
+    use std::time::{
+        Duration,
+        Instant,
+    };
+
     use vibro_protocol::Command;
     use vibro_types::SampleRateHz;
+
+    use super::Shared;
 
     #[test]
     fn enqueue_command_replaces_pending_pga() {
@@ -687,9 +725,16 @@ mod tests {
     /// участок плато (где RPM стабилен), затем сравнивает CV.
     #[test]
     fn whittaker_vs_pll_on_real_recordings() {
-        use super::{load_all_recordings, SYSTIMER_HZ};
-        use vibro_analysis::signal::pll::{PllParams, run_pll};
+        use vibro_analysis::signal::pll::{
+            PllParams,
+            run_pll,
+        };
         use vibro_analysis::signal::spline::smoothing_spline;
+
+        use super::{
+            SYSTIMER_HZ,
+            load_all_recordings,
+        };
 
         let recordings = load_all_recordings();
         if recordings.is_empty() {
@@ -724,12 +769,7 @@ mod tests {
                 if mean < 300.0 {
                     continue; // слишком медленно, не плато
                 }
-                let std = (rpms
-                    .iter()
-                    .map(|x| (x - mean).powi(2))
-                    .sum::<f64>()
-                    / rpms.len() as f64)
-                    .sqrt();
+                let std = (rpms.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / rpms.len() as f64).sqrt();
                 let cv = std / mean;
 
                 // Дополнительная проверка: сырые интервалы тоже должны быть стабильными.
@@ -749,10 +789,14 @@ mod tests {
                 // Если |slope/mean| > 1% за окно → не плато (разгон/выбег).
                 let n_ri = raw_intervals.len() as f64;
                 let x_mean = (n_ri - 1.0) / 2.0;
-                let slope: f64 = raw_intervals.iter().enumerate()
+                let slope: f64 = raw_intervals
+                    .iter()
+                    .enumerate()
                     .map(|(j, &v)| (j as f64 - x_mean) * (v - raw_mean))
                     .sum::<f64>()
-                    / raw_intervals.iter().enumerate()
+                    / raw_intervals
+                        .iter()
+                        .enumerate()
                         .map(|(j, _)| (j as f64 - x_mean).powi(2))
                         .sum::<f64>();
                 let relative_slope = (slope * n_ri / raw_mean).abs();
@@ -811,12 +855,7 @@ mod tests {
 
             let cv_of = |vals: &[f64]| -> f64 {
                 let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-                let std = (vals
-                    .iter()
-                    .map(|x| (x - mean).powi(2))
-                    .sum::<f64>()
-                    / vals.len() as f64)
-                    .sqrt();
+                let std = (vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / vals.len() as f64).sqrt();
                 std / mean
             };
 
@@ -847,10 +886,7 @@ mod tests {
         }
 
         eprintln!("\ntested {} recordings with plateau", tested);
-        assert!(
-            tested > 0,
-            "no recordings with suitable plateau found"
-        );
+        assert!(tested > 0, "no recordings with suitable plateau found");
     }
 }
 
@@ -879,14 +915,17 @@ pub(crate) fn process_keyphasor(shared: &mut Shared) {
                 }
             }
             // KP-тики триггерного окна тоже попадают в запись.
-            shared.rec_kp_ticks.extend_from_slice(&shared.kp_ticks[trigger_start_idx..]);
+            shared
+                .rec_kp_ticks
+                .extend_from_slice(&shared.kp_ticks[trigger_start_idx..]);
 
             // Фиксируем время старта для таймаута.
             shared.auto_rec_last_kp_at = Some(Instant::now());
 
             crate::sound::beep_rec_start();
         }
-    } else if shared.recording && shared.record_mode == RecordMode::Continuous
+    } else if shared.recording
+        && shared.record_mode == RecordMode::Continuous
         && shared.auto_rec_last_kp_at.is_some()
     {
         // Авто-запись идёт — обновляем время последнего KP.
@@ -912,10 +951,7 @@ pub(crate) fn process_keyphasor(shared: &mut Shared) {
         if shared.rev_trend.len() >= REV_TREND_SIZE {
             shared.rev_trend.pop_front();
         }
-        shared.rev_trend.push_back(RevMeasurement {
-            vv:  [vv0, vv1],
-            rpm,
-        });
+        shared.rev_trend.push_back(RevMeasurement { vv: [vv0, vv1], rpm });
 
         shared.rev_buf.clear();
     }

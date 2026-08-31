@@ -19,7 +19,13 @@ fn phase_to_screen_dir(phase_rad: f64, rotation_rad: f32, mirror: bool) -> egui:
     egui::vec2(x, y)
 }
 
-fn vector_endpoint(center: egui::Pos2, radius: f32, vv: VibroVector, rotation_rad: f32, mirror: bool) -> egui::Pos2 {
+fn vector_endpoint(
+    center: egui::Pos2,
+    radius: f32,
+    vv: VibroVector,
+    rotation_rad: f32,
+    mirror: bool,
+) -> egui::Pos2 {
     center + phase_to_screen_dir(vv.phase, rotation_rad, mirror) * radius
 }
 
@@ -74,7 +80,10 @@ pub(crate) fn draw_polar_view(
                 label_deg.to_radians() + rotation_rad
             };
             let dir = egui::vec2(effective_rad.sin(), -effective_rad.cos());
-            painter.line_segment([center, center + dir * radius], egui::Stroke::new(1.0, axis_color));
+            painter.line_segment(
+                [center, center + dir * radius],
+                egui::Stroke::new(1.0, axis_color),
+            );
             let label_pos = center + dir * (radius + 8.0);
             let align = dir_to_align(dir);
             painter.text(label_pos, align, label, egui::FontId::proportional(12.0), color);
