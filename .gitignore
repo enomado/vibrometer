@@ -7,4 +7,4 @@ firmware/config.toml
 
 # Локальные заметки и настройки ассистента — репозиторий публичный.
 .claude/
-CLAUDE.md
+CLAUDE.local.md
