@@ -1,0 +1,116 @@
+use vibro_protocol::Command;
+#[cfg(feature = "alloc")]
+use vibro_protocol::{
+    Frame,
+    FrameOwned,
+    KpEvent,
+    PackedPacket,
+    Packet,
+    Sample,
+};
+use vibro_types::SampleRateHz;
+#[cfg(feature = "alloc")]
+use vibro_types::{
+    AdcCount,
+    PacketSeq,
+};
+
+// Фиксированные payload'ы Postcard 1.1.3. Проверяем байты в обе стороны,
+// поскольку round-trip сам по себе не ловит несовместимое изменение формата.
+#[test]
+fn commands() {
+    let mut buf = [0; 16];
+    let set_pga = [0, 8];
+    let set_rate = [1, 0xD0, 0x0F];
+
+    assert_eq!(
+        postcard::to_slice(&Command::SetPga(8), &mut buf).unwrap(),
+        &set_pga
+    );
+    assert_eq!(
+        postcard::to_slice(&Command::SetDataRate(SampleRateHz(2000)), &mut buf).unwrap(),
+        &set_rate
+    );
+    assert!(matches!(
+        postcard::from_bytes(&set_pga).unwrap(),
+        Command::SetPga(8)
+    ));
+    assert!(matches!(
+        postcard::from_bytes(&set_rate).unwrap(),
+        Command::SetDataRate(SampleRateHz(2000))
+    ));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn data_frame() {
+    let mut buf = [0; 16];
+    let payload = [0, 7, 0xD0, 0x0F, 8, 1, 0x81, 1, 6, 3, 0x80, 1];
+    let frame = Frame::Data(Packet {
+        seq:         PacketSeq(7),
+        sample_rate: SampleRateHz(2000),
+        pga:         8,
+        samples:     &[Sample {
+            ch0:   AdcCount(-65),
+            ch1:   AdcCount(3),
+            flags: 3,
+            tick:  128,
+        }],
+    });
+
+    assert_eq!(postcard::to_slice(&frame, &mut buf).unwrap(), &payload);
+    let FrameOwned::Data(packet) = postcard::from_bytes(&payload).unwrap() else {
+        panic!("ожидался кадр Data");
+    };
+    assert_eq!(packet.seq, PacketSeq(7));
+    assert_eq!(packet.sample_rate, SampleRateHz(2000));
+    assert_eq!(packet.pga, 8);
+    assert!(matches!(
+        packet.samples.as_slice(),
+        [Sample {
+            ch0:   AdcCount(-65),
+            ch1:   AdcCount(3),
+            flags: 3,
+            tick:  128,
+        }]
+    ));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn packed_data_frame() {
+    let mut buf = [0; 16];
+    let sample = [0xFF, 0xFF, 0xBF, 3, 0, 0];
+    let payload = [1, 7, 0xD0, 0x0F, 8, 0x80, 1, 6, 0xFF, 0xFF, 0xBF, 3, 0, 0];
+    let frame = Frame::DataPacked(PackedPacket {
+        seq:         PacketSeq(7),
+        sample_rate: SampleRateHz(2000),
+        pga:         8,
+        base_tick:   128,
+        samples:     &sample,
+    });
+
+    assert_eq!(postcard::to_slice(&frame, &mut buf).unwrap(), &payload);
+    let FrameOwned::DataPacked(packet) = postcard::from_bytes(&payload).unwrap() else {
+        panic!("ожидался кадр DataPacked");
+    };
+    assert_eq!(packet.seq, PacketSeq(7));
+    assert_eq!(packet.sample_rate, SampleRateHz(2000));
+    assert_eq!(packet.pga, 8);
+    assert_eq!(packet.base_tick, 128);
+    assert_eq!(packet.samples.as_slice(), sample);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn keyphasor_frame() {
+    let mut buf = [0; 16];
+    let payload = [2, 0x80, 1];
+    let frame = Frame::Keyphasor(KpEvent { tick: 128 });
+
+    assert_eq!(postcard::to_slice(&frame, &mut buf).unwrap(), &payload);
+    assert!(matches!(
+        postcard::from_bytes(&payload).unwrap(),
+        FrameOwned::Keyphasor(KpEvent { tick: 128 })
+    ));
+}
