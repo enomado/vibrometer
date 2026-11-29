@@ -1,0 +1,401 @@
+//! Балансировка по записям приёмника: вектор 1× пуска из записи и окна,
+//! расчёт корректирующего груза методом коэффициентов влияния.
+//!
+//! # Конвенция фазы и угла
+//!
+//! Фаза вектора пуска — запаздывание пика 1× после метки оборота:
+//! сигнал x(θ) = A·cos(θ − φ), где θ растёт от 0 на метке до 2π к следующей.
+//! Так считает `order_track` без переключателей `invert_ch0` и `velocity_sensor`.
+//!
+//! Угол груза отсчитывается от метки keyphasor **против направления вращения** —
+//! в том порядке, в каком точки ротора проходят мимо неподвижного датчика.
+//! Груз на угле β проходит датчик на θ = β, и отклик линеен по m·e^{jβ}. Поэтому
+//! `solve_1plane` возвращает угол в той же конвенции.
+//!
+//! Переключатель `velocity_sensor` в окне приёмника меняет знак фазы (−φ + π/2).
+//! Постоянный сдвиг сократился бы в коэффициенте влияния, а смена знака
+//! переворачивает направление отсчёта угла. Инверсия канала (множитель −1)
+//! сокращается, но балансировка не принимает и её: вектор пуска не зависит
+//! от настроек отображения.
+
+use vibro_analysis::balance::influence::{
+    BalanceError,
+    Correction,
+    TrialQuality,
+    TrialWeight,
+    check_trial_response,
+    solve_1plane,
+};
+use vibro_analysis::math::complex::VibroVector;
+use vibro_analysis::signal::pll::{
+    PllParams,
+    run_pll,
+};
+use vibro_types::Rpm;
+
+use crate::order_tracking::{
+    Channel,
+    mean_1x_in_range,
+    order_track,
+};
+use crate::recording_file::{
+    Recording,
+    SYSTIMER_HZ,
+    Selection,
+};
+
+/// Почему из записи нельзя получить вектор пуска.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunError {
+    /// В записи нет сэмплов.
+    EmptyRecording,
+    /// PLL нужно хотя бы три метки оборота, чтобы получить два полных оборота.
+    TooFewKeyphasorMarks { found: usize },
+    /// В окне нет ни одного оборота, обе границы которого лежат в записи.
+    NoFullRevolutionInWindow { window: Selection },
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::EmptyRecording => write!(f, "в записи нет сэмплов"),
+            RunError::TooFewKeyphasorMarks { found } => {
+                write!(f, "в записи {found} меток оборота, нужно хотя бы 3")
+            }
+            RunError::NoFullRevolutionInWindow { window } => {
+                write!(
+                    f,
+                    "в окне {:.3}–{:.3} с нет полного оборота",
+                    window.t_from, window.t_to
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RunError {
+}
+
+/// Вектор 1× одного пуска.
+#[derive(Debug, Clone, Copy)]
+pub struct RunMeasurement {
+    /// Средний 1× по оборотам окна: амплитуда в LSB при PGA 1,
+    /// фаза — запаздывание после метки (см. конвенцию модуля).
+    pub vector:      VibroVector,
+    /// Число полных оборотов, середина которых попала в окно.
+    pub revolutions: usize,
+    /// Средние обороты по этим оборотам.
+    pub rpm:         Rpm,
+}
+
+/// Окно на всю запись: секунды от первого до последнего сэмпла.
+///
+/// Предусловие: запись не пуста.
+pub fn whole_recording(rec: &Recording) -> Selection {
+    let first = rec.samples.first().unwrap().tick;
+    let last = rec.samples.last().unwrap().tick;
+    Selection {
+        t_from: 0.0,
+        t_to:   (last - first) as f64 / SYSTIMER_HZ,
+    }
+}
+
+/// Вектор 1× пуска: PLL по меткам записи, IQ-демодуляция `order_track`,
+/// среднее по оборотам, середина которых лежит в `window`.
+///
+/// `window` — секунды от первого сэмпла записи, как `Recording::selection`.
+pub fn measure_run(
+    rec: &Recording,
+    window: &Selection,
+    channel: Channel,
+) -> Result<RunMeasurement, RunError> {
+    let Some(first) = rec.samples.first() else {
+        return Err(RunError::EmptyRecording);
+    };
+    if rec.kp_ticks.len() < 3 {
+        return Err(RunError::TooFewKeyphasorMarks {
+            found: rec.kp_ticks.len(),
+        });
+    }
+
+    let pll = run_pll(&rec.kp_ticks, &PllParams::default_16mhz());
+    // Без invert_ch0 и velocity_sensor: см. конвенцию в заголовке модуля.
+    let points = order_track(&rec.samples, &pll, first.tick, SYSTIMER_HZ, rec.pga, false, false);
+    let in_window: Vec<f64> = points
+        .iter()
+        .filter(|p| p.t_mid >= window.t_from && p.t_mid <= window.t_to)
+        .map(|p| p.rpm)
+        .collect();
+    if in_window.is_empty() {
+        return Err(RunError::NoFullRevolutionInWindow {
+            window: window.clone(),
+        });
+    }
+
+    // Точки в окне есть — среднее существует.
+    let vector = mean_1x_in_range(&points, channel, window.t_from, window.t_to).unwrap();
+    let rpm = in_window.iter().sum::<f64>() / in_window.len() as f64;
+    Ok(RunMeasurement {
+        vector,
+        revolutions: in_window.len(),
+        rpm: Rpm::new(rpm),
+    })
+}
+
+/// Результат одноплоскостной балансировки.
+#[derive(Debug, Clone, Copy)]
+pub struct OnePlaneBalance {
+    /// Корректирующий груз; угол — от метки против вращения.
+    pub correction:    Correction,
+    /// |V1 − V0| / |V0|.
+    pub trial_ratio:   f64,
+    pub trial_quality: TrialQuality,
+    /// Относительное изменение оборотов пробного пуска к начальному:
+    /// (rpm1 − rpm0) / rpm0. Коэффициент влияния зависит от оборотов,
+    /// пуски на разных оборотах дают неверный груз.
+    pub rpm_change:    f64,
+}
+
+/// Груз в одной плоскости по начальному и пробному пускам.
+///
+/// `trial.angle_rad` — угол пробного груза от метки против вращения.
+pub fn balance_1plane(
+    initial: &RunMeasurement,
+    with_trial: &RunMeasurement,
+    trial: TrialWeight,
+) -> Result<OnePlaneBalance, BalanceError> {
+    let correction = solve_1plane(initial.vector, with_trial.vector, trial)?;
+    let (trial_ratio, trial_quality) = check_trial_response(initial.vector, with_trial.vector);
+    let rpm_change = (with_trial.rpm.as_f64() - initial.rpm.as_f64()) / initial.rpm.as_f64();
+    Ok(OnePlaneBalance {
+        correction,
+        trial_ratio,
+        trial_quality,
+        rpm_change,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::TAU;
+
+    use vibro_protocol::Sample;
+    use vibro_types::{
+        AdcCount,
+        AngleDeg,
+        SampleRateHz,
+    };
+
+    use super::*;
+    use crate::recording_file::{
+        load_recording,
+        write_parquet,
+    };
+
+    /// Груз на роторе: масса и угол от метки против вращения.
+    #[derive(Clone, Copy)]
+    struct Mass {
+        grams:     f64,
+        angle_deg: f64,
+    }
+
+    /// Стенд из геометрии, без формул приёмника.
+    ///
+    /// Метка проходит датчик keyphasor в момент, когда угол поворота ротора ψ
+    /// кратен 2π; ψ растёт по вращению. Точка ротора на угле β против вращения
+    /// находится в пространстве на ψ − β, центробежная сила груза направлена туда же.
+    /// Датчик вибрации стоит на угле `sensor_deg` и видит проекцию силы
+    /// с коэффициентом `gain` и запаздыванием системы `lag_deg`.
+    struct Rig {
+        gain:       f64,
+        sensor_deg: f64,
+        lag_deg:    f64,
+    }
+
+    impl Rig {
+        fn displacement(&self, masses: &[Mass], psi: f64) -> f64 {
+            masses
+                .iter()
+                .map(|m| {
+                    let force_dir = psi - m.angle_deg.to_radians();
+                    self.gain
+                        * m.grams
+                        * (force_dir - self.sensor_deg.to_radians() - self.lag_deg.to_radians()).cos()
+                })
+                .sum()
+        }
+
+        /// Запись пуска с постоянными оборотами: `revs` оборотов по `spr` сэмплов,
+        /// метка оборота в середине интервала между сэмплами.
+        fn recording(&self, masses: &[Mass], pga: u8, name: &str) -> Recording {
+            let base = u64::from(u32::MAX) + 1000;
+            let step = 8_000; // 2 кГц при 16 МГц
+            let spr = 40; // 3000 об/мин
+            let revs = 30;
+            let offset = 5;
+            let samples = (0..offset + revs * spr)
+                .map(|i| {
+                    let psi = TAU * (i as f64 - offset as f64 - 0.5) / spr as f64;
+                    let value = self.displacement(masses, psi) * f64::from(pga);
+                    Sample {
+                        ch0:   AdcCount(value.round() as i32),
+                        ch1:   AdcCount(0),
+                        flags: 0,
+                        tick:  base + i as u64 * step,
+                    }
+                })
+                .collect();
+            Recording {
+                samples,
+                sample_rate: SampleRateHz(2000),
+                pga,
+                kp_ticks: (0..revs)
+                    .map(|r| base + (offset + r * spr) as u64 * step - step / 2)
+                    .collect(),
+                filename: name.into(),
+                selection: None,
+            }
+        }
+    }
+
+    fn through_parquet(rec: &Recording) -> Recording {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, rec);
+        load_recording(&path, None)
+    }
+
+    fn measure(rec: &Recording) -> RunMeasurement {
+        // Первые обороты PLL сходится к меткам, окно берём после них.
+        let window = Selection {
+            t_from: 0.3,
+            t_to:   whole_recording(rec).t_to,
+        };
+        measure_run(rec, &window, Channel::Ch0).unwrap()
+    }
+
+    /// Остаток дисбаланса после установки груза, в долях начального.
+    fn residual(unbalance: Mass, correction: Correction) -> f64 {
+        // Груз как вектор m·e^{jβ}: та же арифметика, что у вибровекторов.
+        let u = VibroVector::new(unbalance.grams, unbalance.angle_deg.to_radians());
+        let w = VibroVector::new(correction.mass_g.as_f64(), correction.angle_rad.as_f64());
+        (u + w).amplitude / u.amplitude
+    }
+
+    #[test]
+    fn one_plane_correction_cancels_unbalance_from_geometry() {
+        let rig = Rig {
+            gain:       150.0,
+            sensor_deg: 70.0,
+            lag_deg:    35.0,
+        };
+        let unbalance = Mass {
+            grams:     4.0,
+            angle_deg: 200.0,
+        };
+        // Пробный угол ≠ 0 и ≠ 180°: при зеркальной конвенции угол груза уйдёт.
+        let trial = Mass {
+            grams:     3.0,
+            angle_deg: 60.0,
+        };
+
+        let r0 = through_parquet(&rig.recording(&[unbalance], 8, "010.parquet"));
+        let r1 = through_parquet(&rig.recording(&[unbalance, trial], 8, "011.parquet"));
+        let v0 = measure(&r0);
+        let v1 = measure(&r1);
+        assert!((v0.rpm.as_f64() - 3000.0).abs() < 0.5, "rpm {}", v0.rpm);
+        // 29 полных оборотов по 20 мс, окно с 0,3 с оставляет 14.
+        assert_eq!(v0.revolutions, 14);
+        // Амплитуда в LSB при PGA 1: gain · масса.
+        assert!((v0.vector.amplitude - 600.0).abs() < 1.0, "{}", v0.vector);
+
+        let result = balance_1plane(
+            &v0,
+            &v1,
+            TrialWeight::new(trial.grams, AngleDeg::new(trial.angle_deg).to_radians()),
+        )
+        .unwrap();
+        assert_eq!(result.trial_quality, TrialQuality::Good);
+        assert!(result.rpm_change.abs() < 1e-4);
+
+        // Груз должен лечь напротив дисбаланса: 4 г на 20°.
+        let c = result.correction;
+        assert!((c.mass_g.as_f64() - 4.0).abs() < 0.02, "{c}");
+        assert!((c.angle_deg().as_f64() - 20.0).abs() < 0.5, "{c}");
+        assert!(residual(unbalance, c) < 0.01);
+
+        // Контрольный пуск с поставленным грузом почти не вибрирует.
+        let corrected = Mass {
+            grams:     c.mass_g.as_f64(),
+            angle_deg: c.angle_deg().as_f64(),
+        };
+        let r2 = through_parquet(&rig.recording(&[unbalance, corrected], 8, "012.parquet"));
+        let v2 = measure(&r2);
+        assert!(v2.vector.amplitude < 0.01 * v0.vector.amplitude, "{}", v2.vector);
+    }
+
+    #[test]
+    fn one_plane_correction_independent_of_sensor_position_and_lag() {
+        let unbalance = Mass {
+            grams:     2.5,
+            angle_deg: 315.0,
+        };
+        // Пробный груз не на одной прямой с дисбалансом: иначе зеркальная
+        // конвенция угла случайно даёт верный ответ.
+        let trial = Mass {
+            grams:     2.0,
+            angle_deg: 100.0,
+        };
+        for (sensor_deg, lag_deg) in [(0.0, 0.0), (90.0, 10.0), (250.0, 170.0)] {
+            let rig = Rig {
+                gain: 200.0,
+                sensor_deg,
+                lag_deg,
+            };
+            let v0 = measure(&rig.recording(&[unbalance], 4, "020.parquet"));
+            let v1 = measure(&rig.recording(&[unbalance, trial], 4, "021.parquet"));
+            let result = balance_1plane(
+                &v0,
+                &v1,
+                TrialWeight::new(trial.grams, AngleDeg::new(trial.angle_deg).to_radians()),
+            )
+            .unwrap();
+            assert!(
+                residual(unbalance, result.correction) < 0.01,
+                "sensor {sensor_deg}°, lag {lag_deg}°: {}",
+                result.correction
+            );
+        }
+    }
+
+    #[test]
+    fn measure_run_reports_missing_revolutions() {
+        let rig = Rig {
+            gain:       100.0,
+            sensor_deg: 0.0,
+            lag_deg:    0.0,
+        };
+        let mut rec = rig.recording(
+            &[Mass {
+                grams:     1.0,
+                angle_deg: 0.0,
+            }],
+            1,
+            "030.parquet",
+        );
+        let window = Selection {
+            t_from: 100.0,
+            t_to:   101.0,
+        };
+        assert_eq!(
+            measure_run(&rec, &window, Channel::Ch0).unwrap_err(),
+            RunError::NoFullRevolutionInWindow { window }
+        );
+
+        rec.kp_ticks.truncate(2);
+        assert_eq!(
+            measure_run(&rec, &whole_recording(&rec), Channel::Ch0).unwrap_err(),
+            RunError::TooFewKeyphasorMarks { found: 2 }
+        );
+    }
+}

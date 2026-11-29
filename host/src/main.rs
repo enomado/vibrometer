@@ -29,7 +29,10 @@ use vibro_protocol::{
 use vibro_receiver::recording_file::SYSTIMER_HZ;
 use vibro_types::SampleRateHz;
 
-use crate::analysis::{
+use vibro_receiver::order_tracking::{
+    Channel,
+    OrderPoint,
+    mean_1x_in_range,
     order_track,
     smooth_order_points,
 };
@@ -510,7 +513,7 @@ impl eframe::App for VibroApp {
             .filter(|vd| vd.kp_ticks.len() >= 2)
             .map(|vd| self.compute_phase_points(&vd.kp_ticks))
             .unwrap_or_default();
-        let order_points: Vec<crate::analysis::OrderPoint> = view_data
+        let order_points: Vec<OrderPoint> = view_data
             .as_ref()
             .filter(|vd| !vd.samples.is_empty() && pll_points.len() >= 2)
             .map(|vd| {
@@ -535,7 +538,7 @@ impl eframe::App for VibroApp {
         // Обновить кеш средних 1x для текущей записи (по selection области).
         if let Some(idx) = self.view_recording {
             if let Some(vv) = self.chart.selection.as_ref().and_then(|sel| {
-                crate::analysis::mean_1x_in_range(&order_points, sel.t_from, sel.t_to)
+                mean_1x_in_range(&order_points, Channel::Ch0, sel.t_from, sel.t_to)
             }) {
                 self.rec_mean_1x.insert(idx, vv);
             } else {

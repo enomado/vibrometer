@@ -487,7 +487,8 @@ mod tests {
         };
         use vibro_types::AdcCount;
 
-        use crate::analysis::{
+        use vibro_receiver::order_tracking::{
+            Channel,
             mean_1x_in_range,
             order_track,
             smooth_order_points,
@@ -585,7 +586,7 @@ mod tests {
                 };
                 let orders = check_window(&loaded.samples, 1, revs, 3);
                 let selection = loaded.selection.as_ref().unwrap();
-                let mean = mean_1x_in_range(&orders, selection.t_from, selection.t_to).unwrap();
+                let mean = mean_1x_in_range(&orders, Channel::Ch0, selection.t_from, selection.t_to).unwrap();
                 assert!((mean.amplitude - amplitudes[0]).abs() < 0.1);
                 assert!((mean.phase - phases[0]).abs() < 0.001);
 
