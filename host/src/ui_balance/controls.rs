@@ -84,8 +84,11 @@ impl<R, L, T> History<R, L, T> {
         self.entries.iter().map(|(_, result)| result)
     }
 
-    pub(super) fn selected_result(&self) -> Option<&T> {
-        self.selected.map(|index| &self.entries[index.0].1)
+    pub(super) fn selected(&self) -> Option<(&R, &T)> {
+        self.selected.map(|index| {
+            let (entry, result) = &self.entries[index.0];
+            (&entry.runs, result)
+        })
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -265,7 +268,8 @@ pub(super) fn check_distinct<'a>(runs: impl IntoIterator<Item = &'a RunRef>) -> 
     Ok(())
 }
 
-fn residual_text(amplitude: f64, ratio: Option<f64>) -> String {
+pub(super) fn residual_text(amplitude: f64, initial_amplitude: f64) -> String {
+    let ratio = (initial_amplitude > 1e-10).then(|| amplitude / initial_amplitude);
     let ratio = ratio.map_or_else(String::new, |ratio| {
         format!(" ({:.2} % начальной)", ratio * 100.0)
     });
@@ -287,10 +291,7 @@ pub(super) fn show_residual_comparison(
 ) {
     let initial_amplitude = initial.vector.amplitude;
     let measured = control.vector;
-    let text = |amplitude| {
-        let ratio = (initial_amplitude > 1e-10).then(|| amplitude / initial_amplitude);
-        residual_text(amplitude, ratio)
-    };
+    let text = |amplitude| residual_text(amplitude, initial_amplitude);
     let vector_text = |vector: VibroVector| {
         let value = text(vector.amplitude);
         if vector.amplitude > 1e-10 {

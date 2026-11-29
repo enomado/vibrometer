@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -33,6 +34,7 @@ use super::controls::{
     check_distinct,
     installed_weights,
     new_session,
+    residual_text,
     show_residual_comparison,
 };
 use super::sessions::{
@@ -43,6 +45,8 @@ use super::sessions::{
     SessionName,
 };
 use super::{
+    COPY_RESULT_LABEL,
+    LOAD_ANGLE_CONVENTION,
     Load,
     RunAction,
     RunChannels,
@@ -163,6 +167,18 @@ impl RunRefs {
         std::iter::once(&self.first).chain(self.second.as_ref())
     }
 
+    fn sources(&self, acquisition: Acquisition) -> [(&RunRef, Channel); 2] {
+        match acquisition {
+            Acquisition::Together => [(&self.first, Channel::Ch0), (&self.first, Channel::Ch1)],
+            Acquisition::MoveSensor(channel) => {
+                [
+                    (&self.first, channel),
+                    (self.second.as_ref().expect("проверена запись опоры 2"), channel),
+                ]
+            }
+        }
+    }
+
     fn measure(
         &self,
         acquisition: Acquisition,
@@ -195,7 +211,7 @@ impl From<RunRefs> for RunSlots {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Setup {
     acquisition: Acquisition,
     calibration: [RunRefs; 3],
@@ -213,6 +229,7 @@ struct Session {
 }
 
 struct Report {
+    setup:        Setup,
     balance:      TwoPlaneBalance,
     measurements: TwoPlaneMeasurements,
     weights:      [TrialWeight; 2],
@@ -260,6 +277,7 @@ impl Setup {
         };
         let balance = measurements.balance(weights, saved)?;
         let mut report = Report {
+            setup: self.clone(),
             balance,
             measurements,
             weights,
@@ -600,13 +618,54 @@ impl Report {
         Ok(ControlResult { measured, expected })
     }
 
+    fn operator_text(&self, control: Option<(&RunRefs, &ControlResult)>) -> String {
+        let mut text = format!("Двухплоскостная балансировка\n{LOAD_ANGLE_CONVENTION}\n");
+        for (i, correction) in self.balance.correction.into_iter().enumerate() {
+            writeln!(text, "Корректирующий груз в плоскости {} · {correction}°", i + 1).unwrap();
+        }
+        writeln!(text, "Калибровочные пуски").unwrap();
+        let acquisition = self.setup.acquisition;
+        for (label, runs) in CALIBRATION_LABELS.into_iter().zip(&self.setup.calibration) {
+            for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
+                writeln!(text, "{label} · опора {} · {}", i + 1, run.source_label(channel)).unwrap();
+            }
+        }
+        if let Some((runs, result)) = control {
+            for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
+                let support = i + 1;
+                let source = run.source_label(channel);
+                let residual = residual_text(
+                    result.measured.runs[i].vector.amplitude,
+                    self.measurements.initial[i].vector.amplitude,
+                );
+                writeln!(
+                    text,
+                    "Контрольный пуск · опора {support} · {source}\nОстаток 1× · опора {support} · {residual}"
+                )
+                .unwrap();
+            }
+            for (i, trim) in result.measured.trim.into_iter().enumerate() {
+                writeln!(text, "Докоррекция в плоскости {} · {trim}°", i + 1).unwrap();
+            }
+        }
+        text
+    }
+
     fn show(&self, ui: &mut egui::Ui, history: &History<RunRefs, Installed<2>, ControlResult>) {
         ui.separator();
+        let selected = history
+            .selected()
+            .or_else(|| self.setup.control.as_ref().zip(self.control.as_ref()));
         let diag = self.balance.diagnostics;
-        ui.label(format!(
-            "Обусловленность матрицы κ_F = {:.2} · {}",
-            diag.condition_number, diag.quality
-        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "Обусловленность матрицы κ_F = {:.2} · {}",
+                diag.condition_number, diag.quality
+            ));
+            if ui.button(COPY_RESULT_LABEL).clicked() {
+                ui.ctx().copy_text(self.operator_text(selected));
+            }
+        });
         if let Some(warning) = diag.matrix_warning() {
             ui.colored_label(ui.visuals().warn_fg_color, warning);
         }
@@ -642,7 +701,6 @@ impl Report {
         });
         ui.collapsing("Векторы пусков 1×", |ui| {
             let [initial, trial1, trial2] = CALIBRATION_LABELS;
-            let selected = history.selected_result().or(self.control.as_ref());
             for (support, initial_run) in self.measurements.initial.iter().enumerate() {
                 let vectors = |control: &ControlResult| {
                     ControlVectors {
@@ -657,7 +715,7 @@ impl Report {
                     (trial2, self.measurements.trials[1][support].vector),
                 ];
                 let controls = history.results().chain(self.control.as_ref()).map(vectors);
-                let control = selected.map(vectors);
+                let control = selected.map(|(_, result)| vectors(result));
                 draw_balance_polar(ui, &calibration, control, controls);
             }
         });

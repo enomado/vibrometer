@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{
     Path,
@@ -62,6 +63,7 @@ use self::controls::{
     check_distinct,
     installed_weights,
     new_session,
+    residual_text,
     show_residual_comparison,
 };
 use self::sessions::{
@@ -81,6 +83,9 @@ use crate::ui_polar::{
 mod controls;
 mod sessions;
 mod two_planes;
+
+const COPY_RESULT_LABEL: &str = "Копировать результат";
+const LOAD_ANGLE_CONVENTION: &str = "Углы грузов отсчитываются от метки оборота против вращения.";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RunRef {
@@ -329,7 +334,7 @@ impl Load {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Setup {
     initial:    RunRef,
     with_trial: RunRef,
@@ -355,6 +360,7 @@ struct ControlResult {
 }
 
 struct Report {
+    setup:      Setup,
     initial:    RunMeasurement,
     with_trial: RunMeasurement,
     trial:      TrialWeight,
@@ -390,6 +396,7 @@ impl Setup {
             None => balance_1plane(&initial, &with_trial, trial)?,
         };
         let mut report = Report {
+            setup: self.clone(),
             initial,
             with_trial,
             trial,
@@ -666,7 +673,7 @@ impl BalancePanel {
             }
             self.status = None;
         }
-        ui.label("Углы грузов отсчитываются от метки оборота против вращения. Сохраняйте радиус установки.");
+        ui.label(format!("{LOAD_ANGLE_CONVENTION} Сохраняйте радиус установки."));
         if calibration_changed {
             self.installed = InstalledFields::default();
             self.influence = None;
@@ -774,6 +781,14 @@ impl RunRef {
             "{} · {:.3}–{:.3} с",
             self.filename, self.window.t_from, self.window.t_to
         )
+    }
+
+    fn source_label(&self, channel: Channel) -> String {
+        let channel = match channel {
+            Channel::Ch0 => "ch0",
+            Channel::Ch1 => "ch1",
+        };
+        format!("{} · {channel}", self.label())
     }
 
     fn chart_links(&self, ui: &mut egui::Ui, channels: RunChannels, run_action: &mut Option<RunAction>) {
@@ -970,8 +985,36 @@ impl Report {
         })
     }
 
+    fn operator_text(&self, control: Option<(&RunRef, &ControlResult)>) -> String {
+        let correction = self.balance.correction;
+        let initial = self.setup.initial.source_label(self.setup.channel);
+        let trial = self.setup.with_trial.source_label(self.setup.channel);
+        let mut text = format!(
+            "Одноплоскостная балансировка\n\
+             {LOAD_ANGLE_CONVENTION}\n\
+             Корректирующий груз · {correction}°\n\
+             Калибровочные пуски\n\
+             Начальный пуск · {initial}\n\
+             Пробный пуск · {trial}\n"
+        );
+        if let Some((run, result)) = control {
+            let source = run.source_label(self.setup.channel);
+            let residual = residual_text(result.run.vector.amplitude, self.initial.vector.amplitude);
+            writeln!(
+                text,
+                "Контрольный пуск · {source}\nОстаток 1× · {residual}\nДокоррекция · {}°",
+                result.trim
+            )
+            .unwrap();
+        }
+        text
+    }
+
     fn show(&self, ui: &mut egui::Ui, history: &History<RunRef, Installed<1>, ControlResult>) {
         ui.separator();
+        let selected = history
+            .selected()
+            .or_else(|| self.setup.control.as_ref().zip(self.control.as_ref()));
         let balance = self.balance;
         let ratio = if balance.trial_ratio.is_finite() {
             format!("{:.0} % начальной вибрации · ", balance.trial_ratio * 100.0)
@@ -982,7 +1025,12 @@ impl Report {
             "Отклик пробного груза · {ratio}{}",
             balance.trial_quality
         ));
-        ui.strong(format!("Корректирующий груз · {}°", balance.correction));
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Корректирующий груз · {}°", balance.correction));
+            if ui.button(COPY_RESULT_LABEL).clicked() {
+                ui.ctx().copy_text(self.operator_text(selected));
+            }
+        });
         ui.label(balance.uncertainty.to_string());
         ui.small("Снимите пробный груз и установите корректирующий перед контрольным пуском.");
         if let Some(control) = &self.control {
@@ -999,10 +1047,7 @@ impl Report {
                 .results()
                 .chain(self.control.as_ref())
                 .map(ControlResult::vectors);
-            let control = history
-                .selected_result()
-                .or(self.control.as_ref())
-                .map(ControlResult::vectors);
+            let control = selected.map(|(_, result)| result.vectors());
             draw_balance_polar(ui, &calibration, control, controls);
         });
     }
@@ -1128,16 +1173,16 @@ mod tests {
             output
         }
 
-        fn click(&mut self, text: &str, occurrence: usize) {
+        fn click(&mut self, text: &str, occurrence: usize) -> egui::FullOutput {
             // Второй кадр размещает окно с уже известными размерами содержимого.
             self.frame(Vec::new());
             let output = self.frame(Vec::new());
             let pos = button_pos(&output, text, occurrence);
-            self.click_at(pos);
+            self.click_at(pos)
         }
 
-        fn click_at(&mut self, pos: egui::Pos2) {
-            for pressed in [true, false] {
+        fn click_at(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+            let mut pointer = |pressed| {
                 self.frame(vec![
                     egui::Event::PointerMoved(pos),
                     egui::Event::PointerButton {
@@ -1146,8 +1191,18 @@ mod tests {
                         pressed,
                         modifiers: egui::Modifiers::NONE,
                     },
-                ]);
-            }
+                ])
+            };
+            pointer(true);
+            pointer(false)
+        }
+
+        fn copy_balance_result(&mut self) -> String {
+            let output = self.click("Копировать результат", 0);
+            let [egui::OutputCommand::CopyText(text)] = output.platform_output.commands.as_slice() else {
+                panic!("ожидалась команда копирования текста");
+            };
+            text.clone()
         }
 
         fn name_session(&mut self, current: &str, name: &str) {
@@ -1242,6 +1297,59 @@ mod tests {
         assert_eq!(actual.len(), expected.len(), "{prefix} · {actual:?}");
         for (amplitude, expected) in actual.into_iter().zip(expected) {
             assert!((amplitude - expected).abs() < 0.1, "{prefix} · {amplitude}");
+        }
+    }
+
+    fn assert_copied_lines(text: &str, expected: &[&str]) {
+        for line in expected {
+            assert!(
+                text.lines().any(|actual| actual == *line),
+                "нет строки {line:?} в {text:?}"
+            );
+        }
+    }
+
+    fn assert_copied_residual(text: &str, prefix: &str, expected: f64) {
+        let line = text.lines().find_map(|line| line.strip_prefix(prefix)).unwrap();
+        let (amplitude, _) = line.split_once(" LSB при PGA 1").unwrap();
+        assert!(
+            (amplitude.parse::<f64>().unwrap() - expected).abs() < 0.1,
+            "{line}"
+        );
+    }
+
+    fn assert_copied_two_plane_calibration(text: &str, moved_sensor: bool) {
+        assert_copied_lines(
+            text,
+            &[
+                "Двухплоскостная балансировка",
+                "Углы грузов отсчитываются от метки оборота против вращения.",
+                "Корректирующий груз в плоскости 1 · 4.00 г @ 20.0°",
+                "Корректирующий груз в плоскости 2 · 2.50 г @ 135.0°",
+            ],
+        );
+        for (role, first) in [("Начальный", 30), ("Пробный 1", 32), ("Пробный 2", 34)]
+        {
+            let (second, second_start, channel) = if moved_sensor {
+                (first + 1, "0.340", "ch0")
+            } else {
+                (first, "0.300", "ch1")
+            };
+            assert_copied_lines(
+                text,
+                &[
+                    &format!("{role} · опора 1 · {first:03}.parquet · 0.300–0.560 с · ch0"),
+                    &format!("{role} · опора 2 · {second:03}.parquet · {second_start}–0.560 с · {channel}"),
+                ],
+            );
+        }
+    }
+
+    fn assert_copied_two_plane_trim(text: &str, masses: [f64; 2]) {
+        for (i, (mass, angle)) in masses.into_iter().zip([20.0, 135.0]).enumerate() {
+            let prefix = format!("Докоррекция в плоскости {} · ", i + 1);
+            let weight = text.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap();
+            assert_weight(weight, mass, angle);
         }
     }
 
@@ -2153,6 +2261,19 @@ mod tests {
         };
         let output = ui.frame(Vec::new());
         assert!(text_shapes(&output).any(|s| s.galley.job.text.contains("Оценка погрешности по оборотам")));
+        let calibration_text = ui.copy_balance_result();
+        assert_copied_lines(
+            &calibration_text,
+            &[
+                "Одноплоскостная балансировка",
+                "Углы грузов отсчитываются от метки оборота против вращения.",
+                "Корректирующий груз · 4.00 г @ 20.0°",
+                "Начальный пуск · 010.parquet · 0.320–0.520 с · ch0",
+                "Пробный пуск · 011.parquet · 0.300–0.500 с · ch0",
+            ],
+        );
+        assert!(!calibration_text.contains("Контрольный пуск"));
+        assert!(!calibration_text.contains("Докоррекция"));
         let first = "Ротор А";
         let second = "Ротор Б";
         ui.name_session("Имя сеанса", first);
@@ -2252,6 +2373,10 @@ mod tests {
             );
         }
         assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
+        let draft = ui.copy_balance_result();
+        assert!(draft.starts_with(&calibration_text));
+        assert_copied_lines(&draft, &["Докоррекция · 0.50 г @ 20.0°"]);
+        assert_copied_residual(&draft, "Остаток 1× · ", 75.0);
 
         ui.click("Обновить сеанс", 0);
         let mut session: Session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -2367,6 +2492,17 @@ mod tests {
         let mut ui = Harness::new(dir, ui.app.shared.clone());
         ui.click("Балансировка", 0);
         ui.open_session(first);
+        let copied = ui.copy_balance_result();
+        assert!(copied.starts_with(&calibration_text));
+        assert_copied_lines(
+            &copied,
+            &[
+                "Контрольный пуск · 016.parquet · 0.350–0.550 с · ch0",
+                "Докоррекция · 0.20 г @ 20.0°",
+            ],
+        );
+        assert_copied_residual(&copied, "Остаток 1× · ", 30.0);
+        assert!(!copied.contains("017.parquet"));
         let output = ui.scroll_down("Рассчитать");
         assert_shown_amplitudes(&output, "Остаток · ", &[75.0 + bias, 30.0]);
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0, 30.0]);
@@ -2385,6 +2521,18 @@ mod tests {
         assert_rendered_weight(&output, "Докоррекция", 0.2, 20.0);
         ui.click("Контрольный пуск 1", 0);
         assert_rendered_weight(&ui.frame(Vec::new()), "Докоррекция", 0.58, 20.0);
+        ui.scroll("Контрольный пуск 1", 400.0);
+        let copied = ui.copy_balance_result();
+        assert!(copied.starts_with(&calibration_text));
+        assert_copied_lines(
+            &copied,
+            &[
+                "Контрольный пуск · 017.parquet · 0.300–0.500 с · ch0",
+                "Докоррекция · 0.58 г @ 20.0°",
+            ],
+        );
+        assert_copied_residual(&copied, "Остаток 1× · ", 75.0 + bias);
+        assert!(!copied.contains("016.parquet"));
 
         fs::remove_file(dir.join("012.parquet")).unwrap();
         ui.open_legacy(LEGACY_ONE_PLANE);
@@ -2855,14 +3003,15 @@ mod tests {
         let weight = text_shapes(output)
             .find_map(|shape| shape.galley.job.text.strip_prefix(&prefix))
             .unwrap_or_else(|| panic!("нет поля {label}"));
-        let (mass, angle) = weight.trim_end_matches('°').split_once(" г @ ").unwrap();
-        assert!(
-            (mass.parse::<f64>().unwrap() - mass_g).abs() < 0.02,
-            "{label} · {weight}"
-        );
+        assert_weight(weight, mass_g, angle_deg);
+    }
+
+    fn assert_weight(weight: &str, mass_g: f64, angle_deg: f64) {
+        let (mass, angle) = weight.strip_suffix('°').unwrap().split_once(" г @ ").unwrap();
+        assert!((mass.parse::<f64>().unwrap() - mass_g).abs() < 0.02, "{weight}");
         assert!(
             (angle.parse::<f64>().unwrap() - angle_deg).abs() < 0.5,
-            "{label} · {weight}"
+            "{weight}"
         );
     }
 
@@ -2998,6 +3147,18 @@ mod tests {
         assert_comparison(&ui.scroll_down("Рассчитать"));
         ui.click("Добавить контрольный пуск", 0);
         ui.click("Обновить сеанс", 0);
+        let copied = ui.copy_balance_result();
+        assert_copied_two_plane_calibration(&copied, false);
+        assert_copied_lines(
+            &copied,
+            &[
+                "Контрольный пуск · опора 1 · 036.parquet · 0.300–0.560 с · ch0",
+                "Контрольный пуск · опора 2 · 036.parquet · 0.300–0.560 с · ch1",
+            ],
+        );
+        assert_copied_two_plane_trim(&copied, [0.5, 0.5]);
+        assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 45.0);
+        assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 80.92);
 
         let session: serde_json::Value = serde_json::from_slice(
             &fs::read(dir.join(format!("balance-2planes-session--{name}.json"))).unwrap(),
@@ -3012,6 +3173,7 @@ mod tests {
         ui.click("Балансировка", 0);
         ui.click("Две плоскости", 0);
         ui.open_session(name);
+        assert_eq!(ui.copy_balance_result(), copied);
         assert_comparison(&ui.scroll_down("Рассчитать"));
     }
 
@@ -3092,6 +3254,19 @@ mod tests {
         ui.click("Две плоскости", 0);
         ui.open_session(name);
         ui.scroll_down("Рассчитать");
+        let copied = ui.copy_balance_result();
+        assert_copied_two_plane_calibration(&copied, true);
+        assert_copied_lines(
+            &copied,
+            &[
+                "Контрольный пуск · опора 1 · 038.parquet · 0.300–0.560 с · ch0",
+                "Контрольный пуск · опора 2 · 039.parquet · 0.340–0.560 с · ch0",
+            ],
+        );
+        assert_copied_two_plane_trim(&copied, [0.2, 0.1]);
+        assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 23.23);
+        assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 20.38);
+        assert!(!copied.contains("036.parquet") && !copied.contains("037.parquet"));
         let output = ui.scroll("Контрольный пуск 1", -600.0);
         // Амплитуды из геометрии стенда для оставшихся 0,5/0,5 г и 0,2/0,1 г.
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0, 23.23]);
@@ -3116,6 +3291,21 @@ mod tests {
         let output = ui.frame(Vec::new());
         assert_rendered_weight(&output, "Докоррекция в плоскости 1", 0.5, 20.0);
         assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.5, 135.0);
+        ui.scroll("Контрольный пуск 1", 400.0);
+        let copied = ui.copy_balance_result();
+        assert_copied_two_plane_calibration(&copied, true);
+        assert_copied_lines(
+            &copied,
+            &[
+                "Контрольный пуск · опора 1 · 036.parquet · 0.300–0.560 с · ch0",
+                "Контрольный пуск · опора 2 · 037.parquet · 0.340–0.560 с · ch0",
+            ],
+        );
+        assert_copied_two_plane_trim(&copied, [0.5, 0.5]);
+        assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 45.0);
+        assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 80.92);
+        assert!(!copied.contains("038.parquet") && !copied.contains("039.parquet"));
+        ui.scroll("Копировать результат", -400.0);
 
         // Имитируем изменение выделений записей после сохранения сеанса.
         let runs = ["first", "second"]
