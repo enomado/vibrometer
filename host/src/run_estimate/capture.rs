@@ -11,6 +11,7 @@ use vibro_protocol::{
     CaptureState,
     Sample,
 };
+use vibro_types::SampleRateHz;
 
 use crate::recording_file::{
     ReceivedPeriod,
@@ -285,7 +286,7 @@ pub(super) fn validate_capture(
         });
     }
 
-    let max_step = max_sample_step(period).ok_or(CaptureIssue::ZeroSampleRate)?;
+    let max_step = max_sample_step(period.sample_rate).ok_or(CaptureIssue::ZeroSampleRate)?;
     for pair in rec.samples.windows(2) {
         let previous_tick = pair[0].tick;
         let next_tick = pair[1].tick;
@@ -308,11 +309,17 @@ pub(super) fn validate_capture(
     Ok((period.pga, CaptureIntegrity::Verified))
 }
 
-fn max_sample_step(period: &ReceivedPeriod) -> Option<f64> {
-    let rate = period.sample_rate.as_f64();
+fn max_sample_step(sample_rate: SampleRateHz) -> Option<f64> {
+    let rate = sample_rate.as_f64();
     // При регулярном DRDY пропуск удваивает интервал. Половина периода
     // оставляет запас на джиттер. Причину разрыва берём только из журнала.
     (rate > 0.0).then(|| 1.5 * SYSTIMER_HZ / rate)
+}
+
+/// Разрезать упорядоченные сэмплы одного периода по превышению интервала.
+pub fn sample_chunks(samples: &[Sample], rate: SampleRateHz) -> impl Iterator<Item = &[Sample]> {
+    let max_step = max_sample_step(rate);
+    samples.chunk_by(move |a, b| max_step.is_none_or(|step| (b.tick - a.tick) as f64 <= step))
 }
 
 pub(super) struct CaptureSegment<'a> {
@@ -342,41 +349,24 @@ pub(super) fn verified_segments<'a>(
         last_tick.saturating_add(1)
     };
     let bounds = coverage.start.max(rec.samples[0].tick)..coverage.end.min(search_end);
-    let journal_spans = journal_spans(capture, bounds);
+    let cuts = journal_cuts(capture, bounds.end);
+    let journal_spans = journal_spans(&cuts, bounds);
 
-    let mut periods: Vec<_> = capture
-        .periods
-        .iter()
-        .filter(|period| !period.ticks.is_empty())
-        .collect();
-    periods.sort_by_key(|period| *period.ticks.start());
-    let mut previous_end = 0;
     let mut segments = Vec::new();
-    for (i, period) in periods.iter().enumerate() {
-        // Даже при пересечении периодов проверено лишь то, что покрыто
-        // ровно одним периодом (включая границы).
-        let end = period.ticks.end().saturating_add(1);
-        let from = (*period.ticks.start()).max(previous_end);
-        let to = periods
-            .get(i + 1)
-            .map_or(end, |next| end.min(*next.ticks.start()));
-        previous_end = previous_end.max(end);
-        let Some(max_step) = max_sample_step(period) else {
+    for (period, bounds) in period_spans(&capture.periods) {
+        if max_sample_step(period.sample_rate).is_none() {
             continue;
-        };
-        let first_span = journal_spans.partition_point(|span| span.end <= from);
+        }
+        let first_span = journal_spans.partition_point(|span| span.end <= bounds.start);
         for span in journal_spans[first_span..]
             .iter()
-            .take_while(|span| span.start < to)
+            .take_while(|span| span.start < bounds.end)
         {
-            let from = span.start.max(from);
-            let to = span.end.min(to);
-            if from >= to {
-                continue;
-            }
+            let from = span.start.max(bounds.start);
+            let to = span.end.min(bounds.end);
             let start = rec.samples.partition_point(|sample| sample.tick < from);
             let end = rec.samples.partition_point(|sample| sample.tick < to);
-            for samples in rec.samples[start..end].chunk_by(|a, b| (b.tick - a.tick) as f64 <= max_step) {
+            for samples in sample_chunks(&rec.samples[start..end], period.sample_rate) {
                 segments.push(CaptureSegment {
                     samples,
                     pga: period.pga,
@@ -387,16 +377,48 @@ pub(super) fn verified_segments<'a>(
     Ok(segments)
 }
 
-fn journal_spans(capture: &RecordingCapture, bounds: Range<u64>) -> Vec<Range<u64>> {
+/// Непрерывные диапазоны полученных периодов без пересечений.
+pub fn period_spans(periods: &[ReceivedPeriod]) -> impl Iterator<Item = (&ReceivedPeriod, Range<u64>)> {
+    let mut periods: Vec<_> = periods.iter().filter(|period| !period.ticks.is_empty()).collect();
+    periods.sort_by_key(|period| *period.ticks.start());
+    let mut previous_end = 0;
+    let mut periods = periods.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let period = periods.next()?;
+        let end = period.ticks.end().saturating_add(1);
+        let from = (*period.ticks.start()).max(previous_end);
+        let to = periods.peek().map_or(end, |next| end.min(*next.ticks.start()));
+        previous_end = previous_end.max(end);
+        Some((period, from..to))
+    })
+    .filter(|(_, span)| !span.is_empty())
+}
+
+pub struct CaptureCut {
+    /// Пустой диапазон означает переход в одном тике.
+    pub ticks: Range<u64>,
+    pub issue: CaptureIssue,
+}
+
+/// Известные разрывы и паузы, упорядоченные по начальному тику.
+pub fn journal_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut> {
     let mut cuts = Vec::new();
     let mut transitions = Vec::new();
     for &event in &capture.events {
         match event {
             CaptureEvent::Transition { tick, state } => transitions.push((tick, Some(state))),
-            CaptureEvent::Loss(loss) => cuts.push(loss.first_tick..loss.last_tick.saturating_add(1)),
+            CaptureEvent::Loss(loss) => {
+                cuts.push(CaptureCut {
+                    ticks: loss.first_tick..loss.last_tick.saturating_add(1),
+                    issue: CaptureIssue::Loss(loss),
+                })
+            }
             CaptureEvent::JournalGap(gap) => {
                 let end = gap.last_tick.saturating_add(1);
-                cuts.push(gap.first_tick..end);
+                cuts.push(CaptureCut {
+                    ticks: gap.first_tick..end,
+                    issue: CaptureIssue::JournalGap(gap),
+                });
                 if gap.omitted_transitions > 0 {
                     transitions.push((end, None));
                 }
@@ -406,27 +428,45 @@ fn journal_spans(capture: &RecordingCapture, bounds: Range<u64>) -> Vec<Range<u6
     // После пропуска переходов состояние могло смениться. На следующем
     // тике период сэмплов уже можно использовать, если нет новой паузы.
     transitions.sort_by_key(|&(tick, state)| (tick, state.is_some()));
-    let mut paused_since = None;
+    let mut paused = None;
     for (tick, state) in transitions {
-        if let Some(start) = paused_since.take() {
-            cuts.push(start..tick);
+        if let Some((start, state)) = paused.take() {
+            cuts.push(CaptureCut {
+                ticks: start..tick,
+                issue: CaptureIssue::Transition { tick: start, state },
+            });
         }
         match state {
-            Some(CaptureState::Paused(_)) => paused_since = Some(tick),
-            Some(CaptureState::Armed { .. }) => cuts.push(tick..tick),
+            Some(state @ CaptureState::Paused(_)) => paused = Some((tick, state)),
+            Some(state @ CaptureState::Armed { .. }) => {
+                cuts.push(CaptureCut {
+                    ticks: tick..tick,
+                    issue: CaptureIssue::Transition { tick, state },
+                })
+            }
             None => {}
         }
     }
-    if let Some(start) = paused_since {
-        cuts.push(start..bounds.end);
+    if let Some((start, state)) = paused {
+        cuts.push(CaptureCut {
+            ticks: start..end_tick,
+            issue: CaptureIssue::Transition { tick: start, state },
+        });
     }
+    cuts.sort_unstable_by_key(|cut| cut.ticks.start);
+    cuts
+}
 
-    // Пустой диапазон разрезает шкалу в точке перехода, сохраняя сам
-    // тик начала новой эпохи. Непустые диапазоны исключаются целиком.
-    cuts.sort_unstable_by_key(|cut| cut.start);
+/// Пустой разрыв сохраняет тик начала новой эпохи. Непустые диапазоны
+/// исключаются из непрерывных участков целиком.
+pub fn journal_spans(cuts: &[CaptureCut], bounds: Range<u64>) -> Vec<Range<u64>> {
     let mut spans = Vec::new();
     let mut from = bounds.start;
-    for cut in cuts.into_iter().take_while(|cut| cut.start < bounds.end) {
+    for cut in cuts
+        .iter()
+        .map(|cut| &cut.ticks)
+        .take_while(|cut| cut.start < bounds.end)
+    {
         if cut.start > from {
             spans.push(from..cut.start);
         }
@@ -483,27 +523,27 @@ mod tests {
     #[test]
     fn journal_gap_with_omitted_transitions_ends_previous_pause_after_its_last_tick() {
         let mut capture = RecordingCapture {
-            periods: Vec::new(),
-            events: vec![CaptureEvent::Transition {
+            periods:             Vec::new(),
+            events:              vec![CaptureEvent::Transition {
                 tick:  20,
                 state: CaptureState::Paused(CapturePause::Retry),
             }],
-            journal_coverage: Some(10..90),
+            journal_coverage:    Some(10..90),
             ended_by_disconnect: false,
         };
         for omitted in [0, 1] {
             capture.events.truncate(1);
             capture.events.push(CaptureEvent::JournalGap(CaptureJournalGap {
-                first_tick: 30,
-                last_tick: 40,
+                first_tick:          30,
+                last_tick:           40,
                 omitted_transitions: omitted,
-                losses: Default::default(),
+                losses:              Default::default(),
             }));
             let mut expected = vec![10..20];
             if omitted > 0 {
                 expected.push(41..90);
             }
-            assert_eq!(journal_spans(&capture, 10..90), expected);
+            assert_eq!(journal_spans(&journal_cuts(&capture, 90), 10..90), expected);
         }
     }
 }

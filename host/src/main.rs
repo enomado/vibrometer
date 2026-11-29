@@ -1,3 +1,4 @@
+mod capture_plot;
 mod format;
 mod recording;
 mod sound;
@@ -35,6 +36,7 @@ use vibro_receiver::order_tracking::{
     smooth_order_points,
 };
 use vibro_receiver::recording_file::{
+    RecordingCapture,
     SYSTIMER_HZ,
     Selection,
     keyphasor_ticks,
@@ -46,6 +48,10 @@ use vibro_receiver::run_estimate::{
 };
 use vibro_types::SampleRateHz;
 
+use crate::capture_plot::{
+    CapturePlot,
+    PlotSpan,
+};
 use crate::recording::{
     ConnStatus,
     RecordMode,
@@ -161,6 +167,23 @@ fn kp_flag_spans(samples: &[Sample], start_tick: u64) -> Vec<(f64, f64)> {
     spans
 }
 
+fn kp_flag_steps(samples: &[Sample], start_tick: u64, low: f64, high: f64) -> Vec<(f64, f64, f64)> {
+    let mut steps = Vec::new();
+    let mut end = (samples[0].tick - start_tick) as f64 / SYSTIMER_HZ;
+    for (from, to) in kp_flag_spans(samples, start_tick) {
+        if from > end {
+            steps.push((end, from, low));
+        }
+        steps.push((from, to, high));
+        end = to;
+    }
+    let last = (samples.last().unwrap().tick - start_tick) as f64 / SYSTIMER_HZ;
+    if end < last {
+        steps.push((end, last, low));
+    }
+    steps
+}
+
 /// Извлечь ступеньки RPM из keyphasor-тиков.
 /// Каждая ступенька — один оборот между двумя фронтами.
 /// RPM = 60 / dt. Время — относительно start_tick.
@@ -199,15 +222,39 @@ fn pll_rpm_in_window(pll: &[PllPoint], start_tick: u64, end_tick: u64) -> Vec<(f
         .collect()
 }
 
+fn waveform_range(lines: &[Vec<(f64, f64)>]) -> (f64, f64) {
+    let mut values = lines.iter().flatten().map(|&(_, y)| y);
+    let Some(first) = values.next() else {
+        return (0.0, 1.0);
+    };
+    let (lo, hi) = values.fold((first, first), |(lo, hi), y| (lo.min(y), hi.max(y)));
+    let margin = (hi - lo).max(1.0) * 0.05;
+    (lo - margin, hi + margin)
+}
+
+fn amplitude_range(lines: &[Vec<(f64, f64)>]) -> (f64, f64) {
+    let hi = lines.iter().flatten().map(|&(_, y)| y).reduce(f64::max);
+    (0.0, hi.map_or(1.0, |hi| hi + hi.max(1.0) * 0.05))
+}
+
+fn order_lines(groups: &[Vec<OrderPoint>], value: impl Fn(&OrderPoint) -> f64) -> Vec<Vec<(f64, f64)>> {
+    groups
+        .iter()
+        .map(|points| points.iter().map(|p| (p.t_mid, value(p))).collect())
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
 
 struct ViewData {
-    samples:  Vec<Sample>,
-    /// PGA при записи/live (для нормализации: raw / pga).
-    pga:      u8,
-    kp_ticks: Vec<u64>,
+    samples:     Vec<Sample>,
+    /// Настройки первого периода или всего файла без журнала.
+    pga:         u8,
+    sample_rate: SampleRateHz,
+    capture:     Option<RecordingCapture>,
+    kp_ticks:    Vec<u64>,
 }
 
 struct ViewedRunEstimate {
@@ -415,7 +462,7 @@ impl VibroApp {
         }
     }
 
-    /// Данные для отображения: сэмплы, PGA, kp_ticks.
+    /// Данные для отображения: сэмплы, настройки, журнал и метки оборота.
     /// start_tick/end_tick вычисляются из samples[0].tick / samples.last().tick.
     fn view_data(&self) -> Option<ViewData> {
         let sh = self.shared.lock().unwrap();
@@ -429,18 +476,30 @@ impl VibroApp {
                 } else {
                     sh.live_buf.iter().copied().collect()
                 };
+                let capture = samples
+                    .first()
+                    .zip(samples.last())
+                    .filter(|_| !sh.capture_timeline.periods.is_empty())
+                    .map(|(first, last)| {
+                        sh.capture_timeline
+                            .recording_window(first.tick..=last.tick, false)
+                    });
                 Some(ViewData {
                     samples,
                     pga: sh.pga,
+                    sample_rate: sh.sample_rate,
+                    capture,
                     kp_ticks: sh.kp_ticks.clone(),
                 })
             }
             Some(idx) => {
                 let rec = sh.recordings.get(idx)?;
                 Some(ViewData {
-                    samples:  rec.samples.clone(),
-                    pga:      rec.pga,
-                    kp_ticks: rec.kp_ticks.clone(),
+                    samples:     rec.samples.clone(),
+                    pga:         rec.pga,
+                    sample_rate: rec.sample_rate,
+                    capture:     rec.capture.clone(),
+                    kp_ticks:    rec.kp_ticks.clone(),
                 })
             }
         }
@@ -463,6 +522,24 @@ impl VibroApp {
             };
             run_pll(kp_ticks, &pll_params)
         }
+    }
+
+    fn compute_order_points(
+        &self,
+        span: &PlotSpan<'_>,
+        pll: &[PllPoint],
+        start_tick: u64,
+    ) -> Vec<OrderPoint> {
+        let raw = order_track(
+            span.samples,
+            pll,
+            start_tick,
+            SYSTIMER_HZ,
+            span.pga,
+            self.invert_ch0,
+            self.velocity_sensor,
+        );
+        smooth_order_points(raw, self.smooth_1x)
     }
 }
 
@@ -549,35 +626,42 @@ impl eframe::App for VibroApp {
         // --- Pre-compute: один раз на кадр ---
         // ViewData, PLL/spline, order_track — используются и в side panel, и в central.
         let view_data = self.view_data();
-        let ticks = view_data.as_ref().map(|vd| keyphasor_ticks(&vd.samples, &vd.kp_ticks));
-        let plot_ticks = ticks.as_deref()
+        let ticks = view_data
+            .as_ref()
+            .map(|vd| keyphasor_ticks(&vd.samples, &vd.kp_ticks));
+        let plot_ticks = ticks
+            .as_deref()
             .filter(|ticks| ticks.is_sorted_by(|a, b| a < b))
             .unwrap_or_default();
-        let pll_points = self.compute_phase_points(plot_ticks);
-        let order_points: Vec<OrderPoint> = view_data
-            .as_ref()
-            .filter(|vd| !vd.samples.is_empty() && pll_points.len() >= 2)
-            .map(|vd| {
-                let raw = order_track(
-                    &vd.samples,
-                    &pll_points,
-                    vd.start_tick(),
-                    SYSTIMER_HZ,
-                    vd.pga,
-                    self.invert_ch0,
-                    self.velocity_sensor,
-                );
-                smooth_order_points(raw, self.smooth_1x)
+        let capture_plot = view_data.as_ref().map(CapturePlot::new).unwrap_or_default();
+        let start_tick = view_data.as_ref().map_or(0, ViewData::start_tick);
+        let keep_phase_history =
+            view_data.as_ref().is_some_and(|vd| vd.capture.is_none()) && capture_plot.spans.len() == 1;
+        let phase_spans: Vec<_> = capture_plot
+            .spans
+            .iter()
+            .filter(|span| span.has_continuous_capture)
+            .map(|span| {
+                // PLL и сплайн не используют метки соседнего периода. Для
+                // непрерывной записи без журнала сохраняем прежний прогрев.
+                let ticks = if keep_phase_history {
+                    plot_ticks
+                } else {
+                    span.keyphasor_ticks(plot_ticks)
+                };
+                (span, ticks, self.compute_phase_points(ticks))
             })
-            .unwrap_or_default();
-        // kp_info для cursor_rotor_phase в polar view.
-        let kp_info = (plot_ticks.len() >= 2)
-            .then(|| (plot_ticks, view_data.as_ref().unwrap().start_tick()));
+            .collect();
+        let order_points: Vec<_> = phase_spans
+            .iter()
+            .map(|(span, _, pll)| self.compute_order_points(span, pll, start_tick))
+            .filter(|points| !points.is_empty())
+            .collect();
 
         if let Some((idx, vd)) = self.view_recording.zip(view_data.as_ref()) {
             let window = self.chart.selection.clone().unwrap_or_else(|| Selection {
                 t_from: 0.0,
-                t_to: (vd.end_tick() - vd.start_tick()) as f64 / SYSTIMER_HZ,
+                t_to: vd.end_tick().saturating_sub(vd.start_tick()) as f64 / SYSTIMER_HZ,
             });
             if self.run_estimate.as_ref().is_none_or(|prev| prev.recording != idx || prev.window != window) {
                 let rec = self.shared.lock().unwrap().recordings[idx].clone();
@@ -905,35 +989,22 @@ impl eframe::App for VibroApp {
                     let hdr = egui::CollapsingHeader::new("1x Polar")
                         .open(Some(self.sections.polar))
                         .show(ui, |ui| {
-                            // Найти ближайший OrderPoint к активному курсору (hover или locked).
-                            let cursor_vectors = self.chart.active_cursor_t().and_then(|ct| {
-                                let idx = order_points
-                                    .binary_search_by(|p| p.t_mid.partial_cmp(&ct).unwrap_or(std::cmp::Ordering::Less))
-                                    .unwrap_or_else(|i| i.min(order_points.len() - 1));
-                                Some([order_points[idx].vv_ch0_1x, order_points[idx].vv_ch1_1x])
+                            let cursor_order = self.chart.active_cursor_t().and_then(|t| {
+                                order_points.iter().find_map(|points| {
+                                    let idx = points.partition_point(|p| p.t_to < t);
+                                    points.get(idx).filter(|p| p.t_from <= t).map(|_| (points, idx))
+                                })
                             });
 
-                            // Угол ротора в точке курсора (0..2π между двумя соседними KP).
-                            let cursor_rotor = self.chart.active_cursor_t().and_then(|ct| {
-                                let (kp_ticks, start_tick) = kp_info?;
-                                cursor_rotor_phase(ct, kp_ticks, start_tick)
-                            });
-
-                            // Trail: POLAR_TRAIL_HALF оборотов до и после курсора из order_points.
-                            let polar_trail: Vec<[vibro_analysis::math::complex::VibroVector; 2]> =
-                                self.chart.active_cursor_t().map(|ct| {
-                                    let idx = order_points
-                                        .binary_search_by(|p| p.t_mid.partial_cmp(&ct).unwrap_or(std::cmp::Ordering::Less))
-                                        .unwrap_or_else(|i| i.min(order_points.len().saturating_sub(1)));
-                                    let from = idx.saturating_sub(ui_polar::POLAR_TRAIL_HALF);
-                                    let to = (idx + ui_polar::POLAR_TRAIL_HALF + 1).min(order_points.len());
-                                    order_points[from..to]
-                                        .iter()
-                                        .map(|p| [p.vv_ch0_1x, p.vv_ch1_1x])
-                                        .collect()
-                                }).unwrap_or_default();
-
-                            if let Some(vectors) = cursor_vectors {
+                            if let Some((points, idx)) = cursor_order {
+                                let vectors = [points[idx].vv_ch0_1x, points[idx].vv_ch1_1x];
+                                let cursor_rotor = self.chart.active_cursor_t()
+                                    .and_then(|t| cursor_rotor_phase(t, plot_ticks, start_tick));
+                                let from = idx.saturating_sub(ui_polar::POLAR_TRAIL_HALF);
+                                let to = (idx + ui_polar::POLAR_TRAIL_HALF + 1).min(points.len());
+                                let polar_trail: Vec<_> = points[from..to].iter()
+                                    .map(|p| [p.vv_ch0_1x, p.vv_ch1_1x])
+                                    .collect();
                                 ui.horizontal(|ui| {
                                     let mirror_label = if self.polar_mirror { "Mirror: ON" } else { "Mirror: OFF" };
                                     if ui.button(mirror_label).clicked() {
@@ -954,6 +1025,8 @@ impl eframe::App for VibroApp {
                                     None,               // max_amp_override
                                     cursor_rotor,
                                 );
+                            } else if self.chart.active_cursor_t().is_some() {
+                                ui.small("В позиции курсора нет IQ полного оборота.");
                             } else {
                                 ui.small("Наведите курсор на график или кликните, чтобы зафиксировать вертикальную линию.");
                             }
@@ -981,7 +1054,6 @@ impl eframe::App for VibroApp {
                 }
             };
 
-            let samples = &vd.samples;
             let start_tick = vd.start_tick();
             let end_tick = vd.end_tick();
             let sample_duration = end_tick.saturating_sub(start_tick) as f64 / SYSTIMER_HZ;
@@ -990,22 +1062,30 @@ impl eframe::App for VibroApp {
 
             // --- Подготовка данных для lanes ---
 
-            // PLL/spline рассчитаны по всей истории меток. На графике показываем окно сэмплов.
-            let steps = tacho_steps(plot_ticks, start_tick, end_tick);
-            let pll_rpm_line = pll_rpm_in_window(&pll_points, start_tick, end_tick);
-            let mut pll_aligned_kp = aligned_kp_times(&pll_points, start_tick, SYSTIMER_HZ);
+            let mut step_data = Vec::new();
+            let mut pll_rpm_lines = Vec::new();
+            let mut pll_aligned_kp = Vec::new();
+            for (_, ticks, pll) in &phase_spans {
+                step_data.push(
+                    tacho_steps(ticks, start_tick, end_tick)
+                        .into_iter()
+                        .map(|s| (s.t_start, s.t_end, s.rpm))
+                        .collect::<Vec<_>>(),
+                );
+                pll_rpm_lines.push(pll_rpm_in_window(pll, start_tick, end_tick));
+                pll_aligned_kp.extend(aligned_kp_times(pll, start_tick, SYSTIMER_HZ));
+            }
             pll_aligned_kp.retain(|t| (0.0..=sample_duration).contains(t));
 
             let (rpm_min, rpm_max) = {
                 // Y-range из всех источников RPM через квантили —
                 // выбрасываем пики (артефакты при старте/стопе вала).
-                let mut rpms = Vec::with_capacity(steps.len() + pll_rpm_line.len());
-                for s in &steps {
-                    rpms.push(s.rpm);
-                }
-                for &(_, rpm) in &pll_rpm_line {
-                    rpms.push(rpm);
-                }
+                let mut rpms: Vec<_> = step_data
+                    .iter()
+                    .flatten()
+                    .map(|&(_, _, rpm)| rpm)
+                    .chain(pll_rpm_lines.iter().flatten().map(|&(_, rpm)| rpm))
+                    .collect();
                 if rpms.is_empty() {
                     (0.0, 1.0)
                 } else {
@@ -1027,110 +1107,22 @@ impl eframe::App for VibroApp {
 
             // KP flag spans — прямоугольники из KEYPHASOR_LEVEL_FLAG (ширина метки).
             // Рисуем step_line внизу 10% Y-range.
-            let flag_spans = kp_flag_spans(samples, start_tick);
-            // KP-индикация привязана к экранным координатам (нижние 10% lane),
-            // а не к мировым Y — чтобы при Y-зуме штрихи не уезжали.
-
-            // KP flag spans храним как (t0, t1, level) где level = 0 (low) или 1 (high).
-            // Конвертация в мировые Y координаты происходит в draw через screen_frac_to_y.
-            let kp_flag_levels: Vec<(f64, f64, u8)> = {
-                let mut out = Vec::new();
-                let mut prev_end = 0.0_f64;
-                for &(t0, t1) in &flag_spans {
-                    if t0 > prev_end {
-                        out.push((prev_end, t0, 0u8));
-                    }
-                    out.push((t0, t1, 1u8));
-                    prev_end = t1;
-                }
-                if prev_end < sample_duration {
-                    out.push((prev_end, sample_duration, 0u8));
-                }
-                out
-            };
-
-            // Данные для step_line: (t_start, t_end, rpm).
-            let step_data: Vec<(f64, f64, f64)> = steps.iter().map(|s| (s.t_start, s.t_end, s.rpm)).collect();
-
-            // Waveform ch0 (нормализован на PGA → LSB при PGA=1).
-            let pga_f = vd.pga as f64;
             let ch0_sign = if self.invert_ch0 { -1.0 } else { 1.0 };
-            // Waveform по фактическим hardware тикам — гарантирует совпадение
-            // с KP-метками на оси X (обе системы координат используют одни тики).
-            // Ранее использовался индекс i/sr, который уплывает если номинальный
-            // sample_rate не совпадает с реальным периодом между DRDY↓.
-            let start_tick_f = start_tick as f64;
-            let wave_ch0: Vec<(f64, f64)> = samples
+            let wave_ch0: Vec<_> = capture_plot
+                .spans
                 .iter()
-                .map(|s| {
-                    (
-                        (s.tick as f64 - start_tick_f) / SYSTIMER_HZ,
-                        ch0_sign * s.ch0.as_f64() / pga_f,
-                    )
-                })
+                .map(|span| span.wave_ch0(start_tick, ch0_sign))
                 .collect();
+            let spans = &capture_plot.spans;
+            let (ch0_min, ch0_max) = waveform_range(&wave_ch0);
 
-            let (ch0_min, ch0_max) = if wave_ch0.is_empty() {
-                (0.0, 1.0)
-            } else {
-                let mut lo = f64::MAX;
-                let mut hi = f64::MIN;
-                for &(_, y) in &wave_ch0 {
-                    if y < lo {
-                        lo = y;
-                    }
-                    if y > hi {
-                        hi = y;
-                    }
-                }
-                let margin = (hi - lo).max(1.0) * 0.05;
-                (lo - margin, hi + margin)
-            };
+            let amp_line = order_lines(&order_points, |p| p.vv_ch0_1x.amplitude);
+            let phase_line = order_lines(&order_points, |p| p.vv_ch0_1x.phase_deg());
+            let amp_2x_line = order_lines(&order_points, |p| p.vv_ch0_2x.amplitude);
+            let phase_2x_line = order_lines(&order_points, |p| p.vv_ch0_2x.phase_deg());
 
-            // order_points уже вычислены в pre-compute блоке.
-
-            let amp_line: Vec<(f64, f64)> = order_points
-                .iter()
-                .map(|p| (p.t_mid, p.vv_ch0_1x.amplitude))
-                .collect();
-            let phase_line: Vec<(f64, f64)> = order_points
-                .iter()
-                .map(|p| (p.t_mid, p.vv_ch0_1x.phase_deg()))
-                .collect();
-            let amp_2x_line: Vec<(f64, f64)> = order_points
-                .iter()
-                .map(|p| (p.t_mid, p.vv_ch0_2x.amplitude))
-                .collect();
-            let phase_2x_line: Vec<(f64, f64)> = order_points
-                .iter()
-                .map(|p| (p.t_mid, p.vv_ch0_2x.phase_deg()))
-                .collect();
-
-            // Y-range для амплитуды: всегда включает ноль.
-            let (amp_min, amp_max) = if amp_line.is_empty() {
-                (0.0, 1.0)
-            } else {
-                let mut hi = f64::MIN;
-                for &(_, y) in &amp_line {
-                    if y > hi {
-                        hi = y;
-                    }
-                }
-                let margin = hi.max(1.0) * 0.05;
-                (0.0, hi + margin)
-            };
-            let (amp_2x_min, amp_2x_max) = if amp_2x_line.is_empty() {
-                (0.0, 1.0)
-            } else {
-                let mut hi = f64::MIN;
-                for &(_, y) in &amp_2x_line {
-                    if y > hi {
-                        hi = y;
-                    }
-                }
-                let margin = hi.max(1.0) * 0.05;
-                (0.0, hi + margin)
-            };
+            let (amp_min, amp_max) = amplitude_range(&amp_line);
+            let (amp_2x_min, amp_2x_max) = amplitude_range(&amp_2x_line);
 
             // Phase: -180..+180 (ноль по центру).
             let phase_min = -180.0;
@@ -1162,17 +1154,18 @@ impl eframe::App for VibroApp {
                         let kp_y_hi = lp.screen_frac_to_y(0.10);
 
                         // KP flag level — прямоугольники (ширина метки на валу).
-                        let kp_flag_steps: Vec<(f64, f64, f64)> = kp_flag_levels
-                            .iter()
-                            .map(|&(t0, t1, lvl)| (t0, t1, if lvl == 0 { kp_y_lo } else { kp_y_hi }))
-                            .collect();
-                        lp.step_line(&kp_flag_steps, flag_color, 0.5);
+                        for span in spans {
+                            let flags = kp_flag_steps(span.samples, start_tick, kp_y_lo, kp_y_hi);
+                            lp.step_line(&flags, flag_color, 0.5);
+                        }
                         // KP events — сырые фронты.
                         lp.vlines(&kp_times, kp_y_lo, kp_y_hi, kp_color, 0.5);
                         // RPM ступеньки (сырые).
-                        lp.step_line(&step_data, rpm_color, 0.5);
+                        for steps in &step_data {
+                            lp.step_line(steps, rpm_color, 0.5);
+                        }
                         // PLL RPM — сглаженная линия.
-                        lp.line(&pll_rpm_line, pll_color, 1.0);
+                        lp.lines(&pll_rpm_lines, pll_color, 1.0);
                         // PLL-выровненные метки — 10px выше сырых, чтобы различать.
                         lp.vlines_offset(&pll_aligned_kp, kp_y_lo, kp_y_hi, pll_kp_color, 1.0, -10.0);
                         lp.legend(&[
@@ -1190,7 +1183,7 @@ impl eframe::App for VibroApp {
                     y_range:    Some((ch0_min, ch0_max)),
                     y_view_idx: 1,
                     draw:       Box::new(move |lp| {
-                        lp.line(&wave_ch0, ch0_color, 1.0);
+                        lp.lines(&wave_ch0, ch0_color, 1.0);
                     }),
                 },
                 LaneData {
@@ -1201,7 +1194,7 @@ impl eframe::App for VibroApp {
                     draw:       Box::new(move |lp| {
                         let zero_color = egui::Color32::from_rgb(60, 60, 65);
                         lp.hline(0.0, zero_color, 0.5);
-                        lp.line(&amp_line, amp_color, 1.5);
+                        lp.lines(&amp_line, amp_color, 1.5);
                     }),
                 },
                 LaneData {
@@ -1212,7 +1205,7 @@ impl eframe::App for VibroApp {
                     draw:       Box::new(move |lp| {
                         let zero_color = egui::Color32::from_rgb(60, 60, 65);
                         lp.hline(0.0, zero_color, 0.5);
-                        lp.line(&phase_line, phase_color, 1.5);
+                        lp.lines(&phase_line, phase_color, 1.5);
                     }),
                 },
                 LaneData {
@@ -1223,7 +1216,7 @@ impl eframe::App for VibroApp {
                     draw:       Box::new(move |lp| {
                         let zero_color = egui::Color32::from_rgb(60, 60, 65);
                         lp.hline(0.0, zero_color, 0.5);
-                        lp.line(&amp_2x_line, amp_2x_color, 1.5);
+                        lp.lines(&amp_2x_line, amp_2x_color, 1.5);
                     }),
                 },
                 LaneData {
@@ -1234,7 +1227,7 @@ impl eframe::App for VibroApp {
                     draw:       Box::new(move |lp| {
                         let zero_color = egui::Color32::from_rgb(60, 60, 65);
                         lp.hline(0.0, zero_color, 0.5);
-                        lp.line(&phase_2x_line, phase_2x_color, 1.5);
+                        lp.lines(&phase_2x_line, phase_2x_color, 1.5);
                     }),
                 },
             ];
@@ -1246,7 +1239,7 @@ impl eframe::App for VibroApp {
                 .filter(|(i, _)| self.lane_visible[*i])
                 .map(|(_, l)| l)
                 .collect();
-            show_strip_chart(ui, &mut self.chart, visible_lanes);
+            show_strip_chart(ui, &mut self.chart, visible_lanes, &capture_plot.marks);
         });
         self.balance.show(ui.ctx(), &self.shared, self.view_recording, self.chart.selection.as_ref());
     }

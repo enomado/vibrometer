@@ -21,6 +21,7 @@ use egui::{
 };
 use vibro_receiver::recording_file::Selection;
 
+use crate::capture_plot::CaptureMark;
 use crate::format::format_compact_value;
 
 // ---------------------------------------------------------------------------
@@ -357,6 +358,12 @@ impl<'a> LanePainter<'a> {
     /// Decimation при zoomout для сохранения пиков.
     pub(crate) fn line(&self, points: &[(f64, f64)], color: Color32, width: f32) {
         if points.len() < 2 {
+            if let [(t, y)] = points
+                && (self.tr.x.world_min..=self.tr.x.world_max).contains(t)
+            {
+                self.painter
+                    .circle_filled(Pos2::new(self.t_to_x(*t), self.y_to_px(*y)), width, color);
+            }
             return;
         }
         let t_lo = self.tr.x.world_min;
@@ -414,6 +421,12 @@ impl<'a> LanePainter<'a> {
                 }
                 prev_pos = Some(pos);
             }
+        }
+    }
+
+    pub(crate) fn lines(&self, lines: &[Vec<(f64, f64)>], color: Color32, width: f32) {
+        for line in lines {
+            self.line(line, color, width);
         }
     }
 
@@ -532,19 +545,31 @@ impl<'a> LanePainter<'a> {
 
 const LANE_MIN_HEIGHT: f32 = 60.0;
 const TIME_AXIS_HEIGHT: f32 = 24.0;
+const CAPTURE_AXIS_HEIGHT: f32 = 16.0;
 const LABEL_WIDTH: f32 = 48.0;
 const GRID_COLOR: Color32 = Color32::from_rgb(40, 40, 45);
 const SELECTION_COLOR: Color32 = Color32::from_rgba_premultiplied(20, 40, 80, 9);
 const SELECTION_BORDER: Color32 = Color32::from_rgba_premultiplied(35, 65, 128, 50);
 const AXIS_COLOR: Color32 = Color32::from_rgb(120, 120, 130);
+const CAPTURE_BOUNDARY_COLOR: Color32 = Color32::from_rgb(105, 170, 235);
+const CAPTURE_LOSS_COLOR: Color32 = Color32::from_rgb(244, 178, 94);
 
-pub(crate) fn show_strip_chart(ui: &mut egui::Ui, chart: &mut StripChart, lanes: Vec<LaneData<'_>>) -> Rect {
+pub(crate) fn show_strip_chart(
+    ui: &mut egui::Ui,
+    chart: &mut StripChart,
+    lanes: Vec<LaneData<'_>>,
+    marks: &[CaptureMark],
+) -> Rect {
     let n_lanes = lanes.len().max(1);
     let available = ui.available_size();
-    let total_height = available
-        .y
-        .max(LANE_MIN_HEIGHT * n_lanes as f32 + TIME_AXIS_HEIGHT);
-    let lane_height = (total_height - TIME_AXIS_HEIGHT) / n_lanes as f32;
+    let axis_height = TIME_AXIS_HEIGHT
+        + if marks.is_empty() {
+            0.0
+        } else {
+            CAPTURE_AXIS_HEIGHT
+        };
+    let total_height = available.y.max(LANE_MIN_HEIGHT * n_lanes as f32 + axis_height);
+    let lane_height = (total_height - axis_height) / n_lanes as f32;
 
     let (response, painter) =
         ui.allocate_painter(Vec2::new(available.x, total_height), Sense::click_and_drag());
@@ -553,7 +578,7 @@ pub(crate) fn show_strip_chart(ui: &mut egui::Ui, chart: &mut StripChart, lanes:
     // Область графиков (без временной оси снизу и label слева).
     let chart_rect = Rect::from_min_max(
         Pos2::new(full_rect.left() + LABEL_WIDTH, full_rect.top()),
-        Pos2::new(full_rect.right(), full_rect.bottom() - TIME_AXIS_HEIGHT),
+        Pos2::new(full_rect.right(), full_rect.bottom() - axis_height),
     );
 
     // y_views индексируются по y_view_idx (стабильный индекс), а не по позиции в lanes.
@@ -582,6 +607,9 @@ pub(crate) fn show_strip_chart(ui: &mut egui::Ui, chart: &mut StripChart, lanes:
 
     // --- Lanes ---
     let x_axis = chart.x_axis(chart_rect);
+    if !marks.is_empty() {
+        draw_capture_marks(&painter, &response, full_rect, chart_rect, &x_axis, marks);
+    }
 
     for (i, lane) in lanes.into_iter().enumerate() {
         let lane_rect = lane_rects[i];
@@ -679,6 +707,55 @@ pub(crate) fn show_strip_chart(ui: &mut egui::Ui, chart: &mut StripChart, lanes:
     draw_time_axis(&painter, chart_rect, &x_axis);
 
     full_rect
+}
+
+fn draw_capture_marks(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    full_rect: Rect,
+    chart_rect: Rect,
+    x_axis: &Axis,
+    marks: &[CaptureMark],
+) {
+    let row_y = full_rect.bottom() - CAPTURE_AXIS_HEIGHT * 0.5;
+    painter.text(
+        Pos2::new(full_rect.left() + LABEL_WIDTH * 0.5, row_y),
+        egui::Align2::CENTER_CENTER,
+        "Захват",
+        egui::FontId::proportional(10.0),
+        AXIS_COLOR,
+    );
+    let clipped = painter.with_clip_rect(Rect::from_min_max(chart_rect.min, full_rect.max));
+    let cursor = response.hover_pos().filter(|pos| pos.x >= chart_rect.left());
+    let mut hovered = Vec::new();
+    for mark in marks {
+        if mark.to < x_axis.world_min || mark.from > x_axis.world_max {
+            continue;
+        }
+        let from = x_axis.to_screen(mark.from.max(x_axis.world_min));
+        let to = x_axis.to_screen(mark.to.min(x_axis.world_max));
+        let color = if mark.is_loss {
+            CAPTURE_LOSS_COLOR
+        } else {
+            CAPTURE_BOUNDARY_COLOR
+        };
+        let marker = Rect::from_x_y_ranges((from - 1.5)..=(to + 1.5), chart_rect.y_range());
+        clipped.rect_filled(marker, CornerRadius::ZERO, color.gamma_multiply(0.2));
+        clipped.line_segment(
+            [Pos2::new(marker.left(), row_y), Pos2::new(marker.right(), row_y)],
+            Stroke::new(5.0, color),
+        );
+        if cursor.is_some_and(|pos| (from - 5.0..=to + 5.0).contains(&pos.x)) {
+            hovered.push((&mark.label, color));
+        }
+    }
+    if !hovered.is_empty() {
+        response.clone().on_hover_ui_at_pointer(|ui| {
+            for (label, color) in hovered {
+                ui.colored_label(color, label);
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
