@@ -17,6 +17,7 @@ use vibro_analysis::balance::influence::{
 };
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
+    TrialResponse,
     control_residual_spreads,
 };
 use vibro_receiver::balancing::{
@@ -65,6 +66,7 @@ use super::{
     show_status,
     show_trial_response,
     trial_fields,
+    trial_response_text,
 };
 use crate::recording::Shared;
 use crate::ui_polar::{
@@ -640,6 +642,14 @@ impl Report {
         for (label, runs) in CALIBRATION_LABELS.into_iter().zip(&self.setup.calibration) {
             for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
                 writeln!(text, "{label} · опора {} · {}", i + 1, run.source_label(channel)).unwrap();
+            }
+        }
+        let [_, trial_roles @ ..] = CALIBRATION_LABELS;
+        for (role, runs) in trial_roles.into_iter().zip(&self.measurements.trials) {
+            for (i, (initial, with_trial)) in self.measurements.initial.iter().zip(runs).enumerate() {
+                let response = TrialResponse::between(initial, with_trial);
+                let line = trial_response_text(&format!("{role} · опора {}", i + 1), &response);
+                writeln!(text, "{line}").unwrap();
             }
         }
         if let Some((runs, result)) = control {

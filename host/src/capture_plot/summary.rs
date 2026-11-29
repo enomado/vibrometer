@@ -42,6 +42,11 @@ struct Period<'a> {
     sample_count: usize,
 }
 
+fn count_samples_in_ordered_range(samples: &[Sample], ticks: &RangeInclusive<u64>) -> usize {
+    let from = samples.partition_point(|sample| sample.tick < *ticks.start());
+    samples[from..].partition_point(|sample| sample.tick <= *ticks.end())
+}
+
 fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<'a>> {
     // Номер эпохи связывает запись о допуске DRDY и настройки пакета.
     // Допуск может предшествовать первому сэмплу или не иметь ни одного сэмпла.
@@ -77,8 +82,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
         .map(|period| {
             let start = period.epoch.and_then(|epoch| armed.remove(&epoch.0));
             let sample_count = if sorted {
-                let from = samples.partition_point(|sample| sample.tick < *period.ticks.start());
-                samples[from..].partition_point(|sample| sample.tick <= *period.ticks.end())
+                count_samples_in_ordered_range(samples, &period.ticks)
             } else {
                 samples
                     .iter()
@@ -287,10 +291,12 @@ fn show_verified_ranges(
 pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selection>) -> Option<Selection> {
     const TITLE: &str = "Целостность всей записи";
     const DURATION: &str = "Длительность подтверждённых участков";
+    const UNKNOWN_COUNTS: &str = "Число сэмплов в подтверждённых участках и вне их неизвестно";
     let Some(capture) = &view.capture else {
         ui.label(format!(
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {DURATION} неизвестна"
         ));
+        ui.label(UNKNOWN_COUNTS);
         return None;
     };
 
@@ -312,6 +318,14 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                 Ok(ranges) => {
                     let duration_ticks = ranges.iter().map(|range| range.end() - range.start()).sum();
                     ui.label(format!("{DURATION} · {:.6} с", seconds(duration_ticks, 0)));
+                    let inside: usize = ranges
+                        .iter()
+                        .map(|range| count_samples_in_ordered_range(&view.samples, range))
+                        .sum();
+                    let outside = view.samples.len() - inside;
+                    ui.label(format!(
+                        "Сэмплы в подтверждённых участках · {inside} · вне участков · {outside}"
+                    ));
                     if ranges.is_empty() {
                         None
                     } else {
@@ -323,6 +337,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                         ui.visuals().warn_fg_color,
                         format!("{DURATION} неизвестна · {issue}"),
                     );
+                    ui.label(UNKNOWN_COUNTS);
                     None
                 }
             };

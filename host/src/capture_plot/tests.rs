@@ -357,10 +357,14 @@ fn capture_plot_keeps_wave_when_journal_has_no_confirmed_ticks() {
     let mut rec = recording_with_gain_change();
     for coverage in [None, Some(BASE..BASE), Some(END + 1..END + REV)] {
         rec.capture.as_mut().unwrap().journal_coverage = coverage;
-        let (app, output) = render(parquet_round_trip(&rec), false, &[]);
+        let (app, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
         assert_shown(
             &output,
             "Целостность всей записи · нет подтверждённого покрытия журнала",
+        );
+        assert_shown(
+            &output,
+            "Сэмплы в подтверждённых участках · 0 · вне участков · 721",
         );
         let view = app.view_data().unwrap();
         let plot = CapturePlot::new(&view, true);
@@ -388,6 +392,10 @@ fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
     assert_shown(
         &output,
         "Целостность всей записи · покрытие журнала неизвестно · число потерь неизвестно · Длительность подтверждённых участков неизвестна",
+    );
+    assert_shown(
+        &output,
+        "Число сэмплов в подтверждённых участках и вне их неизвестно",
     );
     assert!(!text_shapes(&output).any(|shape| shape.galley.text().starts_with(VERIFIED_RANGES_TITLE)));
     let view = app.view_data().unwrap();
@@ -552,6 +560,10 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
     );
     assert_shown(&output, "Целостность всей записи · неполное покрытие журнала");
     assert_shown(&output, "Длительность подтверждённых участков · 0.476500 с");
+    assert_shown(
+        &output,
+        "Сэмплы в подтверждённых участках · 717 · вне участков · 2",
+    );
     assert_shown(&output, &format!("[{}, {})", BASE + 1, END - 1));
     let epochs: Vec<_> = text_shapes(&output)
         .map(|shape| shape.galley.text())
