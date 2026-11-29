@@ -980,6 +980,66 @@ fn capture_plot_epoch_interval_stats_matches_cli_rows() {
 }
 
 #[test]
+fn capture_plot_jumps_to_frame_gap() {
+    let mut rec = recording_with_gain_change();
+    let selection = window_between(BASE + 3 * REV, BASE + 8 * REV);
+    rec.selection = Some(selection.clone());
+    let from = BASE + 9 * REV;
+    let to = from + 80_000;
+    let gaps = [
+        ReceivedFrameGap {
+            missing_frames: 1,
+            before_tick:    BASE + 2 * REV,
+            after_tick:     BASE + 2 * REV + 8000,
+        },
+        ReceivedFrameGap {
+            missing_frames: 3,
+            before_tick:    from,
+            after_tick:     to,
+        },
+    ];
+    rec.samples
+        .retain(|sample| sample.tick <= from || sample.tick >= to);
+    let [first, second] = gaps.each_ref().map(ToString::to_string);
+    rec.capture.as_mut().unwrap().frame_gaps = Some(gaps.into());
+    let window = window_between(BOUNDARY + 2 * REV, BOUNDARY + 8 * REV);
+    let (app, output) = render_with_chart(
+        parquet_round_trip(&rec),
+        false,
+        &[SUMMARY_TITLE, "Пропущено кадров данных · 4", &second],
+        |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                seconds(END, BASE),
+            );
+        },
+    );
+    assert_shown(&output, &first);
+    assert_shown(&output, &second);
+    let (t_from, t_to) = (seconds(from, BASE), seconds(to, BASE));
+    assert_eq!(app.chart.locked_cursor_t, Some(t_from.midpoint(t_to)));
+    let mut markers = graph_lines(&output, WARNING_COLOR);
+    let (rect, [left, right]) = markers.next().expect("показана отметка второго пропуска кадров");
+    assert!(
+        markers.next().is_none(),
+        "первый пропуск кадров остался за границей вида"
+    );
+    let width = window.t_to - window.t_from;
+    let half_marker = rect.width() * ((t_to - t_from) / width * 0.5) as f32 + 1.5;
+    assert!((left.x - (rect.center().x - half_marker)).abs() < 1.0);
+    assert!((right.x - (rect.center().x + half_marker)).abs() < 1.0);
+    assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+    assert_eq!(app.chart.visible_selection(), Some(&window));
+    let estimate = app.run_estimate.as_ref().unwrap();
+    assert_eq!(estimate.channel, Channel::Ch1);
+    assert_eq!(estimate.window, window);
+    assert!(estimate.result.is_ok());
+}
+
+#[test]
 fn capture_plot_jumps_to_sample_gap_without_changing_run_window() {
     let mut rec = recording_with_gain_change();
     let selection = window_between(BASE + 2 * REV, BASE + 4 * REV);

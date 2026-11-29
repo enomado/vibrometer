@@ -1,4 +1,7 @@
-use std::ops::Range;
+use std::ops::{
+    Range,
+    RangeInclusive,
+};
 
 use eframe::egui;
 use vibro_receiver::capture_summary::{
@@ -15,7 +18,10 @@ use vibro_receiver::capture_summary::{
 };
 use vibro_receiver::recording_file::Selection;
 
-use super::seconds;
+use super::{
+    capture_mark_times,
+    seconds,
+};
 use crate::ViewData;
 
 pub(crate) enum Action {
@@ -113,28 +119,51 @@ fn show_sample_gaps(ui: &mut egui::Ui, summary: &CaptureSummary<'_>) -> Option<R
         .flatten()
 }
 
-fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<FrameGaps<'_>>) {
+fn show_frame_gaps(
+    ui: &mut egui::Ui,
+    gaps: Option<FrameGaps<'_>>,
+    recording_ticks: RangeInclusive<u64>,
+) -> Option<Range<f64>> {
     let Some(FrameGaps { gaps, total }) = gaps else {
         ui.label(UNKNOWN_FRAME_GAPS);
-        return;
+        return None;
     };
     if gaps.is_empty() {
         ui.label("Пропущено кадров данных · 0");
-        return;
+        return None;
     }
     egui::CollapsingHeader::new(format!("Пропущено кадров данных · {total}"))
         .id_salt("receiver_frame_gaps")
         .show(ui, |ui| {
             let row_height = ui.text_style_height(&egui::TextStyle::Body);
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt("receiver_frame_gap_rows")
                 .max_height(180.0)
                 .show_rows(ui, row_height, gaps.len(), |ui, rows| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let mut show = None;
                     for gap in &gaps[rows] {
-                        ui.label(gap.to_string());
+                        if gap.before_tick < gap.after_tick
+                            && let Some(times) =
+                                capture_mark_times(&(gap.before_tick..gap.after_tick), &recording_ticks)
+                        {
+                            if ui
+                                .link(gap.to_string())
+                                .on_hover_text("Показать пропуск на графике")
+                                .clicked()
+                            {
+                                show = Some(times);
+                            }
+                        } else {
+                            ui.label(gap.to_string());
+                        }
                     }
-                });
-        });
+                    show
+                })
+                .inner
+        })
+        .body_returned
+        .flatten()
 }
 
 fn show_verified_ranges(
@@ -238,10 +267,11 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     }
                 });
             if !view.samples.is_empty() {
-                show_frame_gaps(ui, summary.frame_gaps());
-                let journal_event = show_journal_timeline(ui, &summary, view.start_tick());
+                let start = view.start_tick();
+                let frame_gap = show_frame_gaps(ui, summary.frame_gaps(), start..=view.end_tick());
+                let journal_event = show_journal_timeline(ui, &summary, start);
                 let sample_gap = show_sample_gaps(ui, &summary);
-                if let Some(times) = journal_event.or(sample_gap) {
+                if let Some(times) = frame_gap.or(journal_event).or(sample_gap) {
                     return Some(Action::ShowCaptureEvent(times));
                 }
             }

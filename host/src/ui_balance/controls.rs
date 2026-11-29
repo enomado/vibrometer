@@ -158,27 +158,30 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
         };
         let previous_runs = measure(&self.entries[previous].1);
         let current_runs = measure(&self.entries[current].1);
+        let pair = format!("пуск {} → {}", previous + 1, current + 1);
         for (support, (before, after)) in previous_runs.iter().zip(&current_runs).enumerate() {
-            let mut label = format!("Сравнение 1× · пуск {} → {} · ", previous + 1, current + 1);
-            if N > 1 {
-                label.push_str(&format!("опора {} · ", support + 1));
-            }
+            let support = if N > 1 {
+                format!("опора {} · ", support + 1)
+            } else {
+                String::new()
+            };
             let comparison = AdjacentControlComparison::between(before, after);
             if let Some(amplitude) = comparison.amplitude() {
-                show_amplitude_comparison(ui, format!("{label}{amplitude}"), amplitude);
-                if N == 1
-                    && let Some(phase) = comparison.phase()
-                {
-                    ui.label(format!(
-                        "Сравнение фаз 1× · пуск {} → {} · {phase}",
-                        previous + 1,
-                        current + 1
-                    ));
+                show_amplitude_comparison(
+                    ui,
+                    format!("Сравнение 1× · {pair} · {support}{amplitude}"),
+                    amplitude,
+                );
+                if let Some(phase) = comparison.phase() {
+                    ui.label(format!("Сравнение фаз 1× · {pair} · {support}{phase}"));
                 }
             } else {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!("{label}пуски несопоставимы · {}", comparison.rpm_report()),
+                    format!(
+                        "Сравнение 1× · {pair} · {support}пуски несопоставимы · {}",
+                        comparison.rpm_report()
+                    ),
                 );
             }
         }

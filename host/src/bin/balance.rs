@@ -573,8 +573,8 @@ fn print_adjacent_control_comparisons<const N: usize>(
         let rpm = comparison.rpm_report();
         if let Some(amplitude) = comparison.amplitude() {
             println!("Сравнение 1× · {pair} · {support}{amplitude} · {rpm}");
-            if N == 1 && let Some(phase) = comparison.phase() {
-                println!("Сравнение фаз 1× · {pair} · {phase}");
+            if let Some(phase) = comparison.phase() {
+                println!("Сравнение фаз 1× · {pair} · {support}{phase}");
             }
         } else {
             println!("Сравнение 1× · {pair} · {support}пуски несопоставимы · {rpm}");

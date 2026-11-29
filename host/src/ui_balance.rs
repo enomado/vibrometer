@@ -1200,9 +1200,11 @@ mod tests {
     };
     use super::control_history_rig::{
         PHASE_ROWS,
+        TWO_PLANE_PHASE_ROWS,
         adjacent_control_interval,
         write_adjacent_control,
         write_phase_history,
+        write_two_plane_phase_history,
     };
     use super::rig::{
         Mass,
@@ -3517,6 +3519,44 @@ mod tests {
         );
         assert_eq!(shape.galley.job.sections[0].format.color, warning);
         assert!(lines.next().is_none(), "{prefix}");
+    }
+
+    #[test]
+    fn compare_adjacent_control_phases_two_plane_panel() {
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let mut session = write_two_plane_phase_history(dir, acquisition);
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let shared = Arc::new(Mutex::new(shared));
+            let moved = matches!(acquisition, Acquisition::MoveSensor(_));
+            for (index, rows) in TWO_PLANE_PHASE_ROWS.iter().enumerate() {
+                session.history.selected = Some(ControlIndex(index + 1));
+                fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+                let mut ui = Harness::new(dir, shared.clone());
+                ui.click("Балансировка", 0);
+                ui.click("Две плоскости", 0);
+                ui.open_legacy(LEGACY_TWO_PLANES);
+                let output = ui.scroll_down("Рассчитать");
+                let phases: Vec<_> = text_shapes(&output)
+                    .map(|shape| shape.galley.text())
+                    .filter(|row| row.starts_with("Сравнение фаз 1×"))
+                    .collect();
+                if moved && index == 1 {
+                    let warning = ui.ctx.global_style().visuals.warn_fg_color;
+                    assert_adjacent_rpm_mismatch(&output, "Сравнение 1× · пуск 2 → 3 · опора 2 · ", warning);
+                    assert_eq!(phases, &rows[..1]);
+                } else {
+                    assert_eq!(phases, rows);
+                }
+            }
+        }
     }
 
     #[test]

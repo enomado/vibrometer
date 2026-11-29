@@ -16,9 +16,11 @@ use capture_rig::{
 };
 use control_history_rig::{
     PHASE_ROWS,
+    TWO_PLANE_PHASE_ROWS,
     adjacent_control_interval,
     write_adjacent_control,
     write_phase_history,
+    write_two_plane_phase_history,
 };
 use rig::{
     Mass,
@@ -27,7 +29,6 @@ use rig::{
 };
 use two_plane_rig::{
     INSTALLED,
-    TRIALS,
     TwoPlaneRig,
     iq_perturbation,
 };
@@ -35,12 +36,8 @@ use vibro_receiver::balancing::session::{
     Acquisition,
     ControlIndex,
     Entry,
-    Load,
-    RunRef,
     RunRefs,
-    SavedHistory,
     TwoPlaneSession,
-    TwoPlaneSetup,
 };
 use vibro_receiver::balancing::{
     measure_run,
@@ -53,11 +50,7 @@ use vibro_receiver::recording_file::{
     Selection,
     write_parquet,
 };
-use vibro_types::{
-    AngleDeg,
-    MassGrams,
-    SampleRateHz,
-};
+use vibro_types::SampleRateHz;
 
 #[path = "support/capture_rig.rs"]
 mod capture_rig;
@@ -499,63 +492,7 @@ fn write_two_plane_session(dir: &Path, session: &TwoPlaneSession) {
 }
 
 fn two_plane_session_fixture(dir: &Path, acquisition: Acquisition) -> TwoPlaneSession {
-    let rig = TwoPlaneRig::new();
-    let write_run = |number, loads, scatter| {
-        let moved = matches!(acquisition, Acquisition::MoveSensor(_));
-        let mut refs = rig.run(loads, moved, number, scatter).into_iter().map(|mut rec| {
-            let run = RunRef::capture(&rec, rec.selection.as_ref()).unwrap();
-            if matches!(acquisition, Acquisition::MoveSensor(Channel::Ch1)) {
-                for sample in &mut rec.samples {
-                    std::mem::swap(&mut sample.ch0, &mut sample.ch1);
-                }
-            }
-            // Текущее выделение слишком короткое для оценки 1×. Сеанс хранит исходное окно.
-            rec.selection = Some(Selection {
-                t_from: 0.02,
-                t_to:   0.04,
-            });
-            write_parquet(&dir.join(&rec.filename), &rec);
-            run
-        });
-        RunRefs {
-            first:  refs.next().unwrap(),
-            second: refs.next(),
-        }
-    };
-    let load = |mass: Mass| {
-        Load {
-            mass_g:    MassGrams::new(mass.grams),
-            angle_deg: AngleDeg::new(mass.angle_deg),
-        }
-    };
-    let setup = TwoPlaneSetup {
-        acquisition,
-        calibration: [
-            write_run(30, [None, None], [24.0, 36.0]),
-            write_run(32, [Some(TRIALS[0]), None], [36.0, 48.0]),
-            write_run(34, [None, Some(TRIALS[1])], [42.0, 60.0]),
-        ],
-        control: None,
-        trials: TRIALS.map(load),
-    };
-    let calibration = setup.calibrate(None, |run| run.recording_parquet(dir)).unwrap();
-    let session = TwoPlaneSession {
-        setup,
-        influence: calibration.balance.influence.components(),
-        history: SavedHistory {
-            entries:  vec![
-                Entry {
-                    runs:      write_run(36, [None, Some(INSTALLED[1])], [12.0, 240.0]),
-                    installed: [vec![], vec![load(INSTALLED[1])]],
-                },
-                Entry {
-                    runs:      write_run(38, INSTALLED.map(Some), [12.0, 240.0]),
-                    installed: INSTALLED.map(|mass| vec![load(mass)]),
-                },
-            ],
-            selected: Some(ControlIndex(0)),
-        },
-    };
+    let session = two_plane_rig::session_fixture(dir, acquisition);
     write_two_plane_session(dir, &session);
     session
 }
@@ -843,6 +780,46 @@ fn compare_adjacent_controls_cli_two_plane() {
                 assert_eq!(second_pair[1], format!("{second_support}{ADJACENT_RPM_MISMATCH}"))
             }
         }
+    }
+}
+
+#[test]
+fn compare_adjacent_control_phases_two_plane() {
+    for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = write_two_plane_phase_history(dir, acquisition);
+        session.history.selected = Some(ControlIndex(2));
+        write_two_plane_session(dir, &session);
+
+        let stdout = assert_success(cli(
+            dir,
+            &["replay-two-plane", TWO_PLANE_SESSION_NAME, "--history"],
+        ));
+        let reports: Vec<_> = stdout.split("\n\nКонтрольный пуск ").skip(1).collect();
+        assert_eq!(reports.len(), 3, "{stdout}");
+        let moved = matches!(acquisition, Acquisition::MoveSensor(_));
+        let [first, second] = TWO_PLANE_PHASE_ROWS;
+        for (report, expected) in reports
+            .iter()
+            .zip([&[][..], &first, &second[..2 - usize::from(moved)]])
+        {
+            let phases: Vec<_> = report
+                .lines()
+                .filter(|line| line.starts_with("Сравнение фаз 1×"))
+                .collect();
+            assert_eq!(phases, expected, "{report}");
+        }
+        let mismatch = format!("Сравнение 1× · пуск 2 → 3 · опора 2 · {ADJACENT_RPM_MISMATCH}");
+        assert_eq!(
+            reports[2].lines().any(|line| line == mismatch),
+            moved,
+            "{}",
+            reports[2]
+        );
+
+        let selected = assert_success(cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME]));
+        assert!(!selected.contains("Сравнение фаз 1×"), "{selected}");
     }
 }
 

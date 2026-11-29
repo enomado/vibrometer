@@ -1,10 +1,26 @@
 use std::f64::consts::TAU;
 use std::path::Path;
 
+use vibro_receiver::balancing::session::{
+    Acquisition,
+    ControlIndex,
+    Entry,
+    Load,
+    RunRef,
+    RunRefs,
+    SavedHistory,
+    TwoPlaneSession,
+    TwoPlaneSetup,
+};
+use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
     Recording,
     Selection,
     write_parquet,
+};
+use vibro_types::{
+    AngleDeg,
+    MassGrams,
 };
 
 use super::rig::{
@@ -43,6 +59,66 @@ pub(super) const INSTALLED: [Mass; 2] = [
         angle_deg: 135.0,
     },
 ];
+
+pub(super) fn session_fixture(dir: &Path, acquisition: Acquisition) -> TwoPlaneSession {
+    let rig = TwoPlaneRig::new();
+    let write_run = |number, loads, scatter| {
+        let moved = matches!(acquisition, Acquisition::MoveSensor(_));
+        let mut refs = rig.run(loads, moved, number, scatter).into_iter().map(|mut rec| {
+            let run = RunRef::capture(&rec, rec.selection.as_ref()).unwrap();
+            if matches!(acquisition, Acquisition::MoveSensor(Channel::Ch1)) {
+                for sample in &mut rec.samples {
+                    std::mem::swap(&mut sample.ch0, &mut sample.ch1);
+                }
+            }
+            // Текущее выделение слишком короткое для оценки 1×. Сеанс хранит исходное окно.
+            rec.selection = Some(Selection {
+                t_from: 0.02,
+                t_to:   0.04,
+            });
+            write_parquet(&dir.join(&rec.filename), &rec);
+            run
+        });
+        RunRefs {
+            first:  refs.next().unwrap(),
+            second: refs.next(),
+        }
+    };
+    let load = |mass: Mass| {
+        Load {
+            mass_g:    MassGrams::new(mass.grams),
+            angle_deg: AngleDeg::new(mass.angle_deg),
+        }
+    };
+    let setup = TwoPlaneSetup {
+        acquisition,
+        calibration: [
+            write_run(30, [None, None], [24.0, 36.0]),
+            write_run(32, [Some(TRIALS[0]), None], [36.0, 48.0]),
+            write_run(34, [None, Some(TRIALS[1])], [42.0, 60.0]),
+        ],
+        control: None,
+        trials: TRIALS.map(load),
+    };
+    let calibration = setup.calibrate(None, |run| run.recording_parquet(dir)).unwrap();
+    TwoPlaneSession {
+        setup,
+        influence: calibration.balance.influence.components(),
+        history: SavedHistory {
+            entries:  vec![
+                Entry {
+                    runs:      write_run(36, [None, Some(INSTALLED[1])], [12.0, 240.0]),
+                    installed: [vec![], vec![load(INSTALLED[1])]],
+                },
+                Entry {
+                    runs:      write_run(38, INSTALLED.map(Some), [12.0, 240.0]),
+                    installed: INSTALLED.map(|mass| vec![load(mass)]),
+                },
+            ],
+            selected: Some(ControlIndex(0)),
+        },
+    }
+}
 
 /// Отклонения ±A на двух оборотах внутри тестового окна сохраняют средний 1×.
 /// Нуль синуса у метки уменьшает влияние интерполяции соседних сэмплов.
