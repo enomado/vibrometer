@@ -45,6 +45,7 @@ pub mod capture;
 use self::capture::{
     CaptureIntegrity,
     CaptureIssue,
+    CaptureSegment,
     CaptureWindow,
     validate_capture,
     verified_segments,
@@ -83,6 +84,10 @@ pub enum RunError {
         limit: f64,
     },
     NoSteadyWindow {
+        limit:    f64,
+        min_revs: usize,
+    },
+    SpeedSpreadExceedsLimit {
         limit:    f64,
         min_revs: usize,
     },
@@ -132,6 +137,13 @@ impl std::fmt::Display for RunError {
                 write!(
                     f,
                     "нет стационарного участка от {min_revs} оборотов с CV ≤ {:.2} %",
+                    100.0 * limit
+                )
+            }
+            Self::SpeedSpreadExceedsLimit { limit, min_revs } => {
+                write!(
+                    f,
+                    "разброс скорости превышает CV {:.2} % во всех окнах от {min_revs} оборотов",
                     100.0 * limit
                 )
             }
@@ -260,15 +272,59 @@ impl SteadyWindow {
     }
 }
 
+#[derive(Debug)]
+pub struct RejectedSegment {
+    bounds: Selection,
+    reason: RunError,
+}
+
+impl std::fmt::Display for RejectedSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Подтверждённый участок {:.6}–{:.6} с · нет пригодного окна · ",
+            self.bounds.t_from, self.bounds.t_to
+        )?;
+        match &self.reason {
+            RunError::TooFewRevolutions { found, required } => {
+                write!(f, "полных оборотов подряд — {found}, нужно {required}")
+            }
+            reason => write!(f, "{reason}"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SteadyWindowSearch {
+    pub windows:           Vec<SteadyWindow>,
+    pub rejected_segments: Vec<RejectedSegment>,
+}
+
 /// Непересекающиеся стационарные окна подтверждённых участков в порядке времени.
 /// Длина измеряется числом полных оборотов. При равенстве берётся раннее окно.
 /// Если задана скорость начального пуска, допуск проверяется по среднему RPM окна.
 /// Для старой записи без журнала доступен только прежний автовыбор по всей записи.
 pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<SteadyWindow>, RunError> {
+    let search = find_steady_windows_with_diagnostics(rec, limits)?;
+    if search.windows.is_empty() {
+        return Err(limits.no_steady_window());
+    }
+    Ok(search.windows)
+}
+
+/// Поиск по всей записи с причинами отказа для участков без единого окна.
+/// В подтверждённой записи отсутствие окон сохраняет диагностику участков.
+pub fn find_steady_windows_with_diagnostics(
+    rec: &Recording,
+    limits: RunLimits,
+) -> Result<SteadyWindowSearch, RunError> {
     let channels = [Channel::Ch0, Channel::Ch1];
     let Some(capture) = &rec.capture else {
         let (measurements, bounds) = measure_recording(rec, None, limits, channels)?;
-        return Ok(vec![SteadyWindow { bounds, measurements }]);
+        return Ok(SteadyWindowSearch {
+            windows: vec![SteadyWindow { bounds, measurements }],
+            ..Default::default()
+        });
     };
     let start = rec.samples.first().ok_or(RunError::EmptyRecording)?.tick;
     let full_window = CaptureWindow {
@@ -276,17 +332,43 @@ pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<Ste
         from: start as f64,
         to: rec.samples.last().unwrap().tick as f64,
     };
-    let mut windows = Vec::new();
-    visit_verified_run_points(rec, capture, full_window, limits.min_revs, |points, _| {
-        for window in RunWindow::steady_plateaus(points, limits) {
-            let (measurements, bounds) = window.measure_verified(&rec.samples, start, channels);
-            windows.push(SteadyWindow { bounds, measurements });
+    let mut search = SteadyWindowSearch::default();
+    // Считаем фактически пригодные для IQ обороты и на коротких участках.
+    visit_verified_run_points(rec, capture, full_window, 1, |segment, points, _| {
+        let windows = RunWindow::steady_plateaus(points, limits);
+        if windows.is_empty() {
+            let found = continuous_run_points(points).map(<[_]>::len).max().unwrap_or(0);
+            let reason = if segment.pga == 0 {
+                RunError::ZeroPga
+            } else if found < limits.min_revs {
+                RunError::TooFewRevolutions {
+                    found,
+                    required: limits.min_revs,
+                }
+            } else if limits.reference_rpm.is_some() {
+                limits.no_steady_window()
+            } else {
+                RunError::SpeedSpreadExceedsLimit {
+                    limit:    limits.max_cv,
+                    min_revs: limits.min_revs,
+                }
+            };
+            let seconds = |tick| (tick - start) as f64 / SYSTIMER_HZ;
+            search.rejected_segments.push(RejectedSegment {
+                bounds: Selection {
+                    t_from: seconds(segment.samples[0].tick),
+                    t_to:   seconds(segment.samples.last().unwrap().tick),
+                },
+                reason,
+            });
+        } else {
+            for window in windows {
+                let (measurements, bounds) = window.measure_verified(&rec.samples, start, channels);
+                search.windows.push(SteadyWindow { bounds, measurements });
+            }
         }
     })?;
-    if windows.is_empty() {
-        return Err(limits.no_steady_window());
-    }
-    Ok(windows)
+    Ok(search)
 }
 
 fn run_points(samples: &[Sample], ticks: &[u64], start: u64, pga: u8) -> Vec<OrderPoint> {
@@ -418,19 +500,25 @@ fn measure_longest_verified<const N: usize>(
 ) -> Result<([RunMeasurement; N], Selection), RunError> {
     let start = full_window.recording_start_tick;
     let mut best = None;
-    visit_verified_run_points(rec, capture, full_window, limits.min_revs, |points, min_revs| {
-        // Для автовыбора достаточно просматривать окна длиннее текущего.
-        if let Some(window) = RunWindow::longest_steady(
-            points,
-            RunLimits {
-                min_revs: *min_revs,
-                ..limits
-            },
-        ) {
-            *min_revs = window.speed.n + 1;
-            best = Some(window.measure_verified(&rec.samples, start, channels));
-        }
-    })?;
+    visit_verified_run_points(
+        rec,
+        capture,
+        full_window,
+        limits.min_revs,
+        |_, points, min_revs| {
+            // Для автовыбора достаточно просматривать окна длиннее текущего.
+            if let Some(window) = RunWindow::longest_steady(
+                points,
+                RunLimits {
+                    min_revs: *min_revs,
+                    ..limits
+                },
+            ) {
+                *min_revs = window.speed.n + 1;
+                best = Some(window.measure_verified(&rec.samples, start, channels));
+            }
+        },
+    )?;
     best.ok_or_else(|| limits.no_steady_window())
 }
 
@@ -439,7 +527,7 @@ fn visit_verified_run_points(
     capture: &RecordingCapture,
     full_window: CaptureWindow,
     mut min_revs: usize,
-    mut visit: impl FnMut(&[OrderPoint], &mut usize),
+    mut visit: impl FnMut(&CaptureSegment<'_>, &[OrderPoint], &mut usize),
 ) -> Result<(), RunError> {
     let segments = verified_segments(&rec.samples, capture).map_err(|issue| {
         RunError::Capture {
@@ -454,13 +542,14 @@ fn visit_verified_run_points(
         let ticks = segment.keyphasor_ticks(&ticks);
         // Первая метка инициализирует PLL. Между оставшимися метками должно
         // хватить оборотов для окна.
-        if segment.pga == 0 || ticks.len().saturating_sub(2) < min_revs {
-            continue;
-        }
         // PLL получает метки только этого участка, поэтому пропущенная
         // метка между участками не растягивает оценку периода следующего.
-        let points = run_points(segment.samples, ticks, start, segment.pga);
-        visit(&points, &mut min_revs);
+        let points = if segment.pga != 0 && ticks.len().saturating_sub(2) >= min_revs {
+            run_points(segment.samples, ticks, start, segment.pga)
+        } else {
+            Vec::new()
+        };
+        visit(&segment, &points, &mut min_revs);
     }
     Ok(())
 }
@@ -509,7 +598,7 @@ impl RunLimits {
             .is_none_or(|reference| relative_rpm_change(reference, rpm).abs() <= MAX_BALANCE_RPM_CHANGE)
     }
 
-    fn no_steady_window(self) -> RunError {
+    pub fn no_steady_window(self) -> RunError {
         match self.reference_rpm {
             Some(reference) => {
                 RunError::NoSteadyWindowAtRpm {
@@ -526,6 +615,10 @@ impl RunLimits {
             }
         }
     }
+}
+
+fn continuous_run_points(points: &[OrderPoint]) -> impl Iterator<Item = &[OrderPoint]> {
+    points.chunk_by(|a, b| a.t_to == b.t_from)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -598,7 +691,7 @@ impl<'a> RunWindow<'a> {
     fn longest_steady(points: &'a [OrderPoint], limits: RunLimits) -> Option<Self> {
         let mut best = None;
         let mut min_len = limits.min_revs;
-        for segment in points.chunk_by(|a, b| a.t_to == b.t_from) {
+        for segment in continuous_run_points(points) {
             // Среднее не может попасть в допуск, если все обороты лежат
             // по одну его сторону. Такой участок не требует перебора окон.
             if let Some(reference) = limits.reference_rpm {

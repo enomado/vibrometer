@@ -62,6 +62,37 @@ pub(super) fn recording_with_acceleration() -> Recording {
     ])
 }
 
+#[allow(dead_code)] // Сценарий диагностики CLI и графика.
+pub(super) fn recording_with_rejected_segments() -> Recording {
+    let ramp_periods = [
+        1_152_000, 1_024_000, 896_000, 768_000, 640_000, 512_000, 384_000, 320_000,
+    ];
+    let mut spans = vec![(4, FAST_REV, 1200.0, 0.6)];
+    spans.extend(ramp_periods.map(|period| (1, period, 1200.0, 0.6)));
+    spans.push((11, FAST_REV, 1200.0, 0.6));
+    let mut rec = continuous_plateaus(&spans);
+    let ramp_start = rec.kp_ticks[4];
+    let plateau_start = rec.kp_ticks[4 + ramp_periods.len()];
+    let end = rec.samples.last().unwrap().tick;
+    rec.capture.as_mut().unwrap().periods = [
+        BASE..=ramp_start - SAMPLE_STEP as u64,
+        ramp_start..=plateau_start - SAMPLE_STEP as u64,
+        plateau_start..=end,
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(ticks, epoch)| {
+        ReceivedPeriod {
+            epoch: Some(CaptureEpoch(epoch)),
+            sample_rate: rec.sample_rate,
+            pga: rec.pga,
+            ticks,
+        }
+    })
+    .collect();
+    rec
+}
+
 #[allow(dead_code)] // Сценарий подбора используется в тестах панели и CLI.
 pub(super) fn recording_with_matching_plateaus() -> Recording {
     let third = END + FAST_REV;

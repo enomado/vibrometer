@@ -1668,6 +1668,51 @@ mod tests {
     }
 
     #[test]
+    fn chart_shows_rejected_segments_with_and_without_a_steady_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut rec = super::steady_rig::recording_with_rejected_segments();
+        let mut shared = Shared::new();
+        let path = dir.join(&rec.filename);
+        write_parquet(&path, &rec);
+        shared.recordings.push(load_recording(&path, None));
+
+        rec.filename = "without-plateau.parquet".into();
+        let capture = rec.capture.as_mut().unwrap();
+        capture.journal_coverage.as_mut().unwrap().end = *capture.periods[2].ticks.start();
+        let path = dir.join(&rec.filename);
+        write_parquet(&path, &rec);
+        shared.recordings.push(load_recording(&path, None));
+
+        let ([automatic], plateau) =
+            measure_recording(&shared.recordings[0], None, RunLimits::default(), [Channel::Ch0]).unwrap();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        let previous = Selection {
+            t_from: 0.02,
+            t_to:   0.06,
+        };
+        for (idx, expected) in [(0, &plateau), (1, &previous)] {
+            ui.view_run(idx, Some(previous.clone()));
+            ui.click("Найти стационарное окно", 0);
+            let output = ui.frame(Vec::new());
+            let visible = text_shapes(&output)
+                .map(|shape| shape.galley.job.text.as_str())
+                .collect::<Vec<_>>();
+            for label in [
+                "Подтверждённый участок 0.000000–0.079500 с · нет пригодного окна · полных оборотов подряд — 2, нужно 5",
+                "Подтверждённый участок 0.080000–0.435500 с · нет пригодного окна · разброс скорости превышает CV 1.00 % во всех окнах от 5 оборотов",
+            ] {
+                assert!(visible.contains(&label), "{visible:?}");
+            }
+            assert_eq!(ui.app.chart.selection.as_ref(), Some(expected));
+            if idx == 0 {
+                let estimate = ui.app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
+                assert_eq!(estimate.vector, automatic.vector);
+            }
+        }
+    }
+
+    #[test]
     fn second_steady_window_can_be_assigned_to_balance_run() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();

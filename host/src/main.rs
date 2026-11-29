@@ -48,7 +48,8 @@ use vibro_receiver::run_estimate::{
     RunLimits,
     RunMeasurement,
     SteadyWindow,
-    find_steady_windows,
+    SteadyWindowSearch,
+    find_steady_windows_with_diagnostics,
 };
 use vibro_types::SampleRateHz;
 
@@ -348,7 +349,7 @@ struct VibroApp {
     /// Заполняется при просмотре записи с выделением.
     rec_mean_1x:         std::collections::HashMap<usize, vibro_analysis::math::complex::VibroVector>,
     run_estimate:        Option<ViewedRunEstimate>,
-    steady_windows:      Option<Result<Vec<SteadyWindow>, RunError>>,
+    steady_windows:      Option<Result<SteadyWindowSearch, RunError>>,
     /// Длина recordings на предыдущем кадре — для детекции завершения записи.
     prev_rec_count:      usize,
 }
@@ -501,9 +502,10 @@ impl VibroApp {
 
     fn search_steady_windows(&mut self, idx: usize) {
         let rec = self.shared.lock().unwrap().recordings[idx].clone();
-        let result = find_steady_windows(&rec, RunLimits::default());
-        if let Ok(windows) = &result {
-            let best = SteadyWindow::longest(windows).expect("поиск вернул хотя бы одно окно");
+        let result = find_steady_windows_with_diagnostics(&rec, RunLimits::default());
+        if let Ok(search) = &result
+            && let Some(best) = SteadyWindow::longest(&search.windows)
+        {
             self.select_steady_window(best.bounds.clone());
         }
         self.steady_windows = Some(result);
@@ -1006,9 +1008,16 @@ impl eframe::App for VibroApp {
                             ui.ctx().request_repaint();
                         }
                         match &self.steady_windows {
-                            Some(Ok(windows)) if windows.len() > 1 => {
+                            Some(Ok(search)) => {
                                 let mut selection = None;
-                                for window in windows {
+                                if search.windows.is_empty() {
+                                    let error = RunLimits::default().no_steady_window();
+                                    ui.colored_label(ui.visuals().warn_fg_color, format!("Поиск окна · {error}"));
+                                }
+                                for segment in &search.rejected_segments {
+                                    ui.colored_label(ui.visuals().warn_fg_color, segment.to_string());
+                                }
+                                for window in search.windows.iter().filter(|_| search.windows.len() > 1) {
                                     let selected = self.chart.run_preview.is_none()
                                         && self.chart.selection.as_ref() == Some(&window.bounds);
                                     let run = window.measurement(chart_channel);
@@ -1037,7 +1046,7 @@ impl eframe::App for VibroApp {
                             Some(Err(error)) => {
                                 ui.colored_label(ui.visuals().warn_fg_color, format!("Поиск окна · {error}"));
                             }
-                            _ => {}
+                            None => {}
                         }
                         if let Some(sel) = self.chart.visible_selection() {
                             let label = if self.chart.run_preview.is_some() { "Окно пуска" } else { "Sel" };

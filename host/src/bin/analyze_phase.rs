@@ -16,10 +16,11 @@ use vibro_receiver::recording_file::{
 use vibro_receiver::run_estimate::{
     MAX_RPM_CV,
     MIN_REVOLUTIONS,
+    RejectedSegment,
     RunLimits,
     RunMeasurement,
     SteadyWindow,
-    find_steady_windows,
+    find_steady_windows_with_diagnostics,
     measure_recording,
 };
 use vibro_types::SampleRateHz;
@@ -53,7 +54,7 @@ struct Cli {
     #[arg(long, default_value_t = MIN_REVOLUTIONS)]
     min_revs: usize,
 
-    /// Показать окна по всей записи и отметить кандидата автовыбора. Сохранённое выделение не учитывается.
+    /// Показать окна по всей записи, кандидата автовыбора и причины отказа по участкам.
     #[arg(long)]
     list_windows: bool,
 }
@@ -94,33 +95,47 @@ impl fmt::Display for AnalysisRow {
     }
 }
 
-fn analyze(path: &Path, limits: RunLimits, list_windows: bool) -> anyhow::Result<Vec<AnalysisRow>> {
+#[derive(Default)]
+struct Analysis {
+    rows:              Vec<AnalysisRow>,
+    rejected_segments: Vec<RejectedSegment>,
+}
+
+fn analyze(path: &Path, limits: RunLimits, list_windows: bool) -> anyhow::Result<Analysis> {
     let rec = try_load_recording(path, Some(SampleRateHz(7500)))?;
     if list_windows {
-        let windows = find_steady_windows(&rec, limits)?;
-        let candidate = SteadyWindow::longest(&windows).expect("поиск вернул хотя бы одно окно");
-        return Ok(windows
+        let search = find_steady_windows_with_diagnostics(&rec, limits)?;
+        let candidate = SteadyWindow::longest(&search.windows);
+        let rows = search
+            .windows
             .iter()
             .map(|window| {
                 AnalysisRow {
                     run:    *window.measurement(Channel::Ch0),
                     bounds: window.bounds.clone(),
-                    kind:   if std::ptr::eq(window, candidate) {
+                    kind:   if candidate.is_some_and(|candidate| std::ptr::eq(window, candidate)) {
                         WindowKind::AutoCandidate
                     } else {
                         WindowKind::Alternative
                     },
                 }
             })
-            .collect());
+            .collect();
+        return Ok(Analysis {
+            rows,
+            rejected_segments: search.rejected_segments,
+        });
     }
 
     let ([run], bounds) = measure_recording(&rec, rec.selection.as_ref(), limits, [Channel::Ch0])?;
-    Ok(vec![AnalysisRow {
-        run,
-        bounds,
-        kind: WindowKind::Measured,
-    }])
+    Ok(Analysis {
+        rows: vec![AnalysisRow {
+            run,
+            bounds,
+            kind: WindowKind::Measured,
+        }],
+        ..Default::default()
+    })
 }
 
 // --------------------------------------------------------------------------- //
@@ -187,13 +202,20 @@ fn main() {
         let comment = comments.get(&key).map(|s| s.as_str()).unwrap_or("—");
 
         match analyze(&path, limits, cli.list_windows) {
-            Ok(rows) => {
-                measured = true;
-                for row in rows {
+            Ok(analysis) => {
+                if analysis.rows.is_empty() {
+                    println!("{num:>3}  {comment:<16}  ОШИБКА: {}", limits.no_steady_window());
+                } else {
+                    measured = true;
+                }
+                for row in analysis.rows {
                     println!("{num:>3}  {comment:<16}  {row}");
                     if let Some(warning) = row.run.iq_warning() {
                         println!("{num:>3}  {warning}");
                     }
+                }
+                for segment in analysis.rejected_segments {
+                    println!("{num:>3}  {comment:<16}  {segment}");
                 }
             }
             Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),
@@ -252,7 +274,9 @@ mod tests {
         write_parquet(&path, &rec);
         let limits = RunLimits::default();
         let cli = Cli::try_parse_from(["analyze-phase", "--list-windows"]).unwrap();
-        let windows = analyze(&path, limits, cli.list_windows).unwrap();
+        let analysis = analyze(&path, limits, cli.list_windows).unwrap();
+        assert!(analysis.rejected_segments.is_empty());
+        let windows = analysis.rows;
         let [first, second] = windows.as_slice() else {
             panic!("ожидались два стационарных окна, найдено {}", windows.len());
         };
@@ -279,16 +303,16 @@ mod tests {
         assert!((second.run.vector.amplitude - 700.0).abs() < 0.1, "{second_text}");
         assert!(second.run.iq_std < 0.1, "{second_text}");
 
-        let automatic = analyze(&path, limits, false).unwrap();
+        let automatic = analyze(&path, limits, false).unwrap().rows;
         assert_eq!(automatic[0].bounds, first.bounds);
         assert_eq!(automatic[0].run.vector, first.run.vector);
         assert_eq!(automatic[0].run.iq_std, first.run.iq_std);
 
         rec.selection = Some(slow);
         write_parquet(&path, &rec);
-        let selected = analyze(&path, limits, false).unwrap();
+        let selected = analyze(&path, limits, false).unwrap().rows;
         assert_eq!(selected[0].bounds, second.bounds);
-        let windows_with_selection = analyze(&path, limits, true).unwrap();
+        let windows_with_selection = analyze(&path, limits, true).unwrap().rows;
         assert_eq!(
             windows_with_selection
                 .iter()
@@ -313,7 +337,7 @@ mod tests {
         write_parquet(&path, &rec);
 
         let limits = RunLimits::default();
-        let windows = analyze(&path, limits, true).unwrap();
+        let windows = analyze(&path, limits, true).unwrap().rows;
         let [first, second] = windows.as_slice() else {
             panic!("ожидались два плато, найдено {}", windows.len());
         };
@@ -322,16 +346,16 @@ mod tests {
         assert_eq!(second.bounds, slow);
         assert!(!second.to_string().contains("Насыщение ADS1256"));
 
-        let automatic = analyze(&path, limits, false).unwrap();
+        let automatic = analyze(&path, limits, false).unwrap().rows;
         assert_eq!(automatic[0].bounds, fast);
         assert!(automatic[0].to_string().ends_with(WARNING));
 
         rec.selection = Some(slow.clone());
         write_parquet(&path, &rec);
-        let selected = analyze(&path, limits, false).unwrap();
+        let selected = analyze(&path, limits, false).unwrap().rows;
         assert_eq!(selected[0].bounds, slow);
         assert!(!selected[0].to_string().contains("Насыщение ADS1256"));
-        let windows = analyze(&path, limits, true).unwrap();
+        let windows = analyze(&path, limits, true).unwrap().rows;
         assert_eq!(windows[0].to_string(), first.to_string());
         assert_eq!(windows[1].to_string(), second.to_string());
     }
@@ -351,7 +375,9 @@ mod tests {
         write_parquet(&path, &rec);
         let limits = RunLimits::default();
         let cli = Cli::try_parse_from(["analyze-phase", "--list-windows"]).unwrap();
-        let windows = analyze(&path, limits, cli.list_windows).unwrap();
+        let analysis = analyze(&path, limits, cli.list_windows).unwrap();
+        assert!(analysis.rejected_segments.is_empty());
+        let windows = analysis.rows;
         let [slow, fast] = windows.as_slice() else {
             panic!("ожидались два плато, найдено {}", windows.len());
         };
@@ -372,10 +398,68 @@ mod tests {
         assert!(!slow_text.contains("кандидат автовыбора"), "{slow_text}");
         assert!(fast_text.contains("кандидат автовыбора"), "{fast_text}");
 
-        let automatic = analyze(&path, limits, false).unwrap();
+        let automatic = analyze(&path, limits, false).unwrap().rows;
         assert_eq!(automatic[0].bounds, fast.bounds);
         assert_eq!(automatic[0].run.vector, fast.run.vector);
         assert_eq!(automatic[0].run.iq_std, fast.run.iq_std);
+    }
+
+    #[test]
+    fn lists_rejected_verified_segments_and_the_automatic_plateau() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001.parquet");
+        let mut rec = steady_rig::recording_with_rejected_segments();
+        write_parquet(&path, &rec);
+
+        let cli = Cli::try_parse_from([
+            "analyze-phase",
+            "--list-windows",
+            "--cv",
+            "0.01",
+            "--min-revs",
+            "5",
+        ])
+        .unwrap();
+        let limits = RunLimits::new(cli.cv, cli.min_revs).unwrap();
+        let analysis = analyze(&path, limits, cli.list_windows).unwrap();
+        let labels = |analysis: &super::Analysis| {
+            analysis
+                .rejected_segments
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let rejected = labels(&analysis);
+        assert_eq!(
+            rejected,
+            [
+                "Подтверждённый участок 0.000000–0.079500 с · нет пригодного окна · полных оборотов подряд — 2, нужно 5",
+                "Подтверждённый участок 0.080000–0.435500 с · нет пригодного окна · разброс скорости превышает CV 1.00 % во всех окнах от 5 оборотов",
+            ]
+        );
+        let [plateau] = analysis.rows.as_slice() else {
+            panic!(
+                "ожидалось одно стационарное окно, найдено {}",
+                analysis.rows.len()
+            );
+        };
+        let label = plateau.to_string();
+        assert!(label.contains("полные обороты 0.456–0.656 с"), "{label}");
+        assert!(label.contains("кандидат автовыбора"), "{label}");
+        let automatic = analyze(&path, limits, false).unwrap();
+        assert!(automatic.rejected_segments.is_empty());
+        assert_eq!(automatic.rows[0].bounds, plateau.bounds);
+        assert_eq!(automatic.rows[0].run.vector, plateau.run.vector);
+        assert_eq!(automatic.rows[0].run.iq_std, plateau.run.iq_std);
+
+        // Если журнал покрывает лишь первые два участка, список сохраняет обе причины.
+        let capture = rec.capture.as_mut().unwrap();
+        capture.journal_coverage.as_mut().unwrap().end = *capture.periods[2].ticks.start();
+        write_parquet(&path, &rec);
+        let analysis = analyze(&path, limits, true).unwrap();
+        assert!(analysis.rows.is_empty());
+        assert_eq!(labels(&analysis), rejected);
+        assert!(analyze(&path, limits, false).is_err());
     }
 
     #[test]
@@ -442,7 +526,7 @@ mod tests {
             writer.close().unwrap();
 
             let limits = RunLimits::default();
-            let measured = analyze(&path, limits, false).unwrap();
+            let measured = analyze(&path, limits, false).unwrap().rows;
             let result = measured[0].run;
             let bounds = &measured[0].bounds;
             assert_eq!(result.revolutions, 15);
@@ -453,7 +537,9 @@ mod tests {
             assert!((bounds.t_from - 0.02).abs() < 1e-8);
             assert!((bounds.t_to - 0.32).abs() < 1e-8);
 
-            let windows = analyze(&path, limits, true).unwrap();
+            let analysis = analyze(&path, limits, true).unwrap();
+            assert!(analysis.rejected_segments.is_empty());
+            let windows = analysis.rows;
             assert_eq!(windows.len(), 1);
             assert!(windows[0].kind == WindowKind::AutoCandidate);
             assert_eq!(&windows[0].bounds, bounds);
