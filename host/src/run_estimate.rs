@@ -1,0 +1,401 @@
+//! Оценка 1× по полным оборотам выбранного окна. Настройки графика не
+//! участвуют в расчёте, фаза — запаздывание пика после метки.
+
+use std::f64::consts::{
+    PI,
+    TAU,
+};
+
+use vibro_analysis::math::complex::VibroVector;
+use vibro_analysis::signal::pll::{
+    PllParams,
+    run_pll,
+};
+use vibro_protocol::Sample;
+use vibro_types::{
+    AngleRad,
+    Rpm,
+};
+
+use crate::order_tracking::{
+    Channel,
+    OrderPoint,
+    order_track,
+};
+use crate::recording_file::{
+    SYSTIMER_HZ,
+    Selection,
+    keyphasor_ticks,
+};
+
+pub const MAX_RPM_CV: f64 = 0.01;
+pub const MIN_REVOLUTIONS: usize = 5;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunError {
+    EmptyRecording,
+    ZeroPga,
+    TooFewKeyphasorMarks { found: usize },
+    UnorderedKeyphasorMarks,
+    InvalidWindow,
+    NoFullRevolutionInWindow { window: Selection },
+    TooFewRevolutions { found: usize, required: usize },
+    DiscontinuousWindow,
+    UnsteadySpeed { cv: f64, limit: f64 },
+    NoSteadyWindow { limit: f64, min_revs: usize },
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyRecording => write!(f, "нет сэмплов"),
+            Self::ZeroPga => write!(f, "указан PGA 0"),
+            Self::TooFewKeyphasorMarks { found } => write!(f, "{found} меток оборота, нужно хотя бы 3"),
+            Self::UnorderedKeyphasorMarks => write!(f, "метки оборота идут не по возрастанию времени"),
+            Self::InvalidWindow => write!(f, "неверные границы окна"),
+            Self::NoFullRevolutionInWindow { window } => {
+                write!(
+                    f,
+                    "в окне {:.3}–{:.3} с нет полного оборота",
+                    window.t_from, window.t_to
+                )
+            }
+            Self::TooFewRevolutions { found, required } => {
+                write!(f, "в окне {found} полных оборотов, нужно {required}")
+            }
+            Self::DiscontinuousWindow => write!(f, "в окне пропущены обороты"),
+            Self::UnsteadySpeed { cv, limit } => {
+                write!(
+                    f,
+                    "нестационарное окно: CV оборотов {:.2} % при пределе {:.2} %",
+                    100.0 * cv,
+                    100.0 * limit
+                )
+            }
+            Self::NoSteadyWindow { limit, min_revs } => {
+                write!(
+                    f,
+                    "нет стационарного участка от {min_revs} оборотов с CV ≤ {:.2} %",
+                    100.0 * limit
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RunError {
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RunMeasurement {
+    pub vector:        VibroVector,
+    pub revolutions:   usize,
+    pub rpm:           Rpm,
+    /// Отношение СКО сглаженных RPM к среднему.
+    pub rpm_cv:        f64,
+    /// Разброс амплитуд отдельных оборотов, LSB при PGA 1.
+    pub amplitude_std: f64,
+    /// СКО кратчайших угловых отклонений от кругового среднего.
+    /// При нулевом сигнале или неопределённом круговом среднем фазы нет.
+    pub phase_std:     Option<AngleRad>,
+    /// СКО расстояния от IQ-вектора оборота до среднего IQ-вектора, LSB при PGA 1.
+    pub iq_std:        f64,
+}
+
+impl std::fmt::Display for RunMeasurement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "1× {:.2} ± {:.2} LSB @ ",
+            self.vector.amplitude, self.amplitude_std
+        )?;
+        if let Some(phase_std) = self.phase_std {
+            write!(
+                f,
+                "{:.1}° ± {:.1}°",
+                self.vector.phase_deg().rem_euclid(360.0),
+                phase_std.to_degrees().as_f64()
+            )?;
+        } else {
+            write!(f, "фаза неопределённа")?;
+        }
+        write!(
+            f,
+            " · {:.1} об/мин · {} обор. · CV {:.2} %",
+            self.rpm.as_f64(),
+            self.revolutions,
+            self.rpm_cv * 100.0
+        )
+    }
+}
+
+pub fn run_points(samples: &[Sample], ticks: &[u64], pga: u8) -> Result<Vec<OrderPoint>, RunError> {
+    let first = samples.first().ok_or(RunError::EmptyRecording)?;
+    if pga == 0 {
+        return Err(RunError::ZeroPga);
+    }
+    let ticks = keyphasor_ticks(samples, ticks);
+    if ticks.len() < 3 {
+        return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
+    }
+    if !ticks.is_sorted_by(|a, b| a < b) {
+        return Err(RunError::UnorderedKeyphasorMarks);
+    }
+    let pll = run_pll(&ticks, &PllParams::default_16mhz());
+    Ok(order_track(
+        samples,
+        &pll,
+        first.tick,
+        SYSTIMER_HZ,
+        pga,
+        false,
+        false,
+    ))
+}
+
+pub fn measure_window<const N: usize>(
+    samples: &[Sample],
+    ticks: &[u64],
+    pga: u8,
+    window: &Selection,
+    channels: [Channel; N],
+) -> Result<[RunMeasurement; N], RunError> {
+    let points = run_points(samples, ticks, pga)?;
+    let window = RunWindow::select(&points, window, RunLimits::default())?;
+    Ok(channels.map(|channel| window.measure(channel)))
+}
+
+#[derive(Clone, Copy)]
+pub struct RunLimits {
+    max_cv:   f64,
+    min_revs: usize,
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            max_cv:   MAX_RPM_CV,
+            min_revs: MIN_REVOLUTIONS,
+        }
+    }
+}
+
+impl RunLimits {
+    pub fn new(max_cv: f64, min_revs: usize) -> Option<Self> {
+        (max_cv.is_finite() && max_cv > 0.0 && min_revs >= 2).then_some(Self { max_cv, min_revs })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Moments {
+    n:    usize,
+    mean: f64,
+    m2:   f64,
+}
+
+impl Moments {
+    fn push(&mut self, x: f64) {
+        self.n += 1;
+        let delta = x - self.mean;
+        self.mean += delta / self.n as f64;
+        self.m2 += delta * (x - self.mean);
+    }
+
+    fn cv(self) -> f64 {
+        (self.m2.max(0.0) / self.n as f64).sqrt() / self.mean
+    }
+}
+
+/// Качество скорости проверено один раз для всех каналов окна.
+pub struct RunWindow<'a> {
+    points: &'a [OrderPoint],
+    speed:  Moments,
+}
+
+impl<'a> RunWindow<'a> {
+    pub fn select(points: &'a [OrderPoint], window: &Selection, limits: RunLimits) -> Result<Self, RunError> {
+        if !window.t_from.is_finite() || !window.t_to.is_finite() || window.t_from > window.t_to {
+            return Err(RunError::InvalidWindow);
+        }
+        let from = points.partition_point(|p| p.t_from < window.t_from);
+        let to = points.partition_point(|p| p.t_to <= window.t_to);
+        let points = &points[from..to.max(from)];
+        if points.is_empty() {
+            return Err(RunError::NoFullRevolutionInWindow {
+                window: window.clone(),
+            });
+        }
+        if points.len() < limits.min_revs {
+            return Err(RunError::TooFewRevolutions {
+                found:    points.len(),
+                required: limits.min_revs,
+            });
+        }
+        if points.windows(2).any(|w| w[0].t_to != w[1].t_from) {
+            return Err(RunError::DiscontinuousWindow);
+        }
+        let mut speed = Moments::default();
+        for p in points {
+            speed.push(p.rpm);
+        }
+        let cv = speed.cv();
+        if cv > limits.max_cv {
+            return Err(RunError::UnsteadySpeed {
+                cv,
+                limit: limits.max_cv,
+            });
+        }
+        Ok(Self { points, speed })
+    }
+
+    /// Самый длинный непрерывный участок с допустимым CV. CV может снова
+    /// снизиться после превышения порога, поэтому проверяем также длинные окна.
+    pub fn longest_steady(points: &'a [OrderPoint], limits: RunLimits) -> Result<Self, RunError> {
+        let mut best = None;
+        let mut min_len = limits.min_revs;
+        for segment in points.chunk_by(|a, b| a.t_to == b.t_from) {
+            for from in 0..segment.len() {
+                if segment.len() - from < min_len {
+                    break;
+                }
+                let mut speed = Moments::default();
+                for p in &segment[from..] {
+                    speed.push(p.rpm);
+                    if speed.n >= min_len && speed.cv() <= limits.max_cv {
+                        best = Some(Self {
+                            points: &segment[from..from + speed.n],
+                            speed,
+                        });
+                        min_len = speed.n + 1;
+                    }
+                }
+            }
+        }
+        best.ok_or(RunError::NoSteadyWindow {
+            limit:    limits.max_cv,
+            min_revs: limits.min_revs,
+        })
+    }
+
+    pub fn bounds(&self) -> Selection {
+        Selection {
+            t_from: self.points[0].t_from,
+            t_to:   self.points.last().unwrap().t_to,
+        }
+    }
+
+    pub fn measure(&self, channel: Channel) -> RunMeasurement {
+        let n = self.points.len();
+        let vectors = || self.points.iter().map(|p| p.vv_1x(channel));
+        let mean = vectors().map(|v| v.to_complex()).reduce(|a, b| a + b).unwrap() / n as f64;
+        let mut amps = Moments::default();
+        let mut unit_sum = VibroVector::ZERO.to_complex();
+        let mut iq_m2 = 0.0;
+        let mut phase_count = 0;
+        for v in vectors() {
+            amps.push(v.amplitude);
+            iq_m2 += (v.to_complex() - mean).norm_sqr();
+            if v.amplitude > 0.0 {
+                unit_sum += VibroVector::new(1.0, v.phase).to_complex();
+                phase_count += 1;
+            }
+        }
+        let phase_std = (phase_count >= 2
+            && unit_sum.norm() > 1e-12 * phase_count as f64
+            && mean.norm() > 1e-12 * amps.mean)
+            .then(|| {
+                let center = unit_sum.arg();
+                let sum = vectors()
+                    .filter(|v| v.amplitude > 0.0)
+                    .map(|v| ((v.phase - center + PI).rem_euclid(TAU) - PI).powi(2))
+                    .sum::<f64>();
+                AngleRad::new((sum / (phase_count - 1) as f64).sqrt())
+            });
+        let dof = (n - 1) as f64;
+        RunMeasurement {
+            vector: VibroVector::from_complex(mean),
+            revolutions: n,
+            rpm: Rpm::new(self.speed.mean),
+            rpm_cv: self.speed.cv(),
+            amplitude_std: (amps.m2.max(0.0) / dof).sqrt(),
+            phase_std,
+            iq_std: (iq_m2 / dof).sqrt(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vibro_types::AdcCount;
+
+    use super::*;
+
+    #[test]
+    fn ramp_rejected_and_jittery_noisy_plateau_measured() {
+        // 25 → 50 Гц за 30 оборотов, затем 100 оборотов на 50 Гц.
+        let start = (1_u64 << 32) + 1_000;
+        let mut true_ticks = vec![start];
+        for rev in 0..130 {
+            let hz = 25.0 + 25.0 * f64::from(rev.min(30)) / 30.0;
+            true_ticks.push(true_ticks[rev as usize] + (SYSTIMER_HZ / hz).round() as u64);
+        }
+        let ticks: Vec<_> = true_ticks
+            .iter()
+            .enumerate()
+            .map(|(i, &tick)| if i % 2 == 0 { tick + 400 } else { tick - 400 })
+            .collect();
+        let mut noise = 1_u32;
+        let pga = 8;
+        let samples: Vec<_> = (start..=*true_ticks.last().unwrap())
+            .step_by(2_000)
+            .map(|tick| {
+                let rev = true_ticks.partition_point(|t| *t <= tick).min(130) - 1;
+                let position =
+                    (tick - true_ticks[rev]) as f64 / (true_ticks[rev + 1] - true_ticks[rev]) as f64;
+                let sign = if rev % 2 == 0 { 1.0 } else { -1.0 };
+                // Фазы по обе стороны 0°, разброс амплитуд 30 LSB.
+                let angle = TAU * position - (sign * 2.0_f64).to_radians();
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise_lsb = f64::from(noise >> 24) / 8.0 - 16.0;
+                let signal = (1000.0 + sign * 30.0) * angle.cos() + noise_lsb;
+                Sample {
+                    tick,
+                    flags: 0,
+                    ch0: AdcCount((signal * f64::from(pga)).round() as i32),
+                    ch1: AdcCount(0),
+                }
+            })
+            .collect();
+        let t = |rev: usize| (true_ticks[rev] - start) as f64 / SYSTIMER_HZ;
+        let ramp = Selection {
+            t_from: t(0),
+            t_to:   t(30),
+        };
+        let limits = RunLimits::default();
+        let points = run_points(&samples, &ticks, pga).unwrap();
+        assert!(matches!(
+            RunWindow::select(&points, &ramp, limits),
+            Err(RunError::UnsteadySpeed { .. })
+        ));
+        let plateau = Selection {
+            t_from: t(55),
+            t_to:   t(125),
+        };
+        let [run] = measure_window(&samples, &ticks, pga, &plateau, [Channel::Ch0]).unwrap();
+        assert!((run.rpm.as_f64() - 3000.0).abs() < 0.5, "{run}");
+        assert!(run.rpm_cv < 0.001, "{run}");
+        assert!((run.vector.amplitude - 999.4).abs() < 3.0, "{run}");
+        assert!(run.vector.phase_deg().abs() < 0.5, "{run}");
+        assert!((run.amplitude_std - 30.0).abs() < 2.0, "{run}");
+        let phase_std = run.phase_std.unwrap().to_degrees().as_f64();
+        assert!((phase_std - 2.0).abs() < 0.3, "{run}");
+
+        let auto = RunWindow::longest_steady(&points, limits).unwrap();
+        assert!(auto.bounds().t_from > t(20));
+        assert!(auto.measure(Channel::Ch0).revolutions >= 90);
+        assert!(auto.measure(Channel::Ch1).phase_std.is_none());
+        let [same] = measure_window(&samples, &ticks, pga, &auto.bounds(), [Channel::Ch0]).unwrap();
+        assert_eq!(same.vector, auto.measure(Channel::Ch0).vector);
+        assert_eq!(same.revolutions, auto.measure(Channel::Ch0).revolutions);
+    }
+}

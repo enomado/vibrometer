@@ -1,4 +1,3 @@
-mod analysis;
 mod format;
 mod recording;
 mod sound;
@@ -27,16 +26,24 @@ use vibro_protocol::{
     Command,
     Sample,
 };
-use vibro_receiver::recording_file::SYSTIMER_HZ;
-use vibro_types::SampleRateHz;
-
 use vibro_receiver::order_tracking::{
     Channel,
     OrderPoint,
-    mean_1x_in_range,
     order_track,
     smooth_order_points,
 };
+use vibro_receiver::recording_file::{
+    SYSTIMER_HZ,
+    Selection,
+    keyphasor_ticks,
+};
+use vibro_receiver::run_estimate::{
+    RunError,
+    RunMeasurement,
+    measure_window,
+};
+use vibro_types::SampleRateHz;
+
 use crate::recording::{
     ConnStatus,
     RecordMode,
@@ -200,6 +207,12 @@ struct ViewData {
     kp_ticks: Vec<u64>,
 }
 
+struct ViewedRunEstimate {
+    recording: usize,
+    window: Selection,
+    result: Result<RunMeasurement, RunError>,
+}
+
 impl ViewData {
     /// SystemTimer tick первого сэмпла (0 если пусто).
     fn start_tick(&self) -> u64 {
@@ -274,8 +287,9 @@ struct VibroApp {
     /// Длина recordings на момент последнего пересчёта кеша.
     rec_list_cached_len: usize,
     /// Кеш средних 1x-векторов по selection-области: recording idx → VibroVector.
-    /// Заполняется при просмотре записи (если есть selection и order_points).
+    /// Заполняется при просмотре записи с выделением.
     rec_mean_1x:         std::collections::HashMap<usize, vibro_analysis::math::complex::VibroVector>,
+    run_estimate:        Option<ViewedRunEstimate>,
     /// Длина recordings на предыдущем кадре — для детекции завершения записи.
     prev_rec_count:      usize,
 }
@@ -346,6 +360,7 @@ impl VibroApp {
             rec_list_cache: Vec::new(),
             rec_list_cached_len: n_loaded + 1, // +1 чтобы первый кадр пересчитал кеш
             rec_mean_1x: std::collections::HashMap::new(),
+            run_estimate: None,
             prev_rec_count: n_loaded,
         }
     }
@@ -510,11 +525,11 @@ impl eframe::App for VibroApp {
         // --- Pre-compute: один раз на кадр ---
         // ViewData, PLL/spline, order_track — используются и в side panel, и в central.
         let view_data = self.view_data();
-        let pll_points: Vec<PllPoint> = view_data
-            .as_ref()
-            .filter(|vd| vd.kp_ticks.len() >= 2)
-            .map(|vd| self.compute_phase_points(&vd.kp_ticks))
+        let ticks = view_data.as_ref().map(|vd| keyphasor_ticks(&vd.samples, &vd.kp_ticks));
+        let plot_ticks = ticks.as_deref()
+            .filter(|ticks| ticks.is_sorted_by(|a, b| a < b))
             .unwrap_or_default();
+        let pll_points = self.compute_phase_points(plot_ticks);
         let order_points: Vec<OrderPoint> = view_data
             .as_ref()
             .filter(|vd| !vd.samples.is_empty() && pll_points.len() >= 2)
@@ -532,20 +547,27 @@ impl eframe::App for VibroApp {
             })
             .unwrap_or_default();
         // kp_info для cursor_rotor_phase в polar view.
-        let kp_info: Option<(&[u64], u64)> = view_data
-            .as_ref()
-            .filter(|vd| vd.kp_ticks.len() >= 2)
-            .map(|vd| (vd.kp_ticks.as_slice(), vd.start_tick()));
+        let kp_info = (plot_ticks.len() >= 2)
+            .then(|| (plot_ticks, view_data.as_ref().unwrap().start_tick()));
 
-        // Обновить кеш средних 1x для текущей записи (по selection области).
-        if let Some(idx) = self.view_recording {
-            if let Some(vv) = self.chart.selection.as_ref().and_then(|sel| {
-                mean_1x_in_range(&order_points, Channel::Ch0, sel.t_from, sel.t_to)
-            }) {
-                self.rec_mean_1x.insert(idx, vv);
+        if let Some((idx, vd)) = self.view_recording.zip(view_data.as_ref()) {
+            let window = self.chart.selection.clone().unwrap_or_else(|| Selection {
+                t_from: 0.0,
+                t_to: (vd.end_tick() - vd.start_tick()) as f64 / SYSTIMER_HZ,
+            });
+            if self.run_estimate.as_ref().is_none_or(|prev| prev.recording != idx || prev.window != window) {
+                let result = measure_window(
+                    &vd.samples, ticks.as_deref().unwrap(), vd.pga, &window, [Channel::Ch0],
+                ).map(|[run]| run);
+                self.run_estimate = Some(ViewedRunEstimate { recording: idx, window, result });
+            }
+            if let (Some(_), Ok(run)) = (&self.chart.selection, &self.run_estimate.as_ref().unwrap().result) {
+                self.rec_mean_1x.insert(idx, run.vector);
             } else {
                 self.rec_mean_1x.remove(&idx);
             }
+        } else {
+            self.run_estimate = None;
         }
 
         // --- Left panel: Record + ADC ---
@@ -786,6 +808,17 @@ impl eframe::App for VibroApp {
                                 sel.t_to - sel.t_from
                             ));
                         }
+                        if let Some(estimate) = self.run_estimate.as_ref()
+                            .filter(|estimate| Some(estimate.recording) == self.view_recording) {
+                            match &estimate.result {
+                                Ok(run) => {
+                                    ui.label(run.to_string()).on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+                                }
+                                Err(err) => {
+                                    ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {err}"));
+                                }
+                            }
+                        }
                         if let Some(ct) = self.chart.active_cursor_t() {
                             let suffix = if self.chart.locked_cursor_t.is_some() { " [locked]" } else { "" };
                             ui.label(format!("Cursor: {ct:.3}s{suffix}"));
@@ -798,7 +831,7 @@ impl eframe::App for VibroApp {
                 ui.separator();
 
                 // ── Phase ────────────────────────────────────────────────
-                let hdr = egui::CollapsingHeader::new("Phase")
+                let hdr = egui::CollapsingHeader::new("Фаза на графике")
                     .open(Some(self.sections.phase))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -914,7 +947,7 @@ impl eframe::App for VibroApp {
 
         // --- Central panel: strip chart ---
         egui::CentralPanel::default().show(ui, |ui| {
-            let vd = match view_data {
+            let vd = match &view_data {
                 Some(vd) if !vd.samples.is_empty() => vd,
                 _ => {
                     ui.centered_and_justified(|ui| {
@@ -934,7 +967,7 @@ impl eframe::App for VibroApp {
             // --- Подготовка данных для lanes ---
 
             // PLL/spline рассчитаны по всей истории меток. На графике показываем окно сэмплов.
-            let steps = tacho_steps(&vd.kp_ticks, start_tick, end_tick);
+            let steps = tacho_steps(plot_ticks, start_tick, end_tick);
             let pll_rpm_line = pll_rpm_in_window(&pll_points, start_tick, end_tick);
             let mut pll_aligned_kp = aligned_kp_times(&pll_points, start_tick, SYSTIMER_HZ);
             pll_aligned_kp.retain(|t| (0.0..=sample_duration).contains(t));
@@ -966,7 +999,7 @@ impl eframe::App for VibroApp {
             };
 
             // KP events — вертикальные линии (точные тики с аппаратного таймера).
-            let kp_times = kp_ticks_to_times(&vd.kp_ticks, start_tick, end_tick);
+            let kp_times = kp_ticks_to_times(plot_ticks, start_tick, end_tick);
 
             // KP flag spans — прямоугольники из KEYPHASOR_LEVEL_FLAG (ширина метки).
             // Рисуем step_line внизу 10% Y-range.
@@ -1270,7 +1303,6 @@ mod tests {
     use vibro_protocol::Sample;
     use vibro_types::{
         AdcCount,
-        SampleIndex,
         SampleRateHz,
     };
 
@@ -1283,20 +1315,6 @@ mod tests {
             flags: if keyphasor { Sample::KEYPHASOR_FLAG } else { 0 },
             tick:  0,
         }
-    }
-
-    #[test]
-    fn keyphasor_indices_extract_relative_positions() {
-        let samples = vec![
-            sample(0, 0, false),
-            sample(1, 1, true),
-            sample(2, 2, false),
-            sample(3, 3, true),
-        ];
-        assert_eq!(
-            crate::analysis::keyphasor_indices(&samples),
-            vec![SampleIndex(1), SampleIndex(3)]
-        );
     }
 
     #[test]

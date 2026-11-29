@@ -32,71 +32,27 @@ use vibro_analysis::balance::influence::{
     solve_2planes,
 };
 use vibro_analysis::math::complex::VibroVector;
-use vibro_analysis::signal::pll::{
-    PllParams,
-    run_pll,
-};
-use vibro_types::Rpm;
 
-use crate::order_tracking::{
-    Channel,
-    mean_1x_in_range,
-    order_track,
-};
+use crate::order_tracking::Channel;
 use crate::recording_file::{
     Recording,
     SYSTIMER_HZ,
     Selection,
 };
+use crate::run_estimate::{
+    RunError,
+    RunMeasurement,
+    measure_window,
+};
 
-/// Почему из записи нельзя получить вектор пуска.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RunError {
-    /// В записи нет сэмплов.
-    EmptyRecording,
-    /// PGA должен быть ненулевым для приведения амплитуды к PGA 1.
-    ZeroPga,
-    /// PLL нужно хотя бы три метки оборота, чтобы получить два полных оборота.
-    TooFewKeyphasorMarks { found: usize },
-    /// В окне нет ни одного оборота, обе границы которого лежат в записи.
-    NoFullRevolutionInWindow { window: Selection },
-}
+pub mod uncertainty;
 
-impl std::fmt::Display for RunError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RunError::EmptyRecording => write!(f, "в записи нет сэмплов"),
-            RunError::ZeroPga => write!(f, "в записи указан PGA 0"),
-            RunError::TooFewKeyphasorMarks { found } => {
-                write!(f, "в записи {found} меток оборота, нужно хотя бы 3")
-            }
-            RunError::NoFullRevolutionInWindow { window } => {
-                write!(
-                    f,
-                    "в окне {:.3}–{:.3} с нет полного оборота",
-                    window.t_from, window.t_to
-                )
-            }
-        }
-    }
-}
+use self::uncertainty::{
+    CorrectionUncertainty,
+    propagate,
+};
 
-impl std::error::Error for RunError {
-}
-
-/// Вектор 1× одного пуска.
-#[derive(Debug, Clone, Copy)]
-pub struct RunMeasurement {
-    /// Средний 1× по оборотам окна: амплитуда в LSB при PGA 1,
-    /// фаза — запаздывание после метки (см. конвенцию модуля).
-    pub vector:      VibroVector,
-    /// Число полных оборотов, середина которых попала в окно.
-    pub revolutions: usize,
-    /// Средние обороты по этим оборотам.
-    pub rpm:         Rpm,
-}
-
-/// Окно на всю запись: секунды от первого до последнего сэмпла.
+/// Окно на всю запись, в секундах от первого до последнего сэмпла.
 ///
 /// Предусловие: запись не пуста.
 pub fn whole_recording(rec: &Recording) -> Selection {
@@ -108,8 +64,7 @@ pub fn whole_recording(rec: &Recording) -> Selection {
     }
 }
 
-/// Вектор 1× пуска: PLL по меткам записи, IQ-демодуляция `order_track`,
-/// среднее по оборотам, середина которых лежит в `window`.
+/// Вектор 1× пуска по полным оборотам стационарного окна.
 ///
 /// `window` — секунды от первого сэмпла записи, как `Recording::selection`.
 pub fn measure_run(
@@ -131,40 +86,7 @@ fn measure_channels<const N: usize>(
     window: &Selection,
     channels: [Channel; N],
 ) -> Result<[RunMeasurement; N], RunError> {
-    let Some(first) = rec.samples.first() else {
-        return Err(RunError::EmptyRecording);
-    };
-    if rec.pga == 0 {
-        return Err(RunError::ZeroPga);
-    }
-    if rec.kp_ticks.len() < 3 {
-        return Err(RunError::TooFewKeyphasorMarks {
-            found: rec.kp_ticks.len(),
-        });
-    }
-
-    let pll = run_pll(&rec.kp_ticks, &PllParams::default_16mhz());
-    // Без invert_ch0 и velocity_sensor: см. конвенцию в заголовке модуля.
-    let points = order_track(&rec.samples, &pll, first.tick, SYSTIMER_HZ, rec.pga, false, false);
-    let (revolutions, rpm_sum) = points
-        .iter()
-        .filter(|p| p.t_mid >= window.t_from && p.t_mid <= window.t_to)
-        .fold((0, 0.0), |(count, sum), point| (count + 1, sum + point.rpm));
-    if revolutions == 0 {
-        return Err(RunError::NoFullRevolutionInWindow {
-            window: window.clone(),
-        });
-    }
-
-    let rpm = Rpm::new(rpm_sum / revolutions as f64);
-    Ok(channels.map(|channel| {
-        RunMeasurement {
-            vector: mean_1x_in_range(&points, channel, window.t_from, window.t_to)
-                .expect("в окне есть точки для среднего"),
-            revolutions,
-            rpm,
-        }
-    }))
+    measure_window(&rec.samples, &rec.kp_ticks, rec.pga, window, channels)
 }
 
 /// Результат одноплоскостной балансировки.
@@ -172,6 +94,7 @@ fn measure_channels<const N: usize>(
 pub struct OnePlaneBalance {
     /// Корректирующий груз; угол — от метки против вращения.
     pub correction:    Correction,
+    pub uncertainty:   CorrectionUncertainty,
     pub influence:     InfluenceCoefficient,
     /// |V1 − V0| / |V0|.
     pub trial_ratio:   f64,
@@ -191,25 +114,69 @@ pub fn balance_1plane(
     trial: TrialWeight,
 ) -> Result<OnePlaneBalance, BalanceError> {
     let influence = InfluenceCoefficient::from_trial(initial.vector, with_trial.vector, trial)?;
-    balance_with_influence(initial, with_trial, influence)
+    balance_with_influence(initial, with_trial, trial, influence)
 }
 
 /// Восстановить расчёт по сохранённому коэффициенту влияния того же стенда и пусков.
 pub fn balance_with_influence(
     initial: &RunMeasurement,
     with_trial: &RunMeasurement,
+    trial: TrialWeight,
     influence: InfluenceCoefficient,
 ) -> Result<OnePlaneBalance, BalanceError> {
     let correction = influence.correction(initial.vector)?;
+    let uncertainty = one_plane_uncertainty(correction, influence, initial, with_trial, trial, None)?;
     let (trial_ratio, trial_quality) = check_trial_response(initial.vector, with_trial.vector);
     let rpm_change = (with_trial.rpm.as_f64() - initial.rpm.as_f64()) / initial.rpm.as_f64();
     Ok(OnePlaneBalance {
         correction,
+        uncertainty,
         influence,
         trial_ratio,
         trial_quality,
         rpm_change,
     })
+}
+
+impl OnePlaneBalance {
+    pub fn trim(
+        &self,
+        initial: &RunMeasurement,
+        with_trial: &RunMeasurement,
+        control: &RunMeasurement,
+        trial: TrialWeight,
+    ) -> Result<(Correction, CorrectionUncertainty), BalanceError> {
+        let correction = self.influence.correction(control.vector)?;
+        let uncertainty = one_plane_uncertainty(
+            correction,
+            self.influence,
+            initial,
+            with_trial,
+            trial,
+            Some(control),
+        )?;
+        Ok((correction, uncertainty))
+    }
+}
+
+fn one_plane_uncertainty(
+    correction: Correction,
+    influence: InfluenceCoefficient,
+    initial: &RunMeasurement,
+    with_trial: &RunMeasurement,
+    trial: TrialWeight,
+    control: Option<&RunMeasurement>,
+) -> Result<CorrectionUncertainty, BalanceError> {
+    let response = influence.correction(VibroVector::new(1.0, 0.0))?;
+    let [uncertainty] = propagate(
+        [correction],
+        [trial],
+        [[response.mass_g.as_f64()]],
+        [*initial],
+        [[*with_trial]],
+        control.map(|m| [*m]),
+    );
+    Ok(uncertainty)
 }
 
 /// Для каждого состояния ротора измерены опоры в порядке [1, 2].
@@ -222,6 +189,7 @@ pub struct TwoPlaneMeasurements {
 
 pub struct TwoPlaneBalance {
     pub correction:  [Correction; 2],
+    pub uncertainty: [CorrectionUncertainty; 2],
     pub influence:   InfluenceMatrix,
     pub diagnostics: TwoPlaneDiagnostics,
     pub control:     Option<TwoPlaneControl>,
@@ -231,6 +199,7 @@ pub struct TwoPlaneControl {
     /// В долях начальной амплитуды на той же опоре, если она отличается от нуля.
     pub residual_ratios: [Option<f64>; 2],
     pub trim:            [Correction; 2],
+    pub uncertainty:     [CorrectionUncertainty; 2],
 }
 
 impl TwoPlaneMeasurements {
@@ -257,6 +226,16 @@ impl TwoPlaneMeasurements {
                 )
             }
         };
+        // Столбцы −A⁻¹: отклик грузов на единичную вариацию каждой опоры.
+        let bases = [
+            [VibroVector::new(1.0, 0.0), VibroVector::ZERO],
+            [VibroVector::ZERO, VibroVector::new(1.0, 0.0)],
+        ];
+        let [first, second] = bases;
+        let inverse = [influence.correction(first)?, influence.correction(second)?]
+            .map(|column| column.map(|c| c.mass_g.as_f64()));
+        let weights = [trial_1, trial_2];
+        let uncertainty = propagate(correction, weights, inverse, self.initial, self.trials, None);
         let control = self
             .control
             .map(|control| {
@@ -264,14 +243,17 @@ impl TwoPlaneMeasurements {
                 let residual_ratio = |v: VibroVector, initial: VibroVector| {
                     (initial.amplitude > 1e-10).then(|| v.amplitude / initial.amplitude)
                 };
+                let trim = influence.correction([v1, v2])?;
                 Ok(TwoPlaneControl {
                     residual_ratios: [residual_ratio(v1, runs.v0[0]), residual_ratio(v2, runs.v0[1])],
-                    trim:            influence.correction([v1, v2])?,
+                    trim,
+                    uncertainty: propagate(trim, weights, inverse, self.initial, self.trials, Some(control)),
                 })
             })
             .transpose()?;
         Ok(TwoPlaneBalance {
             correction,
+            uncertainty,
             influence,
             diagnostics,
             control,
@@ -300,7 +282,10 @@ mod rig;
 
 #[cfg(test)]
 mod tests {
-    use vibro_types::AngleDeg;
+    use vibro_types::{
+        AngleDeg,
+        Rpm,
+    };
 
     use super::rig::{
         Mass,
@@ -311,6 +296,58 @@ mod tests {
         load_recording,
         write_parquet,
     };
+
+    fn run_with_scatter(amplitude: f64, iq_std: f64) -> RunMeasurement {
+        RunMeasurement {
+            vector: VibroVector::new(amplitude, 0.0),
+            iq_std,
+            revolutions: 20,
+            rpm: Rpm::new(3000.0),
+            rpm_cv: 0.0,
+            amplitude_std: iq_std,
+            phase_std: None,
+        }
+    }
+
+    #[test]
+    fn correction_and_trim_propagate_initial_trial_and_control_scatter() {
+        let initial = run_with_scatter(400.0, 10.0);
+        let with_trial = run_with_scatter(600.0, 20.0);
+        let control = run_with_scatter(50.0, 5.0);
+        let trial = TrialWeight::new(2.0, AngleDeg::new(0.0).to_radians());
+        let balance = balance_1plane(&initial, &with_trial, trial).unwrap();
+        assert!((balance.correction.mass_g.as_f64() - 4.0).abs() < 1e-10);
+        // α = 100 LSB/г, W/T = −2. Начальный пуск входит в результат с весом 3.
+        assert!((balance.uncertainty.mass.as_f64() - 0.7).abs() < 1e-10);
+        assert!((balance.uncertainty.angle.unwrap().as_f64() - (0.7_f64 / 4.0).asin()).abs() < 1e-10);
+        let (trim, uncertainty) = balance.trim(&initial, &with_trial, &control, trial).unwrap();
+        assert!((trim.mass_g.as_f64() - 0.5).abs() < 1e-10);
+        assert!((uncertainty.mass.as_f64() - 0.125).abs() < 1e-10);
+        let (_, uncertainty) = balance
+            .trim(&initial, &with_trial, &run_with_scatter(1.0, 5.0), trial)
+            .unwrap();
+        assert!(uncertainty.angle.is_none());
+    }
+
+    #[test]
+    fn two_plane_uncertainty_includes_both_supports() {
+        let pair = |amplitudes: [f64; 2], scatter: [f64; 2]| {
+            std::array::from_fn(|i| run_with_scatter(amplitudes[i], scatter[i]))
+        };
+        // A = [[2, 1], [1, 3]] и W = [−2, −3] г.
+        let measurements = TwoPlaneMeasurements {
+            initial: pair([7.0, 11.0], [0.01, 0.02]),
+            trials:  [pair([11.0, 13.0], [0.03, 0.04]), pair([10.0, 20.0], [0.05, 0.06])],
+            control: None,
+        };
+        let weights = [2.0, 3.0].map(|mass| TrialWeight::new(mass, AngleDeg::new(0.0).to_radians()));
+        let balance = measurements.balance(weights, None).unwrap();
+        // W_j / T_j = −1. Радиусы по опорам 0,11 и 0,16, затем
+        // умножаем на поэлементные модули A⁻¹ = [[0,6, −0,2], [−0,2, 0,4]].
+        for (estimate, expected) in balance.uncertainty.into_iter().zip([0.098, 0.086]) {
+            assert!((estimate.mass.as_f64() - expected).abs() < 1e-10);
+        }
+    }
 
     fn through_parquet(rec: &Recording) -> Recording {
         let dir = tempfile::tempdir().unwrap();

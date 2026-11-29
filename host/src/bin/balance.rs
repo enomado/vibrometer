@@ -18,7 +18,6 @@ use clap::{
 };
 use vibro_analysis::balance::influence::TrialWeight;
 use vibro_receiver::balancing::{
-    RunMeasurement,
     TwoPlaneMeasurements,
     balance_1plane,
     measure_run,
@@ -31,6 +30,7 @@ use vibro_receiver::recording_file::{
     Selection,
     try_load_recording,
 };
+use vibro_receiver::run_estimate::RunMeasurement;
 use vibro_types::AngleDeg;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -155,7 +155,7 @@ impl RunNumbers {
         match self {
             Self::Together(num) => {
                 let (rec, window) = read_run(dir, num)?;
-                let runs = measure_run_pair(&rec, &window)?;
+                let runs = measure_run_pair(&rec, &window).with_context(|| format!("запись {num:03}"))?;
                 print_run(format_args!("{num:03} · опора 1/ch0"), &window, runs[0]);
                 print_run(format_args!("{num:03} · опора 2/ch1"), &window, runs[1]);
                 Ok(runs)
@@ -190,15 +190,7 @@ fn measure(
 }
 
 fn print_run(label: fmt::Arguments<'_>, window: &Selection, run: RunMeasurement) {
-    println!(
-        "{label} · окно {:.2}–{:.2} с, {} обор., {:.1} об/мин, 1× {:.1} LSB @ {:.1}°",
-        window.t_from,
-        window.t_to,
-        run.revolutions,
-        run.rpm.as_f64(),
-        run.vector.amplitude,
-        run.vector.phase_deg().rem_euclid(360.0),
-    );
+    println!("{label} · окно {:.2}–{:.2} с · {run}", window.t_from, window.t_to,);
 }
 
 fn main() -> anyhow::Result<()> {
@@ -245,6 +237,7 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         "Корректирующий груз: {} (пробный груз снять, угол от метки против вращения)",
         result.correction
     );
+    println!("{}", result.uncertainty);
     Ok(())
 }
 
@@ -307,6 +300,7 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
     println!("Снимите пробный груз. Углы отсчитываются от метки против вращения.");
     for (i, correction) in balance.correction.into_iter().enumerate() {
         println!("Корректирующий груз в плоскости {} · {correction}°", i + 1);
+        println!("{}", balance.uncertainty[i]);
     }
     if let Some(control) = balance.control {
         for (i, ratio) in control.residual_ratios.into_iter().enumerate() {
@@ -320,6 +314,7 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
         }
         for (i, trim) in control.trim.into_iter().enumerate() {
             println!("Докоррекция в плоскости {} · {trim}°", i + 1);
+            println!("{}", control.uncertainty[i]);
         }
     }
     Ok(())

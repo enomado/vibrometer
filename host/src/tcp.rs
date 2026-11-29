@@ -278,7 +278,6 @@ pub(crate) fn tcp_listener_thread(shared: Arc<Mutex<Shared>>, ctx: egui::Context
                             sh.live_buf.pop_front();
                         }
                         sh.live_buf.push_back(*sample);
-                        sh.rev_buf.push(*sample);
 
                         process_recording_sample(&mut sh, *sample);
                     }
@@ -365,7 +364,6 @@ pub(crate) fn tcp_listener_thread(shared: Arc<Mutex<Shared>>, ctx: egui::Context
                             sh.live_buf.pop_front();
                         }
                         sh.live_buf.push_back(sample);
-                        sh.rev_buf.push(sample);
                         process_recording_sample(&mut sh, sample);
                     }
 

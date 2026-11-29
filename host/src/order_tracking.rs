@@ -2,31 +2,29 @@
 //! метками оборота и усреднение векторов. Общий тракт для окна приёмника,
 //! балансировки и CLI.
 
-use vibro_analysis::math::complex::VibroVector;
-use vibro_analysis::signal::pll::{
-    PllPoint,
-    interpolate_phase,
-};
-use vibro_protocol::Sample;
+use std::f64::consts::TAU;
 
-// ---------------------------------------------------------------------------
-// IQ demodulation: 1x extraction with EMA low-pass filter
-// ---------------------------------------------------------------------------
+use vibro_analysis::math::complex::VibroVector;
+use vibro_analysis::signal::pll::PllPoint;
+use vibro_protocol::Sample;
 
 /// Результат IQ-демодуляции в одной точке (один оборот).
 pub struct OrderPoint {
     /// Время середины оборота (секунды от start_tick).
     pub t_mid:     f64,
-    /// 1x вибровектор ch0 (после LPF).
+    /// 1× вибровектор ch0.
     pub vv_ch0_1x: VibroVector,
-    /// 1x вибровектор ch1 (после LPF).
+    /// 1× вибровектор ch1.
     pub vv_ch1_1x: VibroVector,
-    /// 2x вибровектор ch0 (после LPF).
+    /// 2× вибровектор ch0.
     pub vv_ch0_2x: VibroVector,
-    /// 2x вибровектор ch1 (после LPF).
+    /// 2× вибровектор ch1.
     pub vv_ch1_2x: VibroVector,
     /// RPM этого оборота (из PLL smooth_period).
     pub rpm:       f64,
+    /// Границы полного оборота в секундах от start_tick.
+    pub t_from:    f64,
+    pub t_to:      f64,
 }
 
 /// IQ-демодуляция 1x/2x по оборотам целиком внутри окна сэмплов.
@@ -45,7 +43,7 @@ pub fn order_track(
     invert_ch0: bool,
     velocity_sensor: bool,
 ) -> Vec<OrderPoint> {
-    if pll.len() < 2 || samples.len() < 4 {
+    if pll.len() < 2 || samples.len() < 4 || pga == 0 {
         return Vec::new();
     }
 
@@ -62,7 +60,7 @@ pub fn order_track(
         let tick_to = w[1].aligned_tick;
 
         // На неполном обороте суммы IQ теряют ортогональность гармоник.
-        if tick_from < first_sample_tick || tick_to > last_sample_tick {
+        if tick_from < first_sample_tick || tick_to > last_sample_tick || tick_to <= tick_from {
             continue;
         }
 
@@ -89,7 +87,9 @@ pub fn order_track(
             if t >= tick_to {
                 break;
             }
-            let theta = interpolate_phase(pll, s.tick, systimer_hz).1;
+            // Фаза линейна между выровненными метками. Целое число
+            // предыдущих оборотов на IQ-сумму не влияет.
+            let theta = TAU * (t - tick_from) / (tick_to - tick_from);
             let x0_raw = s.ch0.as_f64() / pga_f;
             let x0 = if invert_ch0 { -x0_raw } else { x0_raw };
             let x1 = s.ch1.as_f64() / pga_f;
@@ -109,7 +109,7 @@ pub fn order_track(
         }
         si = j;
 
-        if n == 0 {
+        if n < 4 {
             continue;
         }
         let c = n as f64;
@@ -135,6 +135,8 @@ pub fn order_track(
         results.push(OrderPoint {
             t_mid: (tick_from.midpoint(tick_to) - start_tick as f64) / systimer_hz,
             rpm: w[0].rpm(systimer_hz),
+            t_from: (tick_from - start_tick as f64) / systimer_hz,
+            t_to: (tick_to - start_tick as f64) / systimer_hz,
             vv_ch0_1x,
             vv_ch1_1x,
             vv_ch0_2x,
@@ -190,6 +192,8 @@ pub fn smooth_order_points(pts: Vec<OrderPoint>, window: usize) -> Vec<OrderPoin
         out.push(OrderPoint {
             t_mid:     pts[i].t_mid,
             rpm:       pts[i].rpm,
+            t_from:    pts[i].t_from,
+            t_to:      pts[i].t_to,
             vv_ch0_1x: avg(i0_1x, q0_1x),
             vv_ch1_1x: avg(i1_1x, q1_1x),
             vv_ch0_2x: avg(i0_2x, q0_2x),
@@ -215,29 +219,4 @@ impl OrderPoint {
             Channel::Ch1 => self.vv_ch1_1x,
         }
     }
-}
-
-/// Среднее 1x вибровектора канала по order_points в диапазоне [t_from, t_to].
-/// Усреднение в IQ-пространстве (корректно для фазы).
-/// Возвращает None если в диапазоне нет точек.
-pub fn mean_1x_in_range(pts: &[OrderPoint], channel: Channel, t_from: f64, t_to: f64) -> Option<VibroVector> {
-    let mut i_acc = 0.0f64;
-    let mut q_acc = 0.0f64;
-    let mut count = 0u32;
-    for p in pts {
-        if p.t_mid >= t_from && p.t_mid <= t_to {
-            let vv = p.vv_1x(channel);
-            i_acc += vv.amplitude * vv.phase.cos();
-            q_acc += vv.amplitude * vv.phase.sin();
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return None;
-    }
-    let n = count as f64;
-    Some(VibroVector::new(
-        (i_acc / n).hypot(q_acc / n),
-        (q_acc / n).atan2(i_acc / n),
-    ))
 }

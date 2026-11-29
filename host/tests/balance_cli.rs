@@ -90,6 +90,7 @@ fn balance_cli_corrects_both_supports_from_either_acquisition() {
         assert!(stdout.contains("Отклик груза 2"));
         assert!(stdout.contains("Остаток на опоре 1"));
         assert!(stdout.contains("Остаток на опоре 2"));
+        assert_eq!(stdout.matches("Оценка погрешности по оборотам").count(), 4);
         if moved_sensor {
             assert!(stdout.contains("031 · опора 2 · окно 0.34–0.56 с"));
         }
@@ -167,4 +168,5 @@ fn balance_cli_keeps_legacy_one_plane_arguments() {
         &["10", "11", "--trial-mass", "3", "--trial-angle", "60"],
     ));
     assert!(stdout.contains("4.00 г @ 20.0"));
+    assert!(stdout.contains("Оценка погрешности по оборотам"));
 }

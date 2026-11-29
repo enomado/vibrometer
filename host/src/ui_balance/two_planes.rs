@@ -12,12 +12,12 @@ use serde::{
 };
 use vibro_analysis::balance::influence::InfluenceMatrix;
 use vibro_receiver::balancing::{
-    RunMeasurement,
     TwoPlaneBalance,
     TwoPlaneMeasurements,
     measure_run_pair,
 };
 use vibro_receiver::order_tracking::Channel;
+use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::{
     RunRef,
@@ -383,6 +383,7 @@ impl Report {
                 "Корректирующий груз в плоскости {} · {correction}°",
                 i + 1
             ));
+            ui.label(self.balance.uncertainty[i].to_string());
         }
         ui.small("Снимите пробный груз перед установкой коррекции.");
         if let Some(control) = &self.balance.control {
@@ -395,6 +396,7 @@ impl Report {
             ui.label(format!("Остаток · опора 1 {first} · опора 2 {second}"));
             for (i, trim) in control.trim.into_iter().enumerate() {
                 ui.strong(format!("Докоррекция в плоскости {} · {trim}°", i + 1));
+                ui.label(control.uncertainty[i].to_string());
             }
             ui.small("Добавьте эти грузы к установленной коррекции.");
         }
@@ -411,14 +413,7 @@ impl Report {
             for (role, supports) in runs {
                 ui.label(role);
                 for m in supports {
-                    ui.vertical(|ui| {
-                        ui.label(format!(
-                            "{:.2} LSB @ {:.1}°",
-                            m.vector.amplitude,
-                            m.vector.phase_deg().rem_euclid(360.0)
-                        ));
-                        ui.small(format!("{:.0} об/мин · {} обор.", m.rpm.as_f64(), m.revolutions));
-                    });
+                    ui.label(m.to_string()).on_hover_text("± показывает разброс по оборотам.");
                 }
                 ui.end_row();
             }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,6 +29,29 @@ use vibro_types::{
 /// Частота SystemTimer на ESP32-C3 (16 МГц).
 pub const SYSTIMER_HZ: f64 = 16_000_000.0;
 
+/// Аппаратные тики имеют приоритет. Для старых файлов берём фронты
+/// из сэмплов, в том числе из записей, где сохранён только уровень GPIO.
+pub fn keyphasor_ticks<'a>(samples: &[Sample], ticks: &'a [u64]) -> Cow<'a, [u64]> {
+    if !ticks.is_empty() {
+        return Cow::Borrowed(ticks);
+    }
+    let edges: Vec<_> = samples.iter().filter(|s| s.keyphasor()).map(|s| s.tick).collect();
+    if !edges.is_empty() {
+        return Cow::Owned(edges);
+    }
+    let mut prev_level = false;
+    Cow::Owned(
+        samples
+            .iter()
+            .filter_map(|s| {
+                let level = s.keyphasor_level();
+                let edge = level && !prev_level;
+                prev_level = level;
+                edge.then_some(s.tick)
+            })
+            .collect(),
+    )
+}
 /// Выделенный пользователем диапазон (секунды).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Selection {

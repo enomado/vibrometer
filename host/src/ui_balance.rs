@@ -21,17 +21,18 @@ use vibro_analysis::balance::influence::{
 };
 use vibro_receiver::balancing::{
     OnePlaneBalance,
-    RunMeasurement,
     balance_1plane,
     balance_with_influence,
     measure_run,
     whole_recording,
 };
+use vibro_receiver::balancing::uncertainty::CorrectionUncertainty;
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
     Recording,
     Selection,
 };
+use vibro_receiver::run_estimate::RunMeasurement;
 use vibro_types::{
     AngleDeg,
     MassGrams,
@@ -165,6 +166,7 @@ struct Session {
 struct ControlResult {
     run:  RunMeasurement,
     trim: Correction,
+    uncertainty: CorrectionUncertainty,
 }
 
 struct Report {
@@ -206,19 +208,17 @@ impl Setup {
             .with_trial
             .measure(dir, shared, self.channel)
             .context("Пробный пуск")?;
+        let control = self.control.as_ref()
+            .map(|control| control.measure(dir, shared, self.channel).context("Контрольный пуск"))
+            .transpose()?;
         let balance = match saved {
-            Some(influence) => balance_with_influence(&initial, &with_trial, influence)?,
+            Some(influence) => balance_with_influence(&initial, &with_trial, trial, influence)?,
             None => balance_1plane(&initial, &with_trial, trial)?,
         };
-        let control = self
-            .control
-            .as_ref()
-            .map(|control| -> anyhow::Result<_> {
-                let run = control
-                    .measure(dir, shared, self.channel)
-                    .context("Контрольный пуск")?;
-                let trim = balance.influence.correction(run.vector)?;
-                Ok(ControlResult { run, trim })
+        let control = control
+            .map(|run| {
+                balance.trim(&initial, &with_trial, &run, trial)
+                    .map(|(trim, uncertainty)| ControlResult { run, trim, uncertainty })
             })
             .transpose()?;
         Ok(Report {
@@ -487,13 +487,7 @@ fn run_row(ui: &mut egui::Ui, role: &str, slot: &mut Option<RunRef>, current: Op
 impl Report {
     fn show(&self, ui: &mut egui::Ui) {
         fn show_run(ui: &mut egui::Ui, role: &str, run: RunMeasurement) {
-            ui.label(format!(
-                "{role} · 1× {:.2} LSB при PGA 1, фаза {:.1}°, {:.0} об/мин, {} обор.",
-                run.vector.amplitude,
-                run.vector.phase_deg().rem_euclid(360.0),
-                run.rpm.as_f64(),
-                run.revolutions
-            ));
+            ui.label(format!("{role} · {run}")).on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
         }
         fn show_rpm_change(ui: &mut egui::Ui, role: &str, change: f64) {
             if change.abs() > 0.01 {
@@ -516,6 +510,7 @@ impl Report {
         ));
         show_rpm_change(ui, "Пробный", balance.rpm_change);
         ui.strong(format!("Корректирующий груз · {}°", balance.correction));
+        ui.label(balance.uncertainty.to_string());
         ui.small("Снимите пробный груз и установите корректирующий перед контрольным пуском.");
         if let Some(control) = &self.control {
             show_run(ui, "Контрольный", control.run);
@@ -536,6 +531,7 @@ impl Report {
                 (control.run.rpm.as_f64() - self.initial.rpm.as_f64()) / self.initial.rpm.as_f64();
             show_rpm_change(ui, "Контрольный", rpm_change);
             ui.strong(format!("Докоррекция · {}°", control.trim));
+            ui.label(control.uncertainty.to_string());
             ui.small("Добавьте этот груз к уже установленной коррекции.");
         }
     }
@@ -701,7 +697,11 @@ mod tests {
             t_to:   0.52,
         };
         ui.view_run(0, Some(initial_window.clone()));
+        ui.app.use_spline = true;
+        ui.app.smooth_1x = 15;
+        ui.app.invert_ch0 = true;
         ui.click("Назначить", 0);
+        let selected = ui.app.run_estimate.as_ref().unwrap().result.as_ref().unwrap().vector;
         ui.view_run(1, Some(window));
         ui.click("Назначить", 1);
         ui.click("Рассчитать", 0);
@@ -716,7 +716,11 @@ mod tests {
         assert_eq!(report.balance.trial_quality, TrialQuality::Good);
         assert!((report.balance.trial_ratio - 0.75).abs() < 0.002);
         assert!(report.control.is_none());
-        assert_eq!(report.initial.revolutions, 10);
+        // Выделение пересекает два оборота по краям, в расчёте остаются девять полных.
+        assert_eq!(report.initial.revolutions, 9);
+        assert_eq!(report.initial.vector, selected);
+        let output = ui.frame(Vec::new());
+        assert!(text_shapes(&output).any(|s| s.galley.job.text.contains("Оценка погрешности по оборотам")));
         ui.click("Сохранить JSON", 0);
         let path = dir.join(SESSION_FILENAME);
         let session: Session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

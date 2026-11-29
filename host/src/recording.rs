@@ -9,8 +9,6 @@ use std::time::{
     Instant,
 };
 
-use vibro_analysis::math::complex::VibroVector;
-use vibro_analysis::signal::goertzel::vibro_goertzel_hanning;
 use vibro_protocol::{
     Command,
     Sample,
@@ -22,9 +20,7 @@ use vibro_receiver::recording_file::{
     write_parquet,
 };
 use vibro_types::{
-    Hertz,
     PacketSeq,
-    Rpm,
     SampleRateHz,
 };
 
@@ -38,15 +34,6 @@ pub(crate) enum ConnStatus {
     /// Ошибка / отключение
     Disconnected(String),
 }
-
-/// Измерение вибровектора 1x за один оборот (для live-тренда).
-pub(crate) struct RevMeasurement {
-    pub(crate) vv:  [VibroVector; 2],
-    pub(crate) rpm: Rpm,
-}
-
-/// Максимальное число оборотов в live-тренде.
-pub(crate) const REV_TREND_SIZE: usize = 200;
 
 // ---------------------------------------------------------------------------
 // Parquet persistence
@@ -190,10 +177,6 @@ pub(crate) struct Shared {
     pub(crate) pending_rate:        Option<SampleRateHz>,
     /// Когда последний SetDataRate ушёл в firmware и мы ждём новый packet_rate.
     pending_rate_since:             Option<Instant>,
-    /// Кольцевой буфер вибровекторов по оборотам (live-тренд).
-    pub(crate) rev_trend:           VecDeque<RevMeasurement>,
-    /// Сэмплы текущего (незавершённого) оборота для live-тренда.
-    pub(crate) rev_buf:             Vec<Sample>,
     /// Все keyphasor-тики за сессию (абсолютные systimer ticks).
     pub(crate) kp_ticks:            Vec<u64>,
     /// total_samples на момент предыдущего KP (для подсчёта семплов между пульсами).
@@ -301,8 +284,6 @@ impl Shared {
             pending_pga:         None,
             pending_rate:        None,
             pending_rate_since:  None,
-            rev_trend:           VecDeque::with_capacity(REV_TREND_SIZE),
-            rev_buf:             Vec::new(),
             kp_ticks:            Vec::new(),
             kp_last_total:       0,
             pga:                 1,
@@ -489,10 +470,11 @@ mod tests {
 
         use vibro_receiver::order_tracking::{
             Channel,
-            mean_1x_in_range,
             order_track,
             smooth_order_points,
         };
+        use vibro_receiver::balancing::measure_run;
+        use vibro_receiver::run_estimate::RunError;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("001.parquet");
@@ -582,13 +564,8 @@ mod tests {
                             assert!(error.sin().atan2(error.cos()).abs() < 0.001, "{vector}");
                         }
                     }
-                    orders
                 };
-                let orders = check_window(&loaded.samples, 1, revs, 3);
-                let selection = loaded.selection.as_ref().unwrap();
-                let mean = mean_1x_in_range(&orders, Channel::Ch0, selection.t_from, selection.t_to).unwrap();
-                assert!((mean.amplitude - amplitudes[0]).abs() < 0.1);
-                assert!((mean.phase - phases[0]).abs() < 0.001);
+                check_window(&loaded.samples, 1, revs, 3);
 
                 if samples_per_rev == 20 {
                     // История меток прежняя. При 100 Гц проверяем обрезку с каждой стороны
@@ -598,6 +575,15 @@ mod tests {
                     check_window(&loaded.samples[38..67], 2, 2, 1);
                 }
             }
+            assert!(matches!(
+                measure_run(&loaded, loaded.selection.as_ref().unwrap(), Channel::Ch0),
+                Err(RunError::NoFullRevolutionInWindow { .. })
+            ));
+            let window = Selection { t_from: selection_bound(1.25), t_to: selection_bound(10.75) };
+            let run = measure_run(&loaded, &window, Channel::Ch0).unwrap();
+            assert_eq!(run.revolutions, 8);
+            assert!((run.vector.amplitude - amplitudes[0]).abs() < 0.1);
+            assert!((run.vector.phase - phases[0]).abs() < 0.001);
         }
     }
 
@@ -826,7 +812,7 @@ mod tests {
 }
 
 /// Обработка keyphasor-фронта (из Frame::Keyphasor).
-/// Управляет записью по оборотам и live rev_trend.
+/// Управляет записью по оборотам.
 pub(crate) fn process_keyphasor(shared: &mut Shared) {
     // Авто-запись: ждём AUTO_TRIGGER_REVS стабильных оборотов на приличной скорости.
     // Одиночные помехи и ручное вращение не проходят проверку.
@@ -866,31 +852,6 @@ pub(crate) fn process_keyphasor(shared: &mut Shared) {
         // Авто-запись идёт — обновляем время последнего KP.
         shared.auto_rec_last_kp_at = Some(Instant::now());
     }
-    // Live-тренд по оборотам: при keyphasor-фронте вычисляем 1x вектор
-    // через Goertzel из накопленных сэмплов.
-    if shared.rev_buf.len() >= 32 && shared.sample_rate.as_f64() >= 1.0 {
-        let rev_samples = &shared.rev_buf;
-        let sr = shared.sample_rate.as_hz();
-        // Частота вращения = sample_rate / число_сэмплов_за_оборот.
-        let f_rot = Hertz::new(sr.as_f64() / rev_samples.len() as f64);
-        let rpm = Rpm::new(f_rot.as_f64() * 60.0);
-
-        // Нормализация на PGA: raw / pga → LSB при PGA=1.
-        let pga_f = shared.pga as f64;
-        let ch0: Vec<f64> = rev_samples.iter().map(|s| s.ch0.as_f64() / pga_f).collect();
-        let ch1: Vec<f64> = rev_samples.iter().map(|s| s.ch1.as_f64() / pga_f).collect();
-
-        let vv0 = vibro_goertzel_hanning(&ch0, f_rot, sr);
-        let vv1 = vibro_goertzel_hanning(&ch1, f_rot, sr);
-
-        if shared.rev_trend.len() >= REV_TREND_SIZE {
-            shared.rev_trend.pop_front();
-        }
-        shared.rev_trend.push_back(RevMeasurement { vv: [vv0, vv1], rpm });
-
-        shared.rev_buf.clear();
-    }
-
     // Запись по оборотам.
     if !shared.recording || shared.record_mode != RecordMode::Revolutions {
         return;
