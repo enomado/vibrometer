@@ -1,4 +1,5 @@
 use std::f64::consts::TAU;
+use std::ops::RangeInclusive;
 
 use vibro_protocol::{
     CaptureEpoch,
@@ -38,16 +39,37 @@ pub(super) fn recording_with_continuous_plateaus() -> Recording {
     two_plateaus(transition, transition, transition + 80 * SLOW_REV)
 }
 
+#[allow(dead_code)] // Сценарий подбора используется в тестах панели и CLI.
+pub(super) fn recording_with_matching_plateaus() -> Recording {
+    let third = END + FAST_REV;
+    let mut rec = recording_with_plateaus(&[
+        (BASE..=FAST_END, FAST_REV, 1200.0, 0.6),
+        (SLOW_START..=END, SLOW_REV, 700.0, -0.4),
+        (third..=third + 7 * FAST_REV, FAST_REV, 600.0, -0.4),
+    ]);
+    for sample in &mut rec.samples {
+        if sample.tick >= third && ((sample.tick - third) / FAST_REV) % 2 == 0 {
+            sample.ch0.0 *= 2;
+        }
+    }
+    rec.filename = "three-plateaus.parquet".into();
+    rec
+}
+
 fn two_plateaus(fast_end: u64, slow_start: u64, end: u64) -> Recording {
     let last_fast_sample = if fast_end == slow_start {
         fast_end - SAMPLE_STEP as u64
     } else {
         fast_end
     };
-    let plateaus = [
+    recording_with_plateaus(&[
         (BASE..=last_fast_sample, FAST_REV, 1200.0, 0.6),
         (slow_start..=end, SLOW_REV, 700.0, -0.4),
-    ];
+    ])
+}
+
+fn recording_with_plateaus(plateaus: &[(RangeInclusive<u64>, u64, f64, f64)]) -> Recording {
+    let end = *plateaus.last().unwrap().0.end();
     let samples = plateaus
         .iter()
         .flat_map(|(span, rev, amplitude, phase)| {
@@ -69,18 +91,21 @@ fn two_plateaus(fast_end: u64, slow_start: u64, end: u64) -> Recording {
         .flat_map(|(span, rev, _, _)| span.clone().step_by(*rev as usize))
         .collect();
     let sample_rate = SampleRateHz(2000);
-    let events = if fast_end < slow_start {
-        let first_lost = fast_end + SAMPLE_STEP as u64;
-        let last_lost = slow_start - SAMPLE_STEP as u64;
-        vec![CaptureEvent::Loss(CaptureLoss {
-            kind:       CaptureLossKind::SampleSpi,
-            first_tick: first_lost,
-            last_tick:  last_lost,
-            count:      (last_lost - first_lost) / SAMPLE_STEP as u64 + 1,
-        })]
-    } else {
-        Vec::new()
-    };
+    let events = plateaus
+        .windows(2)
+        .filter_map(|w| {
+            let first_lost = w[0].0.end() + SAMPLE_STEP as u64;
+            let last_lost = w[1].0.start() - SAMPLE_STEP as u64;
+            (first_lost <= last_lost).then(|| {
+                CaptureEvent::Loss(CaptureLoss {
+                    kind:       CaptureLossKind::SampleSpi,
+                    first_tick: first_lost,
+                    last_tick:  last_lost,
+                    count:      (last_lost - first_lost) / SAMPLE_STEP as u64 + 1,
+                })
+            })
+        })
+        .collect();
     Recording {
         samples,
         kp_ticks,

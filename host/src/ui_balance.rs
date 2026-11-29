@@ -154,14 +154,14 @@ impl RunRef {
         self.measurement_context(measure_run_pair(&rec, &self.window))
     }
 
-    fn match_initial_rpm(&self, source: &RunSource<'_>, reference: Rpm) -> anyhow::Result<Self> {
+    fn match_initial_rpm(&self, source: &RunSource<'_>, reference: Rpm) -> anyhow::Result<RpmMatches> {
         let rec = self.recording(source.dir, source.shared)?;
         let windows = find_steady_windows(&rec, RunLimits::default().with_reference_rpm(reference))
             .with_context(|| format!("запись {}", self.filename))?;
-        let best = SteadyWindow::longest(&windows).expect("поиск вернул хотя бы одно окно");
-        Ok(Self {
+        Ok(RpmMatches {
             filename: self.filename.clone(),
-            window:   best.bounds.clone(),
+            reference,
+            windows,
         })
     }
 
@@ -206,15 +206,23 @@ enum RunVectors {
 
 #[derive(Default)]
 struct RunSlot {
-    assigned: Option<RunRef>,
+    assigned:    Option<RunRef>,
     // Переиспользуем результат между кадрами, пока назначение и каналы те же.
-    checked:  Option<(RunChannels, anyhow::Result<RunVectors>)>,
+    checked:     Option<(RunChannels, anyhow::Result<RunVectors>)>,
+    rpm_matches: Option<RpmMatches>,
 }
 
 impl RunSlot {
-    fn assign(&mut self, run: Option<RunRef>) {
+    fn assign(&mut self, run: Option<RunRef>) -> bool {
+        self.rpm_matches = None;
+        self.set_assignment(run)
+    }
+
+    fn set_assignment(&mut self, run: Option<RunRef>) -> bool {
+        let changed = self.assigned != run;
         self.assigned = run;
         self.checked = None;
+        changed
     }
 
     fn rpm(&self) -> Option<Rpm> {
@@ -822,6 +830,48 @@ struct RunRows<'a> {
     run_action: &'a mut Option<RunAction>,
 }
 
+struct RpmMatches {
+    filename:  String,
+    reference: Rpm,
+    windows:   Vec<SteadyWindow>,
+}
+
+impl RpmMatches {
+    fn choose(
+        &self,
+        ui: &mut egui::Ui,
+        channels: RunChannels,
+        selected: Option<&Selection>,
+    ) -> Option<Selection> {
+        let channels: &[_] = match channels {
+            RunChannels::Single(Channel::Ch0) => &[("ch0", Channel::Ch0)],
+            RunChannels::Single(Channel::Ch1) => &[("ch1", Channel::Ch1)],
+            RunChannels::Pair => &[("ch0", Channel::Ch0), ("ch1", Channel::Ch1)],
+        };
+        let mut chosen = None;
+        for window in &self.windows {
+            let mut label = format!("{:.3}–{:.3} с", window.bounds.t_from, window.bounds.t_to);
+            for &(channel_label, channel) in channels {
+                let run = window.measurement(channel);
+                write!(
+                    label,
+                    "\n{channel_label} · {run} · разброс IQ {:.2} LSB",
+                    run.iq_std
+                )
+                .unwrap();
+            }
+            if ui
+                .selectable_label(selected == Some(&window.bounds), label)
+                .on_hover_text("Назначить это окно пуску и выделить его на графике. LSB при PGA 1.")
+                .clicked()
+            {
+                chosen = Some(window.bounds.clone());
+            }
+        }
+        chosen
+    }
+}
+
 fn run_row(
     ui: &mut egui::Ui,
     role: &str,
@@ -830,7 +880,15 @@ fn run_row(
     rows: &mut RunRows<'_>,
     reference_rpm: Option<Rpm>,
 ) -> bool {
-    let changed = ui
+    let target = reference_rpm.zip(rows.current).filter(|_| rows.editable);
+    if slot.rpm_matches.as_ref().is_some_and(|search| {
+        !target.is_some_and(|(rpm, run)| rpm == search.reference && run.filename == search.filename)
+    }) {
+        slot.rpm_matches = None;
+    }
+
+    let mut chosen = None;
+    let mut changed = ui
         .horizontal_wrapped(|ui| {
             ui.strong(role);
             ui.label(
@@ -845,9 +903,7 @@ fn run_row(
                 )
                 .on_hover_text("Назначить текущую запись с выделением на графике");
             let mut matched = None;
-            if let Some(target) = reference_rpm.zip(rows.current)
-                && rows.editable
-            {
+            if let Some(target) = target {
                 ui.menu_button("⋯", |ui| {
                     if ui.button("Подобрать по оборотам").clicked() {
                         matched = Some(target);
@@ -865,32 +921,49 @@ fn run_row(
                 run.chart_links(ui, channels, rows.run_action);
             }
             if assign.clicked() {
-                let changed = slot.assigned.as_ref() != rows.current;
-                slot.assign(rows.current.cloned());
-                changed
+                slot.assign(rows.current.cloned())
             } else if let Some((reference, current)) = matched {
+                slot.rpm_matches = None;
                 match current.match_initial_rpm(&rows.source, reference) {
-                    Ok(run) => {
-                        *rows.run_action = Some(RunAction::ApplyWindow(run.window.clone()));
-                        let changed = slot.assigned.as_ref() != Some(&run);
-                        slot.assign(Some(run));
-                        changed
+                    Ok(search) => {
+                        let best =
+                            SteadyWindow::longest(&search.windows).expect("поиск вернул хотя бы одно окно");
+                        chosen = Some(best.bounds.clone());
+                        slot.rpm_matches = Some(search);
                     }
                     Err(error) => {
                         *rows.run_action = Some(RunAction::SearchFailed(format!(
                             "{role} · Поиск окна · {error:#}"
                         )));
-                        false
                     }
                 }
+                false
             } else if clear.clicked() {
-                slot.assign(None);
-                true
+                slot.assign(None)
             } else {
                 false
             }
         })
         .inner;
+    if let Some(search) = &slot.rpm_matches {
+        let selected = chosen.as_ref().or_else(|| {
+            slot.assigned
+                .as_ref()
+                .filter(|run| run.filename == search.filename)
+                .map(|run| &run.window)
+        });
+        if let Some(window) = ui
+            .indent(("rpm_matches", role), |ui| search.choose(ui, channels, selected))
+            .inner
+            .or(chosen)
+        {
+            *rows.run_action = Some(RunAction::ApplyWindow(window.clone()));
+            changed |= slot.set_assignment(Some(RunRef {
+                filename: search.filename.clone(),
+                window,
+            }));
+        }
+    }
     slot.show_check(ui, role, channels, &rows.source, reference_rpm);
     changed
 }
@@ -1733,6 +1806,76 @@ mod tests {
             let text = &shape.galley.job.text;
             text.contains("Контрольный · Поиск окна") && text.contains("±1.0 % от 1500.0 об/мин")
         }));
+    }
+
+    #[test]
+    fn balance_panel_assigns_shorter_matching_plateau() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = super::steady_rig::recording_with_two_plateaus();
+        let trial = super::steady_rig::recording_with_matching_plateaus();
+        let filename = trial.filename.clone();
+        let [long, off_speed] = super::steady_rig::plateau_windows();
+        let short = Selection {
+            t_from: 0.560,
+            t_to:   0.680,
+        };
+        let mut shared = Shared::new();
+        for rec in [initial, trial] {
+            let path = dir.path().join(&rec.filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let [long_run, short_run] =
+            [&long, &short].map(|window| measure_run(&shared.recordings[1], window, Channel::Ch0).unwrap());
+        let [long_label, short_label] = [(&long, long_run), (&short, short_run)].map(|(bounds, run)| {
+            format!(
+                "{:.3}–{:.3} с\nch0 · {run} · разброс IQ {:.2} LSB",
+                bounds.t_from, bounds.t_to, run.iq_std
+            )
+        });
+        assert_eq!(long_run.revolutions, 10);
+        assert_eq!(short_run.revolutions, 6);
+        assert!((short_run.rpm.as_f64() - 3000.0).abs() < 0.01);
+        assert!((short_run.vector.amplitude - 900.0).abs() < 0.5);
+        assert!((short_run.iq_std - 300.0 * (6.0_f64 / 5.0).sqrt()).abs() < 0.5);
+
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(long.clone()));
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        ui.view_run(1, None);
+        ui.click("⋯", 0);
+        ui.click("Подобрать по оборотам", 0);
+        assert_eq!(ui.app.chart.selection.as_ref(), Some(&long));
+        let output = ui.frame(Vec::new());
+        let visible = text_shapes(&output)
+            .map(|shape| shape.galley.job.text.as_str())
+            .collect::<Vec<_>>();
+        assert!(visible.contains(&long_label.as_str()), "{visible:?}");
+        assert!(visible.contains(&short_label.as_str()), "{visible:?}");
+        let off_speed_label = format!("{:.3}–{:.3} с", off_speed.t_from, off_speed.t_to);
+        assert!(
+            !visible.iter().any(|label| label.starts_with(&off_speed_label)),
+            "{visible:?}"
+        );
+
+        ui.click(&short_label, 0);
+        ui.frame(Vec::new());
+        let slot = &ui.app.balance.with_trial;
+        let assigned = slot.assigned.as_ref().unwrap();
+        assert_eq!(assigned.filename, filename);
+        assert_eq!(assigned.window, short);
+        assert_eq!(slot.measurement(Channel::Ch0).unwrap().vector, short_run.vector);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&short));
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.recording, 1);
+        assert_eq!(estimate.window, short);
+        assert_eq!(estimate.result.as_ref().unwrap().vector, short_run.vector);
+
+        ui.view_run(0, Some(long));
+        let output = ui.frame(Vec::new());
+        assert!(!text_shapes(&output).any(|shape| shape.galley.job.text == short_label));
+        assert_eq!(ui.app.balance.with_trial.assigned.as_ref().unwrap().window, short);
     }
 
     #[test]

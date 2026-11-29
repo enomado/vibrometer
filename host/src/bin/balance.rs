@@ -36,6 +36,8 @@ use vibro_receiver::recording_file::{
 use vibro_receiver::run_estimate::{
     RunLimits,
     RunMeasurement,
+    SteadyWindow,
+    find_steady_windows,
     measure_recording,
 };
 use vibro_types::{
@@ -107,6 +109,10 @@ struct OnePlaneArgs {
     /// Без сохранённых выделений подобрать окна пробного и контрольного пусков по начальным оборотам.
     #[arg(long)]
     match_rpm: bool,
+
+    /// Показать варианты автоподбора по оборотам и отметить использованное окно.
+    #[arg(long, requires = "match_rpm")]
+    list_windows: bool,
 }
 
 #[derive(Subcommand)]
@@ -145,6 +151,9 @@ struct TwoPlaneArgs {
     /// Без сохранённых выделений подобрать окна пробных и контрольного пусков по начальным оборотам опоры 1.
     #[arg(long)]
     match_rpm:    bool,
+    /// Показать варианты автоподбора по оборотам и отметить использованное окно.
+    #[arg(long, requires = "match_rpm")]
+    list_windows: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -176,11 +185,11 @@ impl RunNumbers {
         self,
         dir: &Path,
         channel: Channel,
-        reference_rpm: Option<Rpm>,
+        rpm_match: Option<RpmMatch>,
     ) -> anyhow::Result<[RunMeasurement; 2]> {
         match self {
             Self::Together(num) => {
-                let (runs, window) = read_run(dir, num, [Channel::Ch0, Channel::Ch1], reference_rpm)?;
+                let (runs, window) = read_run(dir, num, [Channel::Ch0, Channel::Ch1], rpm_match)?;
                 print_run(format_args!("{num:03} · опора 1/ch0"), &window, runs[0]);
                 print_run(format_args!("{num:03} · опора 2/ch1"), &window, runs[1]);
                 Ok(runs)
@@ -190,14 +199,14 @@ impl RunNumbers {
                     dir,
                     first,
                     channel,
-                    reference_rpm,
+                    rpm_match,
                     format_args!("{first:03} · опора 1"),
                 )?;
                 let second = measure(
                     dir,
                     second,
                     channel,
-                    reference_rpm,
+                    rpm_match,
                     format_args!("{second:03} · опора 2"),
                 )?;
                 Ok([first, second])
@@ -206,18 +215,36 @@ impl RunNumbers {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RpmMatch {
+    reference:    Rpm,
+    list_windows: bool,
+}
+
 fn read_run<const N: usize>(
     dir: &Path,
     num: u32,
     channels: [Channel; N],
-    reference_rpm: Option<Rpm>,
+    rpm_match: Option<RpmMatch>,
 ) -> anyhow::Result<([RunMeasurement; N], Selection)> {
     let path = dir.join(format!("{num:03}.parquet"));
     let rec = try_load_recording(&path, None)?;
     anyhow::ensure!(!rec.samples.is_empty(), "в {} нет сэмплов", path.display());
     let limits = RunLimits::default();
-    let measured = if let (None, Some(reference)) = (&rec.selection, reference_rpm) {
-        measure_recording(&rec, None, limits.with_reference_rpm(reference), channels)
+    let measured = if let (None, Some(search)) = (&rec.selection, rpm_match) {
+        let limits = limits.with_reference_rpm(search.reference);
+        if search.list_windows {
+            find_steady_windows(&rec, limits).map(|windows| {
+                let used = SteadyWindow::longest(&windows).expect("поиск вернул хотя бы одно окно");
+                print_matched_windows(num, &windows, used, &channels);
+                (
+                    channels.map(|channel| *used.measurement(channel)),
+                    used.bounds.clone(),
+                )
+            })
+        } else {
+            measure_recording(&rec, None, limits, channels)
+        }
     } else {
         let window = rec.selection.clone().unwrap_or_else(|| whole_recording(&rec));
         measure_recording(&rec, Some(&window), limits, channels).map(|(runs, _)| (runs, window))
@@ -225,14 +252,36 @@ fn read_run<const N: usize>(
     measured.with_context(|| format!("запись {num:03}.parquet"))
 }
 
+fn print_matched_windows(num: u32, windows: &[SteadyWindow], used: &SteadyWindow, channels: &[Channel]) {
+    for window in windows {
+        let mark = if std::ptr::eq(window, used) {
+            " · использовано"
+        } else {
+            ""
+        };
+        println!(
+            "{num:03} · подходящее окно {:.3}–{:.3} с{mark}",
+            window.bounds.t_from, window.bounds.t_to
+        );
+        for &channel in channels {
+            let label = match channel {
+                Channel::Ch0 => "ch0",
+                Channel::Ch1 => "ch1",
+            };
+            let run = window.measurement(channel);
+            println!("  {label} · {run} · разброс IQ {:.2} LSB при PGA 1", run.iq_std);
+        }
+    }
+}
+
 fn measure(
     dir: &Path,
     num: u32,
     channel: Channel,
-    reference_rpm: Option<Rpm>,
+    rpm_match: Option<RpmMatch>,
     label: fmt::Arguments<'_>,
 ) -> anyhow::Result<RunMeasurement> {
-    let ([run], window) = read_run(dir, num, [channel], reference_rpm)?;
+    let ([run], window) = read_run(dir, num, [channel], rpm_match)?;
     print_run(label, &window, run);
     Ok(run)
 }
@@ -288,12 +337,15 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
     )?;
     let channel = args.channel.into();
     let initial = measure(dir, initial, channel, None, format_args!("{initial:03}"))?;
-    let reference_rpm = args.match_rpm.then_some(initial.rpm);
+    let rpm_match = args.match_rpm.then_some(RpmMatch {
+        reference:    initial.rpm,
+        list_windows: args.list_windows,
+    });
     let with_trial = measure(
         dir,
         with_trial,
         channel,
-        reference_rpm,
+        rpm_match,
         format_args!("{with_trial:03}"),
     )?;
     print_trial_response(format_args!("Пробный пуск · опора 1"), &initial, &with_trial);
@@ -305,7 +357,7 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
                 dir,
                 num,
                 channel,
-                reference_rpm,
+                rpm_match,
                 format_args!("{num:03} · контрольный пуск"),
             )
         })
@@ -382,10 +434,13 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
     ];
     let channel = args.channel.unwrap_or(ChannelArg::Ch0).into();
     let initial = args.initial.measure(dir, channel, None)?;
-    let reference_rpm = args.match_rpm.then_some(initial[0].rpm);
+    let rpm_match = args.match_rpm.then_some(RpmMatch {
+        reference:    initial[0].rpm,
+        list_windows: args.list_windows,
+    });
     let trials = [
-        args.trial1.measure(dir, channel, reference_rpm)?,
-        args.trial2.measure(dir, channel, reference_rpm)?,
+        args.trial1.measure(dir, channel, rpm_match)?,
+        args.trial2.measure(dir, channel, rpm_match)?,
     ];
     for (plane, trial) in trials.iter().enumerate() {
         for (support, (initial, trial)) in initial.iter().zip(trial).enumerate() {
@@ -401,7 +456,7 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
         trials,
         control: args
             .control
-            .map(|run| run.measure(dir, channel, reference_rpm))
+            .map(|run| run.measure(dir, channel, rpm_match))
             .transpose()?,
     };
     if let Some(warning) = runs.rpm_warning() {

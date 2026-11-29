@@ -215,10 +215,14 @@ fn balance_cli_matches_trial_and_control_windows_on_both_supports() {
         let stdout = assert_success(two_plane_cli(
             dir.path(),
             runs,
-            &["--match-rpm", "--control", control],
+            &["--match-rpm", "--list-windows", "--control", control],
         ));
         assert_corrections(&stdout, "Корректирующий груз", [(4.0, 20.0), (2.5, 135.0)]);
         assert_corrections(&stdout, "Докоррекция", [(0.5, 20.0), (0.5, 135.0)]);
+        assert_eq!(
+            stdout.matches(" · использовано").count(),
+            if moved_sensor { 6 } else { 3 }
+        );
         for num in [32, 34, 36] {
             if moved_sensor {
                 assert!(
@@ -655,6 +659,61 @@ fn balance_cli_matches_shorter_trial_plateau_unless_selection_is_saved() {
         stdout.contains("обороты пусков различаются на 100.0 %"),
         "{stdout}"
     );
+}
+
+#[test]
+fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut initial = steady_rig::recording_with_two_plateaus();
+    let [fast, slow] = steady_rig::plateau_windows();
+    initial.selection = Some(fast);
+    for sample in &mut initial.samples {
+        sample.ch0.0 /= 2;
+    }
+    write_parquet(&dir.join("010.parquet"), &initial);
+    let mut trial = steady_rig::recording_with_matching_plateaus();
+    let trial_path = dir.join("011.parquet");
+    write_parquet(&trial_path, &trial);
+
+    let plain = assert_success(one_plane_cli(dir, "11", &["--match-rpm"]));
+    let list = || assert_success(one_plane_cli(dir, "11", &["--match-rpm", "--list-windows"]));
+    let stdout = list();
+    let windows = stdout
+        .lines()
+        .filter(|line| line.contains(" · подходящее окно "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        windows,
+        [
+            "011 · подходящее окно 0.020–0.220 с · использовано",
+            "011 · подходящее окно 0.560–0.680 с",
+        ],
+        "{stdout}"
+    );
+    let measures = stdout
+        .lines()
+        .filter(|line| line.starts_with("  ch0 · 1× "))
+        .collect::<Vec<_>>();
+    assert_eq!(measures.len(), 2, "{stdout}");
+    for line in &measures {
+        assert!(line.contains("3000.0 об/мин"), "{line}");
+    }
+    let (_, spread) = measures[1].split_once(" · разброс IQ ").unwrap();
+    let spread: f64 = spread.strip_suffix(" LSB при PGA 1").unwrap().parse().unwrap();
+    assert!((spread - 300.0 * (6.0_f64 / 5.0).sqrt()).abs() < 0.5, "{stdout}");
+    assert!(plain.contains("011 · окно 0.02–0.22 с"), "{plain}");
+    let without_list = stdout
+        .lines()
+        .filter(|line| !windows.contains(line) && !measures.contains(line))
+        .collect::<Vec<_>>();
+    assert_eq!(without_list, plain.lines().collect::<Vec<_>>());
+
+    trial.selection = Some(slow);
+    write_parquet(&trial_path, &trial);
+    let stdout = list();
+    assert!(stdout.contains("011 · окно 0.28–0.52 с"), "{stdout}");
+    assert!(!stdout.contains("подходящее окно"), "{stdout}");
 }
 
 #[test]
