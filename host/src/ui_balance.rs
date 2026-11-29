@@ -1077,10 +1077,7 @@ impl Report {
             control.show_trim(ui);
         }
         ui.collapsing("Векторы пусков 1×", |ui| {
-            let calibration = [
-                ("Начальный", self.initial.vector),
-                ("Пробный", self.with_trial.vector),
-            ];
+            let calibration = [("Начальный", &self.initial), ("Пробный", &self.with_trial)];
             let controls = history
                 .results()
                 .chain(self.control.as_ref())
@@ -1121,9 +1118,9 @@ impl Report {
 }
 
 impl ControlResult {
-    fn vectors(&self) -> ControlVectors {
+    fn vectors(&self) -> ControlVectors<'_> {
         ControlVectors {
-            measured: self.run.vector,
+            measured: &self.run,
             expected: self.expected.map(|prediction| prediction.vector),
         }
     }
@@ -4005,6 +4002,44 @@ mod tests {
         assert_eq!(fs::read(session_path).unwrap(), json);
     }
 
+    fn balance_ray(
+        output: &egui::FullOutput,
+        color: egui::Color32,
+        width: f32,
+        support: usize,
+    ) -> ([egui::Pos2; 2], f32) {
+        let points = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                match clipped.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == color && stroke.width == width =>
+                    {
+                        Some(points)
+                    }
+                    _ => None,
+                }
+            })
+            .nth(support)
+            .unwrap();
+        let radius = output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                match &clipped.shape {
+                    egui::Shape::Circle(circle)
+                        if circle.center == points[0] && circle.stroke.width == 1.5 =>
+                    {
+                        Some(circle.radius)
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap();
+        (points, radius)
+    }
+
     fn assert_balance_rays<const N: usize>(
         output: &egui::FullOutput,
         scales: [f64; N],
@@ -4038,39 +4073,181 @@ mod tests {
 
                 // Цвет легенды связывает подпись с лучом. У каждой опоры своё внешнее кольцо.
                 let color = legend.galley.job.sections[0].format.color;
-                let points = output
-                    .shapes
-                    .iter()
-                    .filter_map(|clipped| {
-                        match &clipped.shape {
-                            egui::Shape::LineSegment { points, stroke }
-                                if stroke.color == color && stroke.width == width =>
-                            {
-                                Some(points)
-                            }
-                            _ => None,
-                        }
-                    })
-                    .nth(support)
-                    .unwrap_or_else(|| panic!("нет луча {label}"));
-                let radius = output
-                    .shapes
-                    .iter()
-                    .find_map(|clipped| {
-                        match &clipped.shape {
-                            egui::Shape::Circle(circle)
-                                if circle.center == points[0] && circle.stroke.width == 1.5 =>
-                            {
-                                Some(circle.radius)
-                            }
-                            _ => None,
-                        }
-                    })
-                    .unwrap();
+                let (points, radius) = balance_ray(output, color, width, support);
                 let relative_ray = (points[1] - points[0]) / radius;
                 let expected_ray = expected * (run.amplitude / scales[support]) as f32;
                 assert!((relative_ray - expected_ray).length() < 0.001, "{label}");
             }
+        }
+    }
+
+    fn assert_balance_iq_disks<const N: usize>(
+        output: &egui::FullOutput,
+        scales: [f64; N],
+        runs: &[(&str, [RunMeasurement; N], [bool; N])],
+    ) {
+        let rays = runs
+            .iter()
+            .map(|&(role, runs, _)| (role, runs.map(|run| run.vector), 3.0))
+            .collect::<Vec<_>>();
+        assert_balance_rays(output, scales, &rays);
+        for &(role, runs, contains_zero) in runs {
+            let prefix = format!("{role} · ");
+            let color = text_shapes(output)
+                .find(|shape| shape.galley.text().starts_with(&prefix))
+                .unwrap()
+                .galley
+                .job
+                .sections[0]
+                .format
+                .color;
+            let disks = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| {
+                    match &clipped.shape {
+                        egui::Shape::Circle(circle)
+                            if circle.stroke.color == color && circle.fill != egui::Color32::TRANSPARENT =>
+                        {
+                            Some(circle)
+                        }
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(disks.len(), N, "{role}");
+            for (support, disk) in disks.into_iter().enumerate() {
+                let ([origin, tip], radius) = balance_ray(output, color, 3.0, support);
+                let expected = (runs[support].iq_std / scales[support]) as f32;
+                assert_eq!(disk.center, tip, "{role}, опора {}", support + 1);
+                assert!((disk.radius / radius - expected).abs() < 0.001, "{role}");
+                assert_eq!(
+                    origin.distance(disk.center) <= disk.radius,
+                    contains_zero[support],
+                    "{role}, опора {}",
+                    support + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn balance_polar_iq_disks_one_plane() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = write_one_plane_prediction_history(dir);
+        session.history.entries.truncate(2);
+        for (i, (entry, signal)) in session
+            .history
+            .entries
+            .iter_mut()
+            .zip([[20.0, 1200.0], [400.0, 500.0]])
+            .enumerate()
+        {
+            entry.runs = write_adjacent_control(dir, 20 + i as u32, [[50.0, 0.0], signal], false);
+        }
+        session_rig::write_session(dir, &session);
+        let measure = |run: &RunRef| run.measure_parquet(dir, session.setup.channel).unwrap();
+        let initial = measure(&session.setup.initial);
+        let trial = measure(&session.setup.with_trial);
+        let first = measure(&session.history.entries[0].runs);
+        let second = measure(&session.history.entries[1].runs);
+        // Край второго диска задаёт масштаб даже при выбранном первом пуске.
+        let scale = [second.vector.amplitude + second.iq_std];
+        let mut shared = Shared::new();
+        shared.recordings = [&session.setup.initial, &session.setup.with_trial]
+            .into_iter()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        ui.scroll_down("Рассчитать");
+        ui.click("Векторы пусков 1×", 0);
+        let check = |output: &egui::FullOutput, control, contains_zero| {
+            assert_balance_iq_disks(
+                output,
+                scale,
+                &[
+                    ("Начальный", [initial], [false]),
+                    ("Пробный", [trial], [false]),
+                    ("Контрольный · измерение", [control], [contains_zero]),
+                ],
+            );
+        };
+        check(&ui.scroll_down("Векторы пусков 1×"), first, true);
+        ui.click("Контрольный пуск 2", 0);
+        check(&ui.frame(Vec::new()), second, false);
+    }
+
+    #[test]
+    fn balance_polar_iq_disks_two_plane() {
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch0)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let mut session = two_plane_rig::session_fixture(dir, acquisition);
+            session.history.selected = Some(ControlIndex(1));
+            for (i, (entry, [first, second])) in session
+                .history
+                .entries
+                .iter_mut()
+                .zip([[[120.0, 80.0], [20.0, 1800.0]], [[1100.0, 300.0], [500.0, 120.0]]])
+                .enumerate()
+            {
+                let name = 40 + 2 * i as u32;
+                entry.runs = if acquisition == Acquisition::Together {
+                    RunRefs {
+                        first:  write_adjacent_control(dir, name, [first, second], false),
+                        second: None,
+                    }
+                } else {
+                    let spare = [50.0, 0.0];
+                    RunRefs {
+                        first:  write_adjacent_control(dir, name, [first, spare], false),
+                        second: Some(write_adjacent_control(dir, name + 1, [second, spare], false)),
+                    }
+                };
+            }
+            fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+            let measure = |runs: &RunRefs| {
+                runs.sources(acquisition)
+                    .map(|(run, channel)| run.measure_parquet(dir, channel).unwrap())
+            };
+            let [initial, trial1, trial2] = session.setup.calibration.each_ref().map(measure);
+            let first = measure(&session.history.entries[0].runs);
+            let second = measure(&session.history.entries[1].runs);
+            // На разных опорах край шкалы задают разные пуски.
+            let scales = [second[0], first[1]].map(|run| run.vector.amplitude + run.iq_std);
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_legacy(LEGACY_TWO_PLANES);
+            ui.scroll_down("Рассчитать");
+            ui.click("Векторы пусков 1×", 0);
+            let check = |output: &egui::FullOutput, control, contains_zero| {
+                assert_balance_iq_disks(
+                    output,
+                    scales,
+                    &[
+                        ("Начальный", initial, [false; 2]),
+                        ("Пробный 1", trial1, [false; 2]),
+                        ("Пробный 2", trial2, [false, true]),
+                        ("Контрольный · измерение", control, contains_zero),
+                    ],
+                );
+            };
+            check(&ui.scroll_down("Векторы пусков 1×"), second, [false; 2]);
+            ui.scroll("История остатка 1× · LSB при PGA 1", -100.0);
+            ui.click("Контрольный пуск 1", 0);
+            check(&ui.scroll("Контрольный пуск 1", 100.0), first, [false, true]);
         }
     }
 

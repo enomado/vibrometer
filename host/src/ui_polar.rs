@@ -1,5 +1,6 @@
 use eframe::egui;
 use vibro_analysis::math::complex::VibroVector;
+use vibro_receiver::run_estimate::RunMeasurement;
 
 use crate::format::format_compact_value;
 
@@ -131,16 +132,16 @@ pub(crate) fn draw_polar_view(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ControlVectors {
-    pub measured: VibroVector,
+pub(crate) struct ControlVectors<'a> {
+    pub measured: &'a RunMeasurement,
     pub expected: Option<VibroVector>,
 }
 
-pub(crate) fn draw_balance_polar(
+pub(crate) fn draw_balance_polar<'a>(
     ui: &mut egui::Ui,
-    calibration: &[(&str, VibroVector)],
-    control: Option<ControlVectors>,
-    all_controls: impl Iterator<Item = ControlVectors>,
+    calibration: &[(&str, &'a RunMeasurement)],
+    control: Option<ControlVectors<'a>>,
+    all_controls: impl Iterator<Item = ControlVectors<'a>>,
 ) {
     let calibration_colors = [
         egui::Color32::from_rgb(100, 200, 100),
@@ -151,30 +152,37 @@ pub(crate) fn draw_balance_polar(
     let expected_color = egui::Color32::from_rgb(90, 215, 215);
     let measured = control.map(|control| control.measured);
     let expected = control.and_then(|control| control.expected);
-    // Прогноз любого пуска может задать масштаб, даже когда выбран другой пуск.
+    // Край диска или прогноз любого пуска может задать масштаб всей истории.
+    let disk_extent = |run: &RunMeasurement| run.vector.amplitude + run.iq_std;
     let max_amp = calibration
         .iter()
-        .map(|&(_, vector)| vector)
-        .chain(all_controls.flat_map(|control| std::iter::once(control.measured).chain(control.expected)))
-        .map(|vector| vector.amplitude)
+        .map(|&(_, run)| disk_extent(run))
+        .chain(all_controls.map(|control| {
+            disk_extent(control.measured).max(control.expected.map_or(0.0, |vector| vector.amplitude))
+        }))
         .fold(1.0_f64, f64::max);
     let vectors = calibration
         .iter()
         .enumerate()
-        .map(|(i, &(label, vector))| (label, vector, calibration_colors[i]))
-        .chain(measured.map(|vector| ("Контрольный · измерение", vector, measured_color)));
+        .map(|(i, &(label, run))| (label, run, calibration_colors[i]))
+        .chain(measured.map(|run| ("Контрольный · измерение", run, measured_color)));
     ui.horizontal_wrapped(|ui| {
         let side = ui.available_width().min(220.0);
         let (painter, center, radius) = draw_polar_axes(ui, side, 0.0, false);
+        let screen_radius = |amplitude: f64| radius * (amplitude / max_amp) as f32;
         let endpoint = |vector: VibroVector| {
-            vector_endpoint(
-                center,
-                radius * (vector.amplitude / max_amp) as f32,
-                vector,
-                0.0,
-                false,
-            )
+            vector_endpoint(center, screen_radius(vector.amplitude), vector, 0.0, false)
         };
+        for (_, run, color) in vectors.clone() {
+            if run.iq_std > 0.0 {
+                painter.circle(
+                    endpoint(run.vector),
+                    screen_radius(run.iq_std),
+                    color.gamma_multiply(0.15),
+                    egui::Stroke::new(1.0, color),
+                );
+            }
+        }
         if let Some(vector) = expected.filter(|vector| vector.amplitude > 0.0) {
             let end = endpoint(vector);
             // Широкий луч и полое кольцо остаются видны при совпадении с измерением.
@@ -183,7 +191,9 @@ pub(crate) fn draw_balance_polar(
         }
         ui.vertical(|ui| {
             ui.small(format!("Шкала до {max_amp:.2} LSB при PGA 1"));
-            for (label, vector, color) in vectors {
+            ui.small("Диски · СКО IQ по оборотам");
+            for (label, run, color) in vectors {
+                let vector = run.vector;
                 if vector.amplitude > 0.0 {
                     draw_ray(&painter, center, endpoint(vector), color);
                 }

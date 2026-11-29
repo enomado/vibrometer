@@ -667,20 +667,17 @@ impl Report {
         ui.collapsing("Векторы пусков 1×", |ui| {
             let [initial, trial1, trial2] = CALIBRATION_LABELS;
             for (support, initial_run) in self.measurements.initial.iter().enumerate() {
-                let vectors = |control: &ControlResult| {
-                    ControlVectors {
-                        measured: control.measured.runs[support].vector,
-                        expected: control.expected.map(|predictions| predictions[support].vector),
-                    }
-                };
                 ui.strong(format!("Опора {}", support + 1));
                 let calibration = [
-                    (initial, initial_run.vector),
-                    (trial1, self.measurements.trials[0][support].vector),
-                    (trial2, self.measurements.trials[1][support].vector),
+                    (initial, initial_run),
+                    (trial1, &self.measurements.trials[0][support]),
+                    (trial2, &self.measurements.trials[1][support]),
                 ];
-                let controls = history.results().chain(self.control.as_ref()).map(vectors);
-                let control = selected.map(|(_, result)| vectors(result));
+                let controls = history
+                    .results()
+                    .chain(self.control.as_ref())
+                    .map(|result| result.vectors(support));
+                let control = selected.map(|(_, result)| result.vectors(support));
                 draw_balance_polar(ui, &calibration, control, controls);
             }
         });
@@ -717,6 +714,13 @@ impl Report {
 }
 
 impl ControlResult {
+    fn vectors(&self, support: usize) -> ControlVectors<'_> {
+        ControlVectors {
+            measured: &self.measured.runs[support],
+            expected: self.expected.map(|predictions| predictions[support].vector),
+        }
+    }
+
     fn show_residuals(&self, ui: &mut egui::Ui, initial: [RunMeasurement; 2]) {
         let expected = self
             .expected
