@@ -1084,6 +1084,76 @@ fn capture_plot_jumps_to_keyphasor_interval() {
 }
 
 #[test]
+fn run_rpm_extrema_navigation() {
+    let mut rec = legacy_recording(&recording_with_gain_change());
+    // Шаг меток растёт на 400 тиков за оборот. Границы окна режут два оборота.
+    for (index, tick) in rec.kp_ticks.iter_mut().enumerate() {
+        let index = index as u64;
+        *tick += 200 * index * index.saturating_sub(1);
+    }
+    let selection = window_between(BASE + REV, BASE + 10 * REV);
+    rec.selection = Some(selection.clone());
+    let window = window_between(BASE + 5 * REV / 2, BASE + 19 * REV / 2);
+    let rec = parquet_round_trip(&rec);
+    let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+    let (run, _, revolutions) = crate::measure_recording_with_revolutions(
+        &rec,
+        Some(&window),
+        crate::RunLimits::default(),
+        Channel::Ch1,
+    )
+    .unwrap();
+    assert_eq!(run.revolutions, 6);
+    assert_eq!(revolutions.len(), run.revolutions);
+    assert!(revolutions.first().unwrap().bounds.t_from > window.t_from);
+    assert!(revolutions.last().unwrap().bounds.t_to < window.t_to);
+
+    let mut by_speed: Vec<_> = revolutions.iter().collect();
+    by_speed.sort_by(|a, b| a.rpm.as_f64().total_cmp(&b.rpm.as_f64()));
+    let slowest = by_speed.first().unwrap();
+    let fastest = by_speed.last().unwrap();
+    assert_eq!(slowest.rpm, run.rpm_min);
+    assert_eq!(fastest.rpm, run.rpm_max);
+    assert_ne!(slowest.bounds, fastest.bounds);
+
+    for (label, revolution) in [("Минимум", slowest), ("Максимум", fastest)] {
+        let link = format!("{label} · {:.3} об/мин", revolution.rpm.as_f64());
+        let (app, output) = render_with_chart(
+            rec.clone(),
+            false,
+            &["Обороты в оценке 1×", &link],
+            |chart| {
+                chart.open_run(
+                    crate::strip::RunPreview {
+                        window:  window.clone(),
+                        channel: Channel::Ch1,
+                    },
+                    duration,
+                );
+            },
+        );
+        assert_shown(&output, &revolution.to_string());
+        assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, Channel::Ch1);
+        assert_eq!(estimate.focused_revolution.as_ref(), Some(&revolution.bounds));
+        assert_eq!(
+            app.chart.locked_cursor_t,
+            Some(revolution.bounds.t_from.midpoint(revolution.bounds.t_to))
+        );
+        let markers: Vec<_> = graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).collect();
+        assert_eq!(markers.len(), 2);
+        assert!(
+            markers
+                .iter()
+                .all(|(rect, [top, _])| rect.x_range().contains(top.x))
+        );
+    }
+}
+
+#[test]
 fn verified_capture_fraction_panel() {
     for (rec, expected) in verified_capture_fraction_cases() {
         let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);

@@ -209,6 +209,12 @@ pub struct Load {
     pub angle_deg: AngleDeg,
 }
 
+impl std::fmt::Display for Load {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} г @ {}°", self.mass_g, self.angle_deg)
+    }
+}
+
 impl Load {
     pub fn parse(mass: &str, angle: &str) -> anyhow::Result<Self> {
         let mass = mass

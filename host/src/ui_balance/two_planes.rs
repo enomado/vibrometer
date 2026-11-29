@@ -586,11 +586,17 @@ impl Report {
         let acquisition = self.setup.acquisition;
         let [trial1, trial2] = &self.measurements.trials;
         let measurements = [&self.measurements.initial, trial1, trial2];
-        for ((label, runs), measured) in CALIBRATION_LABELS
+        let [load1, load2] = self.setup.trials;
+        let trial_loads = [None, Some((1, load1)), Some((2, load2))];
+        for (((label, runs), measured), trial_load) in CALIBRATION_LABELS
             .into_iter()
             .zip(&self.setup.calibration)
             .zip(measurements)
+            .zip(trial_loads)
         {
+            if let Some((plane, load)) = trial_load {
+                writeln!(text, "Пробный груз в плоскости {plane} · {load}").unwrap();
+            }
             for (i, ((run, channel), measurement)) in
                 runs.sources(acquisition).into_iter().zip(measured).enumerate()
             {

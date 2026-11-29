@@ -278,7 +278,7 @@ fn installed_load_lines<const N: usize>(installed: &Installed<N>) -> impl Iterat
         } else {
             loads
                 .iter()
-                .map(|load| format!("{} г @ {}°", load.mass_g, load.angle_deg))
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(" + ")
         };

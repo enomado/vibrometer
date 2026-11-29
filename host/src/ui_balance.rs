@@ -1066,6 +1066,7 @@ impl Report {
             channel,
             &self.initial,
         );
+        writeln!(text, "Пробный груз · {}", self.setup.trial).unwrap();
         write_run_iq_intervals(
             &mut text,
             "Пробный пуск",
@@ -1610,6 +1611,88 @@ mod tests {
             .filter(|line| line.starts_with("Установлено"))
             .collect::<Vec<_>>();
         assert_eq!(rows, expected, "{text}");
+    }
+
+    fn trial_load_and_source_lines(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| {
+                line.starts_with("Пробный груз")
+                    || (line.starts_with("Пробный") && line.contains(".parquet · "))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn copied_trial_loads_one_plane() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = session_rig::write_fixture(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        let copied = ui.copy_balance_result();
+        assert_eq!(
+            trial_load_and_source_lines(&copied),
+            [
+                "Пробный груз · 3.00 г @ 60.0°",
+                "Пробный пуск · 011.parquet · 0.320–0.540 с · ch1",
+            ]
+        );
+    }
+
+    #[test]
+    fn copied_trial_loads_two_planes() {
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch0)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let session = two_plane_rig::session_fixture(dir, acquisition);
+            fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_legacy(LEGACY_TWO_PLANES);
+            ui.scroll("Рассчитать", -200.0);
+            let copied = ui.copy_balance_result();
+            let [trial1_support2, trial2_support2] = match acquisition {
+                Acquisition::Together => {
+                    [
+                        "Пробный 1 · опора 2 · 032.parquet · 0.300–0.560 с · ch1",
+                        "Пробный 2 · опора 2 · 034.parquet · 0.300–0.560 с · ch1",
+                    ]
+                }
+                Acquisition::MoveSensor(_) => {
+                    [
+                        "Пробный 1 · опора 2 · 033.parquet · 0.340–0.560 с · ch0",
+                        "Пробный 2 · опора 2 · 035.parquet · 0.340–0.560 с · ch0",
+                    ]
+                }
+            };
+            assert_eq!(
+                trial_load_and_source_lines(&copied),
+                [
+                    "Пробный груз в плоскости 1 · 3.00 г @ 60.0°",
+                    "Пробный 1 · опора 1 · 032.parquet · 0.300–0.560 с · ch0",
+                    trial1_support2,
+                    "Пробный груз в плоскости 2 · 3.50 г @ 110.0°",
+                    "Пробный 2 · опора 1 · 034.parquet · 0.300–0.560 с · ch0",
+                    trial2_support2,
+                ]
+            );
+        }
     }
 
     fn assert_copied_run_iq_intervals(text: &str, dir: &Path, role: &str, run: &RunRef, channel: Channel) {

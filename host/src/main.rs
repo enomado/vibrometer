@@ -295,7 +295,7 @@ impl ViewedRunEstimate {
     }
 
     fn show_revolutions(&self, ui: &mut egui::Ui, channel_label: &str) -> Option<Selection> {
-        let Ok((_, revolutions)) = &self.result else {
+        let Ok((run, revolutions)) = &self.result else {
             return None;
         };
         egui::CollapsingHeader::new(format!(
@@ -304,6 +304,23 @@ impl ViewedRunEstimate {
         ))
         .id_salt("run_estimate_revolutions")
         .show(ui, |ui| {
+            let mut focused = None;
+            ui.horizontal_wrapped(|ui| {
+                for (label, rpm) in [("Минимум", run.rpm_min), ("Максимум", run.rpm_max)] {
+                    // Диапазон оценки вычислен по этому же списку полных оборотов.
+                    let revolution = revolutions
+                        .iter()
+                        .find(|revolution| revolution.rpm == rpm)
+                        .expect("граница диапазона есть в списке оборотов оценки");
+                    if ui
+                        .link(format!("{label} · {:.3} об/мин", rpm.as_f64()))
+                        .on_hover_text("Показать оборот на графике")
+                        .clicked()
+                    {
+                        focused = Some(revolution.bounds.clone());
+                    }
+                }
+            });
             ui.small("Амплитуда в LSB при PGA 1");
             let row_height = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::both()
@@ -311,7 +328,6 @@ impl ViewedRunEstimate {
                 .max_height(180.0)
                 .show_rows(ui, row_height, revolutions.len(), |ui, rows| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    let mut focused = None;
                     for revolution in &revolutions[rows] {
                         if ui
                             .link(revolution.to_string())
@@ -321,9 +337,8 @@ impl ViewedRunEstimate {
                             focused = Some(revolution.bounds.clone());
                         }
                     }
-                    focused
-                })
-                .inner
+                });
+            focused
         })
         .body_returned
         .flatten()
