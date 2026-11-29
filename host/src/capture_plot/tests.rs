@@ -492,9 +492,17 @@ fn capture_plot_shows_frame_gaps_separately_from_adc_losses() {
 fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
     let mut rec = recording_with_gain_change();
     rec.selection = Some(window_between(BOUNDARY + REV, END - REV));
+    let first_missing = BASE + REV;
+    rec.samples
+        .retain(|sample| ![first_missing, first_missing + 8000].contains(&sample.tick));
     let capture = rec.capture.as_mut().unwrap();
     capture.periods[1].epoch = Some(CaptureEpoch(3));
     capture.journal_coverage = Some(BASE + 1..END - 1);
+    capture.frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    first_missing - 8000,
+        after_tick:     first_missing + 16000,
+    }]);
     let armed = |tick, epoch, sample_rate, pga| {
         CaptureEvent::Transition {
             tick,
@@ -526,16 +534,16 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         epochs,
         [
             format!(
-                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{}",
+                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · принято сэмплов 478",
                 BASE - 5,
                 BOUNDARY - 8000
             ),
             format!(
-                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · без сэмплов в записи",
+                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0",
                 BOUNDARY - 6000
             ),
             format!(
-                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END}",
+                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241",
                 BOUNDARY - 1000
             ),
         ]
@@ -647,7 +655,7 @@ fn capture_plot_shows_recovery_timeline_in_tick_order() {
     assert_shown(&output, "Захват");
     assert_shown(
         &output,
-        &format!("Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · без сэмплов в записи"),
+        &format!("Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · принято сэмплов 0"),
     );
     let view = app.view_data().unwrap();
     let plot = CapturePlot::new(&view, true);

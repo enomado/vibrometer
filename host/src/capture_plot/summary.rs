@@ -11,6 +11,7 @@ use vibro_protocol::{
     CaptureLosses,
     CapturePause,
     CaptureState,
+    Sample,
 };
 use vibro_receiver::recording_file::{
     ReceivedFrameGap,
@@ -35,9 +36,10 @@ struct Period<'a> {
     pga:          u8,
     armed_at:     Option<u64>,
     sample_ticks: Option<&'a RangeInclusive<u64>>,
+    sample_count: usize,
 }
 
-fn periods(capture: &RecordingCapture) -> Vec<Period<'_>> {
+fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<'a>> {
     // Номер эпохи связывает запись о допуске DRDY и настройки пакета.
     // Допуск может предшествовать первому сэмплу или не иметь ни одного сэмпла.
     let mut armed = BTreeMap::new();
@@ -60,21 +62,33 @@ fn periods(capture: &RecordingCapture) -> Vec<Period<'_>> {
                     pga,
                     armed_at: Some(tick),
                     sample_ticks: None,
+                    sample_count: 0,
                 },
             );
         }
     }
+    let sorted = samples.is_sorted_by_key(|sample| sample.tick);
     let mut periods: Vec<_> = capture
         .periods
         .iter()
         .map(|period| {
             let start = period.epoch.and_then(|epoch| armed.remove(&epoch.0));
+            let sample_count = if sorted {
+                let from = samples.partition_point(|sample| sample.tick < *period.ticks.start());
+                samples[from..].partition_point(|sample| sample.tick <= *period.ticks.end())
+            } else {
+                samples
+                    .iter()
+                    .filter(|sample| period.ticks.contains(&sample.tick))
+                    .count()
+            };
             Period {
-                epoch:        period.epoch,
-                sample_rate:  period.sample_rate,
-                pga:          period.pga,
-                armed_at:     start.and_then(|entry| entry.armed_at),
+                epoch: period.epoch,
+                sample_rate: period.sample_rate,
+                pga: period.pga,
+                armed_at: start.and_then(|entry| entry.armed_at),
                 sample_ticks: Some(&period.ticks),
+                sample_count,
             }
         })
         .collect();
@@ -259,7 +273,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
                 }
 
                 ui.label("Периоды захвата");
-                for period in periods(capture) {
+                for period in periods(capture, &view.samples) {
                     let epoch = period
                         .epoch
                         .map_or_else(|| "Эпоха неизвестна".into(), |epoch| format!("Эпоха {}", epoch.0));
@@ -269,9 +283,8 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
                     }
                     if let Some(ticks) = period.sample_ticks {
                         row.push_str(&format!(" · тики сэмплов {}–{}", ticks.start(), ticks.end()));
-                    } else {
-                        row.push_str(" · без сэмплов в записи");
                     }
+                    row.push_str(&format!(" · принято сэмплов {}", period.sample_count));
                     ui.label(row);
                 }
                 if !view.samples.is_empty() {
