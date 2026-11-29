@@ -95,6 +95,10 @@ pub(super) fn write_session(dir: &Path, session: &OnePlaneSession) {
 }
 
 pub(super) fn write_fixture(dir: &Path) -> OnePlaneSession {
+    write_fixture_with_second_load(dir, None)
+}
+
+pub(super) fn write_fixture_with_second_load(dir: &Path, second_load: Option<Mass>) -> OnePlaneSession {
     let bias = Mass {
         grams: 0.08,
         ..UNBALANCE
@@ -103,7 +107,11 @@ pub(super) fn write_fixture(dir: &Path) -> OnePlaneSession {
     write_run(dir, "010.parquet", 2, &[UNBALANCE]);
     write_run(dir, "011.parquet", 8, &[UNBALANCE, TRIAL]);
     write_run(dir, "012.parquet", 4, &[UNBALANCE, first, second, bias]);
-    write_run(dir, "013.parquet", 1, &[UNBALANCE]);
+    let mut second_masses = vec![UNBALANCE];
+    if let Some(installed) = second_load {
+        second_masses.extend([installed, bias]);
+    }
+    write_run(dir, "013.parquet", 1, &second_masses);
 
     let run_ref = |filename: &str, t_from, t_to| {
         RunRef {
@@ -132,7 +140,7 @@ pub(super) fn write_fixture(dir: &Path) -> OnePlaneSession {
                 },
                 Entry {
                     runs:      run_ref("013.parquet", 0.36, 0.58),
-                    installed: [vec![]],
+                    installed: [second_load.map(load).into_iter().collect()],
                 },
             ],
             selected: Some(ControlIndex(0)),

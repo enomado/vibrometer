@@ -273,6 +273,13 @@ impl<R, L> Default for SavedHistory<R, L> {
 }
 
 impl<R, L> SavedHistory<R, L> {
+    pub fn indexed_entries(&self) -> impl Iterator<Item = (ControlIndex, &Entry<R, L>)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (ControlIndex(index), entry))
+    }
+
     pub fn runs(&self) -> impl Iterator<Item = &R> {
         self.entries.iter().map(|entry| &entry.runs)
     }
@@ -404,7 +411,7 @@ impl RunRefs {
     ) -> anyhow::Result<[RunMeasurement; 2]> {
         match (acquisition, &self.second) {
             (Acquisition::Together, None) => {
-                let rec = recording(&self.first)?;
+                let rec = recording(&self.first).context("Опоры 1 и 2")?;
                 self.first
                     .measurement_context(measure_run_pair(&rec, &self.first.window))
             }

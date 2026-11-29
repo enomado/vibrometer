@@ -28,6 +28,7 @@ use vibro_receiver::balancing::session::{
     OnePlaneSession,
     RunRef,
     RunRefs,
+    SavedHistory,
     SessionFile,
     SessionName,
     TwoPlaneCalibration,
@@ -43,6 +44,7 @@ use vibro_receiver::balancing::uncertainty::{
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
     TwoPlaneBalance,
+    TwoPlaneControl,
     TwoPlaneMeasurements,
     balance_1plane,
     relative_rpm_change,
@@ -138,13 +140,19 @@ enum Command {
     ReplayOnePlane {
         /// Имя сеанса из панели балансировки.
         #[arg(value_name = "ИМЯ")]
-        name: String,
+        name:    String,
+        /// Показать все сохранённые контрольные пуски в порядке истории.
+        #[arg(long)]
+        history: bool,
     },
     /// Повторить двухплоскостной расчёт по закреплённым окнам и выбранному контрольному пуску.
     ReplayTwoPlane {
         /// Имя сеанса из панели балансировки.
         #[arg(value_name = "ИМЯ")]
-        name: String,
+        name:    String,
+        /// Показать все сохранённые контрольные пуски в порядке истории.
+        #[arg(long)]
+        history: bool,
     },
 }
 
@@ -365,8 +373,8 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::TwoPlane(args)) => two_plane(&cli.dir, args),
-        Some(Command::ReplayOnePlane { name }) => replay_one_plane(&cli.dir, &name),
-        Some(Command::ReplayTwoPlane { name }) => replay_two_plane(&cli.dir, &name),
+        Some(Command::ReplayOnePlane { name, history }) => replay_one_plane(&cli.dir, &name, history),
+        Some(Command::ReplayTwoPlane { name, history }) => replay_two_plane(&cli.dir, &name, history),
         None => one_plane(&cli.dir, cli.one_plane),
     }
 }
@@ -443,18 +451,43 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         .map(|num| measure(dir, num, channel, rpm_match, " · контрольный пуск", 1))
         .transpose()?;
     let installed = (!args.installed.is_empty()).then_some(args.installed.as_slice());
-    print_one_plane_result(
-        OnePlaneCalibration {
-            initial,
-            with_trial,
-            trial,
-            balance: result,
-        },
-        control.map(|run| (run, installed)),
-    )
+    let calibration = OnePlaneCalibration {
+        initial,
+        with_trial,
+        trial,
+        balance: result,
+    };
+    print_one_plane_calibration(&calibration);
+    if let Some(control) = control {
+        print_one_plane_control(&calibration, &control, installed)?;
+    }
+    Ok(())
 }
 
-fn replay_one_plane(dir: &Path, name: &str) -> anyhow::Result<()> {
+fn replay_controls<'a, R, L>(
+    history: &'a SavedHistory<R, L>,
+    legacy: Option<&'a R>,
+    show_history: bool,
+) -> anyhow::Result<impl Iterator<Item = (String, &'a R, Option<&'a L>)>> {
+    let selected = if show_history {
+        None
+    } else {
+        history.selected_entry()?
+    };
+    let legacy = legacy.filter(|_| !show_history && selected.is_none());
+    let all_entries = show_history.then(|| history.indexed_entries());
+    let saved = all_entries
+        .into_iter()
+        .flatten()
+        .chain(selected)
+        .map(|(index, entry)| {
+            let label = format!("Контрольный пуск {}", index.0 + 1);
+            (label, &entry.runs, Some(&entry.installed))
+        });
+    Ok(saved.chain(legacy.map(|run| (String::from("Контрольный пуск"), run, None))))
+}
+
+fn replay_one_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Result<()> {
     let file = SessionFile::Named(SessionName::parse(name)?);
     let OnePlaneSession {
         setup,
@@ -462,25 +495,23 @@ fn replay_one_plane(dir: &Path, name: &str) -> anyhow::Result<()> {
         history,
     } = file.read(dir, Mode::OnePlane)?;
     check_distinct(setup.runs().chain(history.runs()))?;
-    let selected = history.selected_entry()?;
+    let controls = replay_controls(&history, setup.control.as_ref(), show_history)?;
     let influence = InfluenceCoefficient::from_components(influence)?;
     let measure = |run: &RunRef| run.measure_parquet(dir, setup.channel);
     let calibration = setup.calibrate(Some(influence), measure)?;
 
-    let (control_run, control_label, installed) = match selected {
-        Some((index, entry)) => {
-            let label = format!("Контрольный пуск {}", index.0 + 1);
-            let [loads] = &entry.installed;
-            let installed = installed_weights(loads)
+    let controls = controls
+        .map(|(label, run, loads)| {
+            let installed = loads
+                .map(|[loads]| installed_weights(loads))
+                .transpose()
                 .context("Установленный груз")
                 .with_context(|| label.clone())?;
-            (Some(&entry.runs), label, Some(installed))
-        }
-        None => (setup.control.as_ref(), String::from("Контрольный пуск"), None),
-    };
-    let control = control_run
-        .map(|run| measure(run).with_context(|| control_label.clone()))
-        .transpose()?;
+            let measurement = measure(run).with_context(|| label.clone())?;
+            Ok((label, run, measurement, installed))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
     println!("Одноплоскостной сеанс · {name}");
     println!("Коэффициент влияния сверён по закреплённым окнам");
     println!(
@@ -498,25 +529,25 @@ fn replay_one_plane(dir: &Path, name: &str) -> anyhow::Result<()> {
         &calibration.initial,
         &calibration.with_trial,
     );
-    if let Some((run, measurement)) = control_run.zip(control.as_ref()) {
-        println!(
-            "{control_label} · {} · {measurement}",
-            run.source_label(setup.channel)
-        );
+    if !show_history && let Some((label, run, measurement, _)) = controls.first() {
+        println!("{label} · {} · {measurement}", run.source_label(setup.channel));
     }
-    print_one_plane_result(calibration, control.map(|run| (run, installed.as_deref())))
+    print_one_plane_calibration(&calibration);
+    if show_history && controls.is_empty() {
+        println!("В истории нет сохранённых контрольных пусков");
+    }
+    for (label, run, measurement, installed) in controls {
+        if show_history {
+            println!();
+            println!("{label} · {} · {measurement}", run.source_label(setup.channel));
+        }
+        print_one_plane_control(&calibration, &measurement, installed.as_deref()).with_context(|| label)?;
+    }
+    Ok(())
 }
 
-fn print_one_plane_result(
-    calibration: OnePlaneCalibration,
-    control: Option<(RunMeasurement, Option<&[TrialWeight]>)>,
-) -> anyhow::Result<()> {
-    let OnePlaneCalibration {
-        initial,
-        with_trial,
-        trial,
-        balance: result,
-    } = calibration;
+fn print_one_plane_calibration(calibration: &OnePlaneCalibration) {
+    let result = &calibration.balance;
     println!(
         "Отклик на пробный груз: {:.0} % начальной вибрации — {}",
         result.trial_ratio * 100.0,
@@ -533,37 +564,48 @@ fn print_one_plane_result(
         result.correction
     );
     println!("{}", result.uncertainty);
-    if let Some((control, installed)) = control {
-        let change = relative_rpm_change(initial.rpm, control.rpm);
-        if change.abs() > MAX_BALANCE_RPM_CHANGE {
-            println!(
-                "ВНИМАНИЕ: обороты контрольного пуска отличаются от начальных на {:+.1} %, докоррекция неточна",
-                change * 100.0
-            );
-        }
-        let amplitude = control.vector.amplitude;
-        let initial_amplitude = initial.vector.amplitude;
-        let ratio = if initial_amplitude > 1e-10 {
-            format!(
-                "{:.2} % начальной амплитуды",
-                100.0 * amplitude / initial_amplitude
-            )
-        } else {
-            "начальная амплитуда ≈ 0".into()
-        };
-        println!("Измеренный остаток 1× · {amplitude:.2} LSB при PGA 1 · {ratio}");
-        if let Some(installed) = installed {
-            let expected = result
-                .predict_control(&initial, &with_trial, &control, trial, installed)
-                .context("Прогноз контрольного пуска")?;
-            print_control_prediction(format_args!(""), expected.vector, control.vector, expected.spread);
-        }
-        let comparison = AmplitudeComparison::between(&initial, &control);
-        println!("Изменение 1× · {comparison}");
-        let (trim, uncertainty) = result.trim(&initial, &with_trial, &control, trial)?;
-        println!("Докоррекция · {trim}° (добавить к установленному грузу, угол от метки против вращения)");
-        println!("{uncertainty}");
+}
+
+fn print_one_plane_control(
+    calibration: &OnePlaneCalibration,
+    control: &RunMeasurement,
+    installed: Option<&[TrialWeight]>,
+) -> anyhow::Result<()> {
+    let OnePlaneCalibration {
+        initial,
+        with_trial,
+        trial,
+        balance,
+    } = calibration;
+    let change = relative_rpm_change(initial.rpm, control.rpm);
+    if change.abs() > MAX_BALANCE_RPM_CHANGE {
+        println!(
+            "ВНИМАНИЕ: обороты контрольного пуска отличаются от начальных на {:+.1} %, докоррекция неточна",
+            change * 100.0
+        );
     }
+    let amplitude = control.vector.amplitude;
+    let initial_amplitude = initial.vector.amplitude;
+    let ratio = if initial_amplitude > 1e-10 {
+        format!(
+            "{:.2} % начальной амплитуды",
+            100.0 * amplitude / initial_amplitude
+        )
+    } else {
+        "начальная амплитуда ≈ 0".into()
+    };
+    println!("Измеренный остаток 1× · {amplitude:.2} LSB при PGA 1 · {ratio}");
+    if let Some(installed) = installed {
+        let expected = balance
+            .predict_control(initial, with_trial, control, *trial, installed)
+            .context("Прогноз контрольного пуска")?;
+        print_control_prediction(format_args!(""), expected.vector, control.vector, expected.spread);
+    }
+    let comparison = AmplitudeComparison::between(initial, control);
+    println!("Изменение 1× · {comparison}");
+    let (trim, uncertainty) = balance.trim(initial, with_trial, control, *trial)?;
+    println!("Докоррекция · {trim}° (добавить к установленному грузу, угол от метки против вращения)");
+    println!("{uncertainty}");
     Ok(())
 }
 
@@ -617,10 +659,14 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
     let balance = runs.balance(weights, None)?;
     let installed = [args.installed1.as_slice(), args.installed2.as_slice()];
     let installed = (!installed.iter().all(|loads| loads.is_empty())).then_some(installed);
-    print_two_plane_result(&runs, weights, balance, installed)
+    print_two_plane_calibration(&balance);
+    if let Some(control) = &balance.control {
+        print_two_plane_control(&runs, weights, balance.influence, control, installed)?;
+    }
+    Ok(())
 }
 
-fn replay_two_plane(dir: &Path, name: &str) -> anyhow::Result<()> {
+fn replay_two_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Result<()> {
     let file = SessionFile::Named(SessionName::parse(name)?);
     let TwoPlaneSession {
         setup,
@@ -628,41 +674,36 @@ fn replay_two_plane(dir: &Path, name: &str) -> anyhow::Result<()> {
         history,
     } = file.read(dir, Mode::TwoPlanes)?;
     check_distinct(setup.references().chain(history.runs().flat_map(RunRefs::refs)))?;
-    let selected = history.selected_entry()?;
+    let controls = replay_controls(&history, setup.control.as_ref(), show_history)?;
     let influence = InfluenceMatrix::from_components(influence)?;
     let recording = |run: &RunRef| run.recording_parquet(dir);
     let TwoPlaneCalibration {
         mut measurements,
         weights,
-        mut balance,
+        balance,
     } = setup.calibrate(Some(influence), recording)?;
 
-    let (control_run, control_label, installed) = match selected {
-        Some((index, entry)) => {
-            let label = format!("Контрольный пуск {}", index.0 + 1);
-            let [first, second] = &entry.installed;
-            let installed = (|| -> anyhow::Result<_> {
-                Ok([
-                    installed_weights(first).context("Установленный груз в плоскости 1")?,
-                    installed_weights(second).context("Установленный груз в плоскости 2")?,
-                ])
-            })()
-            .with_context(|| label.clone())?;
-            (Some(&entry.runs), label, Some(installed))
-        }
-        None => (setup.control.as_ref(), String::from("Контрольный пуск"), None),
-    };
-    if let Some(run) = control_run {
-        let control = run
-            .measure(setup.acquisition, recording)
-            .with_context(|| control_label.clone())?;
-        balance.control = Some(
-            measurements
-                .trim(control, weights, influence)
-                .with_context(|| control_label.clone())?,
-        );
-        measurements.control = Some(control);
-    }
+    let controls = controls
+        .map(|(label, run, loads)| {
+            let installed = loads
+                .map(|[first, second]| -> anyhow::Result<_> {
+                    Ok([
+                        installed_weights(first).context("Установленный груз в плоскости 1")?,
+                        installed_weights(second).context("Установленный груз в плоскости 2")?,
+                    ])
+                })
+                .transpose()
+                .with_context(|| label.clone())?;
+            let values = run
+                .measure(setup.acquisition, recording)
+                .with_context(|| label.clone())?;
+            let control = measurements
+                .trim(values, weights, influence)
+                .with_context(|| label.clone())?;
+            Ok((label, run, control, installed))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
     println!("Двухплоскостной сеанс · {name}");
     println!("Четыре коэффициента матрицы влияния сверены по закреплённым окнам");
     let [initial, trial1, trial2] = &setup.calibration;
@@ -674,20 +715,38 @@ fn replay_two_plane(dir: &Path, name: &str) -> anyhow::Result<()> {
         print_saved_two_plane_run(label, run, setup.acquisition, values);
     }
     print_two_plane_trial_responses(&measurements.initial, &measurements.trials);
-    if let Some((run, values)) = control_run.zip(measurements.control) {
-        print_saved_two_plane_run(&control_label, run, setup.acquisition, values);
+    if !show_history && let Some((label, run, control, _)) = controls.first() {
+        print_saved_two_plane_run(label, run, setup.acquisition, control.runs);
+        measurements.control = Some(control.runs);
     }
     if let Some(warning) = measurements.rpm_warning() {
         eprintln!("ВНИМАНИЕ. {warning}");
     }
-    print_two_plane_result(
-        &measurements,
-        weights,
-        balance,
-        installed
-            .as_ref()
-            .map(|loads| loads.each_ref().map(Vec::as_slice)),
-    )
+    print_two_plane_calibration(&balance);
+    if show_history && controls.is_empty() {
+        println!("В истории нет сохранённых контрольных пусков");
+    }
+    for (label, run, control, installed) in controls {
+        if show_history {
+            println!();
+            print_saved_two_plane_run(&label, run, setup.acquisition, control.runs);
+            measurements.control = Some(control.runs);
+            if let Some(warning) = measurements.rpm_warning() {
+                eprintln!("ВНИМАНИЕ · {label} · {warning}");
+            }
+        }
+        print_two_plane_control(
+            &measurements,
+            weights,
+            influence,
+            &control,
+            installed
+                .as_ref()
+                .map(|loads| loads.each_ref().map(Vec::as_slice)),
+        )
+        .with_context(|| label)?;
+    }
+    Ok(())
 }
 
 fn print_saved_two_plane_run(
@@ -724,12 +783,7 @@ fn print_two_plane_trial_responses(initial: &[RunMeasurement; 2], trials: &[[Run
     }
 }
 
-fn print_two_plane_result(
-    runs: &TwoPlaneMeasurements,
-    weights: [TrialWeight; 2],
-    balance: TwoPlaneBalance,
-    installed: Option<[&[TrialWeight]; 2]>,
-) -> anyhow::Result<()> {
+fn print_two_plane_calibration(balance: &TwoPlaneBalance) {
     let diag = balance.diagnostics;
     println!(
         "Обусловленность матрицы κ_F = {:.2} · {}",
@@ -753,34 +807,41 @@ fn print_two_plane_result(
         println!("Корректирующий груз в плоскости {} · {correction}°", i + 1);
         println!("{}", balance.uncertainty[i]);
     }
-    if let Some(control) = balance.control {
-        let prediction = installed
-            .map(|loads| runs.predict_control(&control.runs, weights, balance.influence, loads))
-            .transpose()
-            .context("Прогноз контрольного пуска")?;
-        for (i, ratio) in control.residual_ratios.into_iter().enumerate() {
-            if let Some(ratio) = ratio {
-                println!(
-                    "Остаток на опоре {} · {:.2} % начальной амплитуды",
-                    i + 1,
-                    ratio * 100.0
-                );
-            }
-            if let Some(expected) = prediction {
-                print_control_prediction(
-                    format_args!("опора {} · ", i + 1),
-                    expected[i].vector,
-                    control.runs[i].vector,
-                    expected[i].spread,
-                );
-            }
-            let comparison = AmplitudeComparison::between(&runs.initial[i], &control.runs[i]);
-            println!("Изменение 1× · опора {} · {comparison}", i + 1);
+}
+
+fn print_two_plane_control(
+    runs: &TwoPlaneMeasurements,
+    weights: [TrialWeight; 2],
+    influence: InfluenceMatrix,
+    control: &TwoPlaneControl,
+    installed: Option<[&[TrialWeight]; 2]>,
+) -> anyhow::Result<()> {
+    let prediction = installed
+        .map(|loads| runs.predict_control(&control.runs, weights, influence, loads))
+        .transpose()
+        .context("Прогноз контрольного пуска")?;
+    for (i, ratio) in control.residual_ratios.into_iter().enumerate() {
+        if let Some(ratio) = ratio {
+            println!(
+                "Остаток на опоре {} · {:.2} % начальной амплитуды",
+                i + 1,
+                ratio * 100.0
+            );
         }
-        for (i, trim) in control.trim.into_iter().enumerate() {
-            println!("Докоррекция в плоскости {} · {trim}°", i + 1);
-            println!("{}", control.uncertainty[i]);
+        if let Some(expected) = prediction {
+            print_control_prediction(
+                format_args!("опора {} · ", i + 1),
+                expected[i].vector,
+                control.runs[i].vector,
+                expected[i].spread,
+            );
         }
+        let comparison = AmplitudeComparison::between(&runs.initial[i], &control.runs[i]);
+        println!("Изменение 1× · опора {} · {comparison}", i + 1);
+    }
+    for (i, trim) in control.trim.into_iter().enumerate() {
+        println!("Докоррекция в плоскости {} · {trim}°", i + 1);
+        println!("{}", control.uncertainty[i]);
     }
     Ok(())
 }

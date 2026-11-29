@@ -280,6 +280,105 @@ fn replay_one_plane_session_refuses_replaced_calibration() {
     assert!(error.contains("011.parquet · 0.320–0.540 с"), "{error}");
 }
 
+#[test]
+fn replay_session_history_one_plane_uses_order_and_loads_of_each_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut session = session_rig::write_fixture_with_second_load(
+        dir,
+        Some(Mass {
+            grams:     1.0,
+            angle_deg: 20.0,
+        }),
+    );
+    session.history.entries.swap(0, 1);
+    session.history.selected = Some(ControlIndex(1));
+    session_rig::write_session(dir, &session);
+
+    let stdout = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME, "--history"]));
+    assert_eq!(
+        stdout.matches("Коэффициент влияния сверён").count(),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("Корректирующий груз:").count(), 1, "{stdout}");
+    let runs: Vec<_> = stdout.split("\nКонтрольный пуск ").skip(1).collect();
+    assert_eq!(runs.len(), 2, "{stdout}");
+    assert!(
+        runs[0].starts_with("1 · 013.parquet · 0.360–0.580 с · ch1"),
+        "{stdout}"
+    );
+    assert!(
+        runs[1].starts_with("2 · 012.parquet · 0.340–0.560 с · ch1"),
+        "{stdout}"
+    );
+    for (run, amplitude) in runs.iter().zip([462.0, session_rig::EXPECTED_AMPLITUDE + 12.0]) {
+        let residual = run
+            .lines()
+            .find_map(|line| line.strip_prefix("Измеренный остаток 1× · "))
+            .unwrap()
+            .split_once(" LSB при PGA 1")
+            .unwrap()
+            .0
+            .parse::<f64>()
+            .unwrap();
+        assert!((residual - amplitude).abs() < 0.1, "{run}");
+    }
+    assert_control_prediction(runs[0], "", [450.0, 314.0], [12.0, 0.0], "выше разброса");
+    assert_control_prediction(
+        runs[1],
+        "",
+        [session_rig::EXPECTED_AMPLITUDE, session_rig::EXPECTED_PHASE],
+        [12.0, 0.0],
+        "выше разброса",
+    );
+    assert!(runs[0].contains("Докоррекция · 3.08 г @ 20.0°"), "{stdout}");
+    assert!(
+        runs[1].contains(&format!("Докоррекция · {:.2} г @ 20.0°", session_rig::TRIM)),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn replay_session_history_one_plane_reports_missing_run_after_calibration() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    session_rig::write_fixture(dir);
+    fs::remove_file(dir.join("013.parquet")).unwrap();
+    let replay = || cli(dir, &["replay-one-plane", session_rig::NAME, "--history"]);
+    let output = replay();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(error.contains("Контрольный пуск 2"), "{error}");
+    assert!(error.contains("013.parquet недоступна"), "{error}");
+
+    session_rig::replace_trial(dir);
+    let output = replay();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(error.contains("коэффициент влияния расходится"), "{error}");
+}
+
+#[test]
+fn replay_session_history_one_plane_skips_legacy_control_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut session = session_rig::write_fixture(dir);
+    session.setup.control = Some(session.history.entries[0].runs.clone());
+    session.history = Default::default();
+    session_rig::write_session(dir, &session);
+    fs::remove_file(dir.join("012.parquet")).unwrap();
+
+    let stdout = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME, "--history"]));
+    assert!(stdout.contains("Коэффициент влияния сверён"), "{stdout}");
+    assert!(
+        stdout.contains("В истории нет сохранённых контрольных пусков"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Докоррекция"), "{stdout}");
+}
+
 const TWO_PLANE_SESSION_NAME: &str = "Ротор Б";
 const TWO_PLANE_SESSION_FILE: &str = "balance-2planes-session--Ротор Б.json";
 
@@ -466,6 +565,110 @@ fn replay_two_plane_session_refuses_replaced_cross_response() {
     assert!(error.contains("коэффициент влияния расходится"), "{error}");
     assert!(error.contains("опора 2, плоскость 1"), "{error}");
     assert!(error.contains("032.parquet · 0.300–0.560 с · ch1"), "{error}");
+}
+
+#[test]
+fn replay_session_history_two_plane_uses_each_run_in_both_acquisition_modes() {
+    for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut session = two_plane_session_fixture(dir, acquisition);
+        session.history.entries.swap(0, 1);
+        session.history.selected = Some(ControlIndex(1));
+        write_two_plane_session(dir, &session);
+
+        let stdout = assert_success(cli(
+            dir,
+            &["replay-two-plane", TWO_PLANE_SESSION_NAME, "--history"],
+        ));
+        assert_eq!(
+            stdout
+                .matches("Четыре коэффициента матрицы влияния сверены")
+                .count(),
+            1,
+            "{stdout}"
+        );
+        assert_eq!(stdout.matches("Обусловленность матрицы").count(), 1, "{stdout}");
+        let reports: Vec<_> = stdout.split("\n\nКонтрольный пуск ").skip(1).collect();
+        assert_eq!(reports.len(), 2, "{stdout}");
+        let second_spread_factor = match acquisition {
+            Acquisition::Together => 1.0,
+            Acquisition::MoveSensor(_) => (11.0_f64 / 9.0).sqrt(),
+        };
+        for (i, (report, number, expected, spreads, trim)) in [
+            (
+                reports[0],
+                38,
+                [[45.00, 284.0], [80.92, 210.2]],
+                [39.95, 150.88],
+                [(0.5, 20.0), (0.5, 135.0)],
+            ),
+            (
+                reports[1],
+                36,
+                [[564.41, 311.7], [255.27, 177.2]],
+                [20.87, 125.23],
+                [(4.0, 20.0), (0.5, 135.0)],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let run = i + 1;
+            let sources = match acquisition {
+                Acquisition::Together => [(number, "0.300–0.560 с · ch0"), (number, "0.300–0.560 с · ch1")],
+                Acquisition::MoveSensor(_) => {
+                    [
+                        (number, "0.300–0.560 с · ch1"),
+                        (number + 1, "0.340–0.560 с · ch1"),
+                    ]
+                }
+            };
+            for (i, ((source, window), prediction)) in sources.into_iter().zip(expected).enumerate() {
+                let support = i + 1;
+                let label = format!("{run} · опора {support} · {source:03}.parquet · {window} · 1× ");
+                let residual = report
+                    .lines()
+                    .find_map(|line| line.trim_start_matches("Контрольный пуск ").strip_prefix(&label))
+                    .unwrap_or_else(|| panic!("нет {label:?} в {report}"))
+                    .split_once(" ± ")
+                    .unwrap()
+                    .0
+                    .parse::<f64>()
+                    .unwrap();
+                assert!((residual - prediction[0]).abs() < 0.1, "{report}");
+                let spread = spreads[i] * [1.0, second_spread_factor][i];
+                assert_control_prediction(
+                    report,
+                    &format!("опора {support} · "),
+                    prediction,
+                    [0.0, spread],
+                    "в пределах разброса",
+                );
+            }
+            assert_corrections(report, "Докоррекция", trim);
+        }
+    }
+}
+
+#[test]
+fn replay_session_history_two_plane_reports_missing_run_and_support() {
+    for (acquisition, filename, supports) in [
+        (Acquisition::Together, "038.parquet", "Опоры 1 и 2"),
+        (Acquisition::MoveSensor(Channel::Ch1), "039.parquet", "Опора 2"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        two_plane_session_fixture(dir, acquisition);
+        fs::remove_file(dir.join(filename)).unwrap();
+
+        let output = cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME, "--history"]);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(error.contains("Контрольный пуск 2"), "{error}");
+        assert!(error.contains(supports), "{error}");
+        assert!(error.contains(&format!("{filename} недоступна")), "{error}");
+    }
 }
 
 #[test]
