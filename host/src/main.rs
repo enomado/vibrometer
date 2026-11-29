@@ -190,11 +190,10 @@ fn pll_rpm_in_window(pll: &[PllPoint], start_tick: u64, end_tick: u64) -> Vec<(f
 // ---------------------------------------------------------------------------
 
 struct ViewData {
-    samples:     Vec<Sample>,
-    sample_rate: SampleRateHz,
+    samples:  Vec<Sample>,
     /// PGA при записи/live (для нормализации: raw / pga).
-    pga:         u8,
-    kp_ticks:    Vec<u64>,
+    pga:      u8,
+    kp_ticks: Vec<u64>,
 }
 
 impl ViewData {
@@ -284,11 +283,6 @@ impl VibroApp {
 
         // Загрузить ранее сохранённые записи с диска.
         let loaded = load_all_recordings();
-        let last_idx = if loaded.is_empty() {
-            None
-        } else {
-            Some(loaded.len() - 1)
-        };
         shared.lock().unwrap().recordings = loaded;
 
         // Начальные желаемые настройки ADC — TCP-поток отправит их firmware при коннекте.
@@ -298,10 +292,6 @@ impl VibroApp {
             sh.desired_rate = DATA_RATE_OPTIONS[4];
         }
 
-        let shared_clone = shared.clone();
-        let ctx = cc.egui_ctx.clone();
-        std::thread::spawn(move || tcp_listener_thread(shared_clone, ctx));
-
         // Загрузить SectionState из eframe persistent storage.
         let sections = cc
             .storage
@@ -309,35 +299,35 @@ impl VibroApp {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        // Загрузить комментарии к записям.
-        let rec_comments = load_comments();
+        let app = Self::from_shared(shared.clone(), sections, load_comments());
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || tcp_listener_thread(shared, ctx));
+        app
+    }
 
-        // Инициализировать editing_comment из комментария к последней открытой записи.
-        let n_loaded = shared.lock().unwrap().recordings.len();
-        let editing_comment = last_idx
-            .and_then(|i| {
-                let sh = shared.lock().unwrap();
-                sh.recordings
-                    .get(i)
-                    .map(|r| rec_comments.get(&r.filename).cloned().unwrap_or_default())
-            })
-            .unwrap_or_default();
-
-        // Восстановить selection для последней записи из parquet metadata.
+    fn from_shared(
+        shared: Arc<Mutex<Shared>>,
+        sections: SectionState,
+        rec_comments: std::collections::HashMap<String, String>,
+    ) -> Self {
         let mut chart = StripChart::new(0.0);
-        if let Some(idx) = last_idx {
+        let (n_loaded, editing_comment) = {
             let sh = shared.lock().unwrap();
-            if let Some(r) = sh.recordings.get(idx) {
-                chart.selection = r.selection.clone();
-            }
-        }
+            let editing_comment = if let Some(rec) = sh.recordings.last() {
+                chart.selection = rec.selection.clone();
+                rec_comments.get(&rec.filename).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (sh.recordings.len(), editing_comment)
+        };
 
         Self {
             shared,
             pga_idx: 0,
             data_rate_idx: 4,
             chart,
-            view_recording: last_idx,
+            view_recording: n_loaded.checked_sub(1),
             pll_smoothing: 8.0,
             spline_lambda: 100.0,
             use_spline: false,
@@ -405,14 +395,13 @@ impl VibroApp {
         }
     }
 
-    /// Данные для отображения: сэмплы, sample_rate, kp_ticks.
+    /// Данные для отображения: сэмплы, PGA, kp_ticks.
     /// start_tick/end_tick вычисляются из samples[0].tick / samples.last().tick.
     fn view_data(&self) -> Option<ViewData> {
         let sh = self.shared.lock().unwrap();
         match self.view_recording {
             None => {
-                let sr = sh.sample_rate;
-                if sr.as_f64() < 1.0 {
+                if sh.sample_rate.as_f64() < 1.0 {
                     return None;
                 }
                 let samples = if sh.recording && !sh.rec_buf.is_empty() {
@@ -422,7 +411,6 @@ impl VibroApp {
                 };
                 Some(ViewData {
                     samples,
-                    sample_rate: sr,
                     pga: sh.pga,
                     kp_ticks: sh.kp_ticks.clone(),
                 })
@@ -430,10 +418,9 @@ impl VibroApp {
             Some(idx) => {
                 let rec = sh.recordings.get(idx)?;
                 Some(ViewData {
-                    samples:     rec.samples.clone(),
-                    sample_rate: rec.sample_rate,
-                    pga:         rec.pga,
-                    kp_ticks:    rec.kp_ticks.clone(),
+                    samples:  rec.samples.clone(),
+                    pga:      rec.pga,
+                    kp_ticks: rec.kp_ticks.clone(),
                 })
             }
         }
@@ -955,25 +942,15 @@ impl eframe::App for VibroApp {
             };
 
             let samples = &vd.samples;
-            let sample_rate = vd.sample_rate;
-
-            // Обновляем viewport total.
-            let sr = sample_rate.as_f64().max(1.0);
-            let t_total = samples.len() as f64 / sr;
-            self.chart.set_total(t_total);
-
-            // Во время записи — автоскролл к правому краю.
-            let is_recording = self.shared.lock().unwrap().recording;
-            if is_recording && self.view_recording.is_none() && self.chart.should_auto_follow_x() {
-                self.chart.follow_end();
-            }
+            let start_tick = vd.start_tick();
+            let end_tick = vd.end_tick();
+            let sample_duration = end_tick.saturating_sub(start_tick) as f64 / SYSTIMER_HZ;
+            let follow_recording = self.view_recording.is_none() && self.shared.lock().unwrap().recording;
+            self.chart.set_total(sample_duration, follow_recording);
 
             // --- Подготовка данных для lanes ---
 
             // PLL/spline рассчитаны по всей истории меток. На графике показываем окно сэмплов.
-            let start_tick = vd.start_tick();
-            let end_tick = vd.end_tick();
-            let sample_duration = end_tick.saturating_sub(start_tick) as f64 / SYSTIMER_HZ;
             let steps = tacho_steps(&vd.kp_ticks, start_tick, end_tick);
             let pll_rpm_line = pll_rpm_in_window(&pll_points, start_tick, end_tick);
             let mut pll_aligned_kp = aligned_kp_times(&pll_points, start_tick, SYSTIMER_HZ);

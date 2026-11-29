@@ -221,9 +221,17 @@ impl StripChart {
         }
     }
 
-    /// Обновить t_total (данные растут во время записи).
-    pub(crate) fn set_total(&mut self, t_total: f64) {
+    /// Обновить длительность данных, сохраняя полный вид или ширину окна записи.
+    pub(crate) fn set_total(&mut self, t_total: f64, follow_recording: bool) {
+        let was_fit = self.x_min == 0.0 && self.x_max == self.x_total;
         self.x_total = t_total;
+        if self.auto_follow_x {
+            if follow_recording && self.x_max > self.x_min {
+                self.follow_end();
+            } else if was_fit {
+                self.fit_x();
+            }
+        }
     }
 
     /// Показать весь диапазон по X и сбросить Y viewport'ы (re-fit из данных).
@@ -245,15 +253,11 @@ impl StripChart {
     }
 
     /// Автоскролл к правому краю (для live recording).
-    pub(crate) fn follow_end(&mut self) {
+    fn follow_end(&mut self) {
         let d = self.x_duration();
         self.x_max = self.x_total;
         self.x_min = (self.x_total - d).max(0.0);
         self.auto_follow_x = true;
-    }
-
-    pub(crate) fn should_auto_follow_x(&self) -> bool {
-        self.auto_follow_x
     }
 
     fn x_duration(&self) -> f64 {
@@ -263,7 +267,9 @@ impl StripChart {
     fn zoom_x(&mut self, factor: f64, t_center: f64) {
         let d = self.x_duration();
         // Максимальный zoom-out = 2× от полного диапазона (чтобы не уехать в бесконечность).
-        let new_d = (d / factor).clamp(1e-6, self.x_total * 2.0);
+        // Для окна в один сэмпл длительность данных может быть нулевой.
+        let min_duration = 1e-6;
+        let new_d = (d / factor).clamp(min_duration, (self.x_total * 2.0).max(min_duration));
         let ratio = (t_center - self.x_min) / d;
         self.x_min = t_center - ratio * new_d;
         self.x_max = self.x_min + new_d;
@@ -974,6 +980,82 @@ mod tests {
         chart.pan_x(200.0);
         assert_eq!(chart.x_min, 100.0);
         assert_eq!(chart.x_max, 105.0);
+    }
+
+    #[test]
+    fn fit_all_uses_actual_sample_ticks() {
+        use std::sync::{
+            Arc,
+            Mutex,
+        };
+
+        use eframe::App as _;
+        use vibro_protocol::Sample;
+        use vibro_receiver::recording_file::Recording;
+        use vibro_types::{
+            AdcCount,
+            SampleRateHz,
+        };
+
+        use crate::VibroApp;
+        use crate::recording::Shared;
+
+        let base = u64::from(u32::MAX) + 1;
+        let samples = (0..200)
+            .map(|i| {
+                Sample {
+                    ch0:   AdcCount(0),
+                    ch1:   AdcCount(0),
+                    flags: 0,
+                    tick:  base + i * 8_000 + if i >= 100 { 1_600_000 } else { 0 },
+                }
+            })
+            .collect();
+        let mut shared = Shared::new();
+        shared.recordings.push(Recording {
+            samples,
+            sample_rate: SampleRateHz(2_000),
+            pga: 1,
+            kp_ticks: (0..20).map(|i| base + i * 160_000).collect(),
+            filename: String::new(),
+            selection: None,
+        });
+        let mut app = VibroApp::from_shared(
+            Arc::new(Mutex::new(shared)),
+            Default::default(),
+            Default::default(),
+        );
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut frame),
+        );
+        output.textures_delta.clear();
+
+        app.chart.fit_all();
+        assert_eq!(app.chart.x_min, 0.0);
+        assert_eq!(app.chart.x_max, 0.1995);
+
+        let visible_kp = output
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. }
+                    if stroke.color == Color32::from_rgb(255, 100, 100))
+            })
+            .count();
+        assert_eq!(visible_kp, 20);
+    }
+
+    #[test]
+    fn chart_zoom_handles_zero_sample_duration() {
+        let mut chart = StripChart::new(0.0);
+        chart.zoom_x(2.0, 0.0);
+        assert_eq!(chart.x_max - chart.x_min, 1e-6);
     }
 
     #[test]
