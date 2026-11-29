@@ -407,6 +407,83 @@ mod tests {
     }
 
     #[test]
+    fn parquet_auto_selects_longer_plateau_after_gain_change_and_lost_mark() {
+        let mut rec = recording_with_gain_change();
+        let lost_tick = BOUNDARY - REV;
+        rec.kp_ticks.retain(|&tick| tick != lost_tick);
+        rec.capture.as_mut().unwrap().events = vec![
+            CaptureEvent::Loss(CaptureLoss {
+                kind:       CaptureLossKind::KeyphasorQueue,
+                first_tick: lost_tick,
+                last_tick:  lost_tick,
+                count:      1,
+            }),
+            CaptureEvent::Transition {
+                tick:  BOUNDARY - 1,
+                state: CaptureState::Paused(CapturePause::Reconfiguration),
+            },
+            CaptureEvent::Transition {
+                tick:  BOUNDARY,
+                state: CaptureState::Armed {
+                    epoch:       CaptureEpoch(2),
+                    sample_rate: SampleRateHz(1000),
+                    pga:         8,
+                },
+            },
+        ];
+        let rec = through_parquet(&rec);
+        let (runs, bounds) =
+            measure_recording(&rec, None, RunLimits::default(), [Channel::Ch0, Channel::Ch1]).unwrap();
+        assert_eq!(bounds, window_between(BOUNDARY + REV, END));
+        for (run, amplitude) in runs.into_iter().zip([1200.0, 600.0]) {
+            assert_eq!(run.capture_integrity, CaptureIntegrity::Verified);
+            assert_eq!(run.capture_window, capture_window(BOUNDARY + REV, END));
+            assert_eq!(run.revolutions, 11);
+            assert!((run.vector.amplitude - amplitude).abs() < 0.2, "{run}");
+            assert!((run.vector.phase - 0.6).abs() < 0.001, "{run}");
+            assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01, "{run}");
+        }
+    }
+
+    #[test]
+    fn parquet_auto_restarts_pll_after_loss_within_one_period() {
+        let mut rec = recording_with_gain_change();
+        let lost_tick = BOUNDARY + 2 * REV;
+        rec.kp_ticks.retain(|&tick| tick != lost_tick);
+        let capture = rec.capture.as_mut().unwrap();
+        capture.journal_coverage = Some(BOUNDARY - 4 * REV..END);
+        capture.events.push(CaptureEvent::Loss(CaptureLoss {
+            kind:       CaptureLossKind::KeyphasorQueue,
+            first_tick: lost_tick,
+            last_tick:  lost_tick,
+            count:      1,
+        }));
+        let rec = through_parquet(&rec);
+        let ([run], bounds) = measure_recording(&rec, None, RunLimits::default(), [Channel::Ch0]).unwrap();
+        assert_eq!(bounds, window_between(lost_tick + 2 * REV, END - REV));
+        assert_eq!(run.revolutions, 7);
+        assert!((run.vector.phase - 0.6).abs() < 0.001, "{run}");
+        assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01, "{run}");
+    }
+
+    #[test]
+    fn parquet_auto_rejects_when_coverage_and_sample_gap_leave_only_short_spans() {
+        let mut rec = recording_with_gain_change();
+        let capture = rec.capture.as_mut().unwrap();
+        capture.journal_coverage = Some(BOUNDARY - 4 * REV..END);
+        // Обе половины второго периода по отдельности содержат меньше пяти
+        // полных оборотов. Покрытие журнала отсекает начало первого периода.
+        let dropped = BOUNDARY + 6 * REV;
+        rec.samples.retain(|sample| sample.tick != dropped);
+        let rec = through_parquet(&rec);
+        let limits = RunLimits::default();
+        assert!(matches!(
+            measure_recording(&rec, None, limits, [Channel::Ch0]),
+            Err(RunError::NoSteadyWindow { min_revs: 5, .. })
+        ));
+    }
+
+    #[test]
     fn parquet_run_uses_gain_of_selected_period() {
         let rec = recording_with_gain_change();
         let loaded = through_parquet(&rec);

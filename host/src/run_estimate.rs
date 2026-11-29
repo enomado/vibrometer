@@ -24,6 +24,7 @@ use crate::order_tracking::{
 };
 use crate::recording_file::{
     Recording,
+    RecordingCapture,
     SYSTIMER_HZ,
     Selection,
     keyphasor_ticks,
@@ -36,6 +37,7 @@ use self::capture::{
     CaptureIssue,
     CaptureWindow,
     validate_capture,
+    verified_segments,
 };
 
 pub const MAX_RPM_CV: f64 = 0.01;
@@ -168,32 +170,14 @@ impl std::fmt::Display for RunMeasurement {
     }
 }
 
-fn run_points(samples: &[Sample], ticks: &[u64], pga: u8) -> Result<Vec<OrderPoint>, RunError> {
-    let first = samples.first().ok_or(RunError::EmptyRecording)?;
-    if pga == 0 {
-        return Err(RunError::ZeroPga);
-    }
-    let ticks = keyphasor_ticks(samples, ticks);
-    if ticks.len() < 3 {
-        return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
-    }
-    if !ticks.is_sorted_by(|a, b| a < b) {
-        return Err(RunError::UnorderedKeyphasorMarks);
-    }
-    let pll = run_pll(&ticks, &PllParams::default_16mhz());
-    Ok(order_track(
-        samples,
-        &pll,
-        first.tick,
-        SYSTIMER_HZ,
-        pga,
-        false,
-        false,
-    ))
+fn run_points(samples: &[Sample], ticks: &[u64], start: u64, pga: u8) -> Vec<OrderPoint> {
+    let pll = run_pll(ticks, &PllParams::default_16mhz());
+    order_track(samples, &pll, start, SYSTIMER_HZ, pga, false, false)
 }
 
 /// Проверка охватывает всё выделение, включая неполные обороты на его краях.
-/// При автовыборе сначала проверяется запись целиком.
+/// Без выделения поиск идёт по всем непрерывным участкам с подтверждённым
+/// захватом. В записях без журнала используется прежний поиск по всей записи.
 pub fn measure_recording<const N: usize>(
     rec: &Recording,
     selection: Option<&Selection>,
@@ -223,21 +207,89 @@ pub fn measure_recording<const N: usize>(
         from,
         to,
     };
+    if selection.is_none()
+        && let Some(capture) = &rec.capture
+    {
+        return measure_longest_verified(rec, capture, capture_window, limits, channels);
+    }
     let (pga, integrity) = validate_capture(rec, from, to).map_err(|issue| {
         RunError::Capture {
             window: capture_window,
             issue,
         }
     })?;
-    let points = run_points(&rec.samples, &rec.kp_ticks, pga)?;
+    if pga == 0 {
+        return Err(RunError::ZeroPga);
+    }
+    let ticks = keyphasor_ticks(&rec.samples, &rec.kp_ticks);
+    if ticks.len() < 3 {
+        return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
+    }
+    check_mark_order(&ticks)?;
+    let points = run_points(&rec.samples, &ticks, start, pga);
     let window = match selection {
         Some(selection) => RunWindow::select(&points, selection, limits)?,
-        None => RunWindow::longest_steady(&points, limits)?,
+        None => RunWindow::longest_steady(&points, limits).ok_or_else(|| limits.no_steady_window())?,
     };
     Ok((
         channels.map(|channel| window.measure(channel, integrity, capture_window)),
         window.bounds(),
     ))
+}
+
+fn measure_longest_verified<const N: usize>(
+    rec: &Recording,
+    capture: &RecordingCapture,
+    full_window: CaptureWindow,
+    limits: RunLimits,
+    channels: [Channel; N],
+) -> Result<([RunMeasurement; N], Selection), RunError> {
+    let segments = verified_segments(rec, capture).map_err(|issue| {
+        RunError::Capture {
+            window: full_window,
+            issue,
+        }
+    })?;
+    let ticks = keyphasor_ticks(&rec.samples, &rec.kp_ticks);
+    check_mark_order(&ticks)?;
+    let start = full_window.recording_start_tick;
+    let mut best = None;
+    let mut search_limits = limits;
+    for segment in segments {
+        let first_tick = segment.samples[0].tick;
+        let last_tick = segment.samples.last().unwrap().tick;
+        let from = ticks.partition_point(|&tick| tick < first_tick);
+        let to = ticks.partition_point(|&tick| tick <= last_tick);
+        // Первая метка инициализирует PLL. Между оставшимися метками должно
+        // хватить оборотов, чтобы улучшить уже найденный участок.
+        if segment.pga == 0 || (to - from).saturating_sub(2) < search_limits.min_revs {
+            continue;
+        }
+        // PLL получает метки только этого участка, поэтому пропущенная
+        // метка между участками не растягивает оценку периода следующего.
+        let points = run_points(segment.samples, &ticks[from..to], start, segment.pga);
+        if let Some(window) = RunWindow::longest_steady(&points, search_limits) {
+            search_limits.min_revs = window.speed.n + 1;
+            let bounds = window.bounds();
+            let capture_window = CaptureWindow {
+                recording_start_tick: start,
+                from: start as f64 + bounds.t_from * SYSTIMER_HZ,
+                to: start as f64 + bounds.t_to * SYSTIMER_HZ,
+            };
+            best = Some((
+                channels.map(|channel| window.measure(channel, CaptureIntegrity::Verified, capture_window)),
+                bounds,
+            ));
+        }
+    }
+    best.ok_or_else(|| limits.no_steady_window())
+}
+
+fn check_mark_order(ticks: &[u64]) -> Result<(), RunError> {
+    if !ticks.is_sorted_by(|a, b| a < b) {
+        return Err(RunError::UnorderedKeyphasorMarks);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +310,13 @@ impl Default for RunLimits {
 impl RunLimits {
     pub fn new(max_cv: f64, min_revs: usize) -> Option<Self> {
         (max_cv.is_finite() && max_cv > 0.0 && min_revs >= 2).then_some(Self { max_cv, min_revs })
+    }
+
+    fn no_steady_window(self) -> RunError {
+        RunError::NoSteadyWindow {
+            limit:    self.max_cv,
+            min_revs: self.min_revs,
+        }
     }
 }
 
@@ -322,7 +381,7 @@ impl<'a> RunWindow<'a> {
 
     /// Самый длинный непрерывный участок с допустимым CV. CV может снова
     /// снизиться после превышения порога, поэтому проверяем также длинные окна.
-    fn longest_steady(points: &'a [OrderPoint], limits: RunLimits) -> Result<Self, RunError> {
+    fn longest_steady(points: &'a [OrderPoint], limits: RunLimits) -> Option<Self> {
         let mut best = None;
         let mut min_len = limits.min_revs;
         for segment in points.chunk_by(|a, b| a.t_to == b.t_from) {
@@ -343,10 +402,7 @@ impl<'a> RunWindow<'a> {
                 }
             }
         }
-        best.ok_or(RunError::NoSteadyWindow {
-            limit:    limits.max_cv,
-            min_revs: limits.min_revs,
-        })
+        best
     }
 
     fn bounds(&self) -> Selection {

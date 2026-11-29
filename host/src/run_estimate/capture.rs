@@ -9,9 +9,11 @@ use vibro_protocol::{
     CaptureLossKind,
     CapturePause,
     CaptureState,
+    Sample,
 };
 
 use crate::recording_file::{
+    ReceivedPeriod,
     Recording,
     RecordingCapture,
     SYSTIMER_HZ,
@@ -283,13 +285,7 @@ pub(super) fn validate_capture(
         });
     }
 
-    if period.sample_rate.as_f64() == 0.0 {
-        return Err(CaptureIssue::ZeroSampleRate);
-    }
-    // При регулярном DRDY один пропуск удваивает интервал. Половина
-    // периода оставляет запас на джиттер. По тикам виден разрыв, а его
-    // причину и число потерянных отсчётов берём только из журнала.
-    let max_step = 1.5 * SYSTIMER_HZ / period.sample_rate.as_f64();
+    let max_step = max_sample_step(period).ok_or(CaptureIssue::ZeroSampleRate)?;
     for pair in rec.samples.windows(2) {
         let previous_tick = pair[0].tick;
         let next_tick = pair[1].tick;
@@ -310,6 +306,136 @@ pub(super) fn validate_capture(
         }
     }
     Ok((period.pga, CaptureIntegrity::Verified))
+}
+
+fn max_sample_step(period: &ReceivedPeriod) -> Option<f64> {
+    let rate = period.sample_rate.as_f64();
+    // При регулярном DRDY пропуск удваивает интервал. Половина периода
+    // оставляет запас на джиттер. Причину разрыва берём только из журнала.
+    (rate > 0.0).then(|| 1.5 * SYSTIMER_HZ / rate)
+}
+
+pub(super) struct CaptureSegment<'a> {
+    pub samples: &'a [Sample],
+    pub pga:     u8,
+}
+
+/// Области поиска между границами покрытия, периода и всеми известными
+/// разрывами. Обе границы среза — реально полученные сэмплы.
+pub(super) fn verified_segments<'a>(
+    rec: &'a Recording,
+    capture: &RecordingCapture,
+) -> Result<Vec<CaptureSegment<'a>>, CaptureIssue> {
+    let Some(coverage) = &capture.journal_coverage else {
+        return Ok(Vec::new());
+    };
+    if let Some(pair) = rec.samples.windows(2).find(|w| w[0].tick >= w[1].tick) {
+        return Err(CaptureIssue::UnorderedSamples {
+            previous_tick: pair[0].tick,
+            next_tick:     pair[1].tick,
+        });
+    }
+    let last_tick = rec.samples.last().unwrap().tick;
+    let search_end = if capture.ended_by_disconnect {
+        last_tick
+    } else {
+        last_tick.saturating_add(1)
+    };
+    let bounds = coverage.start.max(rec.samples[0].tick)..coverage.end.min(search_end);
+    let journal_spans = journal_spans(capture, bounds);
+
+    let mut periods: Vec<_> = capture
+        .periods
+        .iter()
+        .filter(|period| !period.ticks.is_empty())
+        .collect();
+    periods.sort_by_key(|period| *period.ticks.start());
+    let mut previous_end = 0;
+    let mut segments = Vec::new();
+    for (i, period) in periods.iter().enumerate() {
+        // Даже при пересечении периодов проверено лишь то, что покрыто
+        // ровно одним периодом (включая границы).
+        let end = period.ticks.end().saturating_add(1);
+        let from = (*period.ticks.start()).max(previous_end);
+        let to = periods
+            .get(i + 1)
+            .map_or(end, |next| end.min(*next.ticks.start()));
+        previous_end = previous_end.max(end);
+        let Some(max_step) = max_sample_step(period) else {
+            continue;
+        };
+        let first_span = journal_spans.partition_point(|span| span.end <= from);
+        for span in journal_spans[first_span..]
+            .iter()
+            .take_while(|span| span.start < to)
+        {
+            let from = span.start.max(from);
+            let to = span.end.min(to);
+            if from >= to {
+                continue;
+            }
+            let start = rec.samples.partition_point(|sample| sample.tick < from);
+            let end = rec.samples.partition_point(|sample| sample.tick < to);
+            for samples in rec.samples[start..end].chunk_by(|a, b| (b.tick - a.tick) as f64 <= max_step) {
+                segments.push(CaptureSegment {
+                    samples,
+                    pga: period.pga,
+                });
+            }
+        }
+    }
+    Ok(segments)
+}
+
+fn journal_spans(capture: &RecordingCapture, bounds: Range<u64>) -> Vec<Range<u64>> {
+    let mut cuts = Vec::new();
+    let mut transitions = Vec::new();
+    for &event in &capture.events {
+        match event {
+            CaptureEvent::Transition { tick, state } => transitions.push((tick, Some(state))),
+            CaptureEvent::Loss(loss) => cuts.push(loss.first_tick..loss.last_tick.saturating_add(1)),
+            CaptureEvent::JournalGap(gap) => {
+                let end = gap.last_tick.saturating_add(1);
+                cuts.push(gap.first_tick..end);
+                if gap.omitted_transitions > 0 {
+                    transitions.push((end, None));
+                }
+            }
+        }
+    }
+    // После пропуска переходов состояние могло смениться. На следующем
+    // тике период сэмплов уже можно использовать, если нет новой паузы.
+    transitions.sort_by_key(|&(tick, state)| (tick, state.is_some()));
+    let mut paused_since = None;
+    for (tick, state) in transitions {
+        if let Some(start) = paused_since.take() {
+            cuts.push(start..tick);
+        }
+        match state {
+            Some(CaptureState::Paused(_)) => paused_since = Some(tick),
+            Some(CaptureState::Armed { .. }) => cuts.push(tick..tick),
+            None => {}
+        }
+    }
+    if let Some(start) = paused_since {
+        cuts.push(start..bounds.end);
+    }
+
+    // Пустой диапазон разрезает шкалу в точке перехода, сохраняя сам
+    // тик начала новой эпохи. Непустые диапазоны исключаются целиком.
+    cuts.sort_unstable_by_key(|cut| cut.start);
+    let mut spans = Vec::new();
+    let mut from = bounds.start;
+    for cut in cuts.into_iter().take_while(|cut| cut.start < bounds.end) {
+        if cut.start > from {
+            spans.push(from..cut.start);
+        }
+        from = from.max(cut.end);
+    }
+    if from < bounds.end {
+        spans.push(from..bounds.end);
+    }
+    spans
 }
 
 fn intersects(first: u64, last: u64, from: f64, to: f64) -> bool {
@@ -348,4 +474,36 @@ fn check_events(capture: &RecordingCapture, from: f64, to: f64) -> Result<(), Ca
         return Err(CaptureIssue::Transition { tick, state });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_gap_with_omitted_transitions_ends_previous_pause_after_its_last_tick() {
+        let mut capture = RecordingCapture {
+            periods: Vec::new(),
+            events: vec![CaptureEvent::Transition {
+                tick:  20,
+                state: CaptureState::Paused(CapturePause::Retry),
+            }],
+            journal_coverage: Some(10..90),
+            ended_by_disconnect: false,
+        };
+        for omitted in [0, 1] {
+            capture.events.truncate(1);
+            capture.events.push(CaptureEvent::JournalGap(CaptureJournalGap {
+                first_tick: 30,
+                last_tick: 40,
+                omitted_transitions: omitted,
+                losses: Default::default(),
+            }));
+            let mut expected = vec![10..20];
+            if omitted > 0 {
+                expected.push(41..90);
+            }
+            assert_eq!(journal_spans(&capture, 10..90), expected);
+        }
+    }
 }
