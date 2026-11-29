@@ -702,7 +702,7 @@ impl BalancePanel {
                         ui.label(run.label());
                         run.chart_links(ui, channels, chart_run);
                     });
-                    control.show_residual(ui, report.initial.vector.amplitude);
+                    control.show_residual(ui, &report.initial);
                     show_iq_warning(ui, "Контрольный пуск", &control.run);
                     show_rpm_warning(ui, "Контрольный пуск", Some(report.initial.rpm), control.run.rpm);
                 },
@@ -939,7 +939,7 @@ impl Report {
         ui.small("Снимите пробный груз и установите корректирующий перед контрольным пуском.");
         if let Some(control) = &self.control {
             ui.strong("Черновик контрольного пуска");
-            control.show_residual(ui, self.initial.vector.amplitude);
+            control.show_residual(ui, &self.initial);
             control.show_trim(ui);
         }
         ui.collapsing("Векторы пусков 1×", |ui| {
@@ -968,8 +968,8 @@ impl ControlResult {
         }
     }
 
-    fn show_residual(&self, ui: &mut egui::Ui, initial_amplitude: f64) {
-        show_residual_comparison(ui, None, self.run.vector, self.expected, initial_amplitude);
+    fn show_residual(&self, ui: &mut egui::Ui, initial: &RunMeasurement) {
+        show_residual_comparison(ui, None, initial, &self.run, self.expected);
         if self.expected.is_none() {
             ui.small(PREDICTION_HINT);
         }
@@ -1219,6 +1219,40 @@ mod tests {
             "{text}"
         );
         assert_eq!(shown_verdict, verdict, "{role}");
+    }
+
+    fn assert_amplitude_comparison(
+        output: &egui::FullOutput,
+        prefix: &str,
+        verdict: &str,
+        expected: [[f64; 2]; 2],
+        warning: egui::Color32,
+    ) {
+        let (shape, text) = text_shapes(output)
+            .find_map(|shape| {
+                shape
+                    .galley
+                    .job
+                    .text
+                    .strip_prefix(prefix)
+                    .map(|text| (shape, text))
+            })
+            .unwrap_or_else(|| panic!("нет строки {prefix}"));
+        let (shown_verdict, intervals) = text.split_once(" · ").unwrap();
+        assert_eq!(shown_verdict, verdict, "{prefix}");
+        let intervals = intervals.strip_suffix(" LSB при PGA 1").unwrap();
+        let (initial, control) = intervals.split_once(" → ").unwrap();
+        for (shown, expected) in [initial, control].into_iter().zip(expected) {
+            let (lo, hi) = shown.split_once('–').unwrap();
+            for (bound, expected) in [lo, hi].into_iter().zip(expected) {
+                assert!((bound.parse::<f64>().unwrap() - expected).abs() < 0.3, "{text}");
+            }
+        }
+        assert_eq!(
+            shape.galley.job.sections[0].format.color == warning,
+            verdict != "снижение различимо",
+            "{text}"
+        );
     }
 
     fn assert_run_on_chart(ui: &mut Harness, run: &RunRef, channel: Channel, expected: RunMeasurement) {
@@ -1691,6 +1725,81 @@ mod tests {
         ui.click("Снять", 1);
         let output = ui.frame(Vec::new());
         assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Пробный · отклик 1×")));
+    }
+
+    #[test]
+    fn one_plane_compares_control_amplitude_intervals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::new();
+        let rig = Rig {
+            gain:       200.0,
+            sensor_deg: 0.0,
+            lag_deg:    0.0,
+        };
+        let initial = Mass {
+            grams:     4.0,
+            angle_deg: 0.0,
+        };
+        for (number, grams, angle_deg, scatter, pga) in [
+            (10, 0.0, 0.0, 140.0, 8),
+            (11, 1.5, 90.0, 0.0, 8),
+            (12, 3.875, 180.0, 100.0, 4),
+            (13, 0.5, 180.0, 140.0, 4),
+            (14, 1.0, 0.0, 40.0, 4),
+        ] {
+            let name = format!("{number:03}.parquet");
+            let loads = [initial, Mass { grams, angle_deg }];
+            let rec = super::rig::recording(pga, &name, 5, |psi| {
+                [rig.displacement(&loads, psi) + iq_perturbation(psi, scatter), 0.0]
+            });
+            let path = dir.path().join(name);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+
+        let window = Selection {
+            t_from: 0.30,
+            t_to:   0.56,
+        };
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        for index in 0..2 {
+            ui.view_run(index, Some(window.clone()));
+            ui.click("Назначить", index);
+        }
+        ui.fill("Масса", "1,5");
+        ui.fill("Угол", "90");
+
+        // Два возмущённых оборота из 12 дают выборочное СКО A·√(2/11).
+        // При 700 LSB средние отстоят дальше каждого радиуса, но ближе их суммы.
+        let factor = (2.0_f64 / 11.0).sqrt();
+        let initial = [800.0 - 140.0 * factor, 800.0 + 140.0 * factor];
+        let growth = [1000.0 - 40.0 * factor, 1000.0 + 40.0 * factor];
+        let warning = ui.ctx.global_style().visuals.warn_fg_color;
+        let prefix = "Изменение 1× · ";
+        for (index, interval, verdict) in [
+            (2, [0.0, 25.0 + 100.0 * factor], "снижение различимо"),
+            (
+                3,
+                [700.0 - 140.0 * factor, 700.0 + 140.0 * factor],
+                "интервалы перекрываются",
+            ),
+            (4, growth, "рост различим"),
+        ] {
+            ui.view_run(index, Some(window.clone()));
+            ui.click("Назначить", 2);
+            ui.click("Рассчитать", 0);
+            let output = ui.frame(Vec::new());
+            assert_amplitude_comparison(&output, prefix, verdict, [initial, interval], warning);
+            assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
+        }
+
+        ui.fill("Масса", "1");
+        ui.fill("Угол", "0");
+        ui.click("Добавить контрольный пуск", 0);
+        let output = ui.frame(Vec::new());
+        assert_amplitude_comparison(&output, prefix, "рост различим", [initial, growth], warning);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[1000.0]);
     }
 
     #[test]
@@ -2404,6 +2513,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn two_planes_compare_control_amplitude_intervals_per_support() {
+        let rig = TwoPlaneRig::new();
+        let scatter = [[40.0, 60.0], [0.0; 2], [0.0; 2], [30.0, 1000.0]];
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ui = two_plane_panel(dir.path(), &rig, moved_sensor, scatter);
+            let controls = if moved_sensor { 6..8 } else { 3..4 };
+            for index in controls {
+                let selection = ui.app.shared.lock().unwrap().recordings[index].selection.clone();
+                ui.view_run(index, selection);
+                ui.click("Назначить", index);
+            }
+            if moved_sensor {
+                ui.scroll_down("Контрольный · опора 2");
+            }
+            ui.click("Рассчитать", 0);
+            let output = ui.scroll_down("Рассчитать");
+            let warning = ui.ctx.global_style().visuals.warn_fg_color;
+
+            // Модули сумм откликов грузов по геометрии стенда. На второй опоре
+            // широкий разброс контрольного пуска достаёт до начальной амплитуды.
+            let first_factor = (2.0_f64 / 11.0).sqrt();
+            let second_factor = if moved_sensor {
+                (2.0_f64 / 9.0).sqrt()
+            } else {
+                first_factor
+            };
+            assert_amplitude_comparison(
+                &output,
+                "Изменение 1× · опора 1 · ",
+                "снижение различимо",
+                [
+                    [434.63 - 40.0 * first_factor, 434.63 + 40.0 * first_factor],
+                    [45.0 - 30.0 * first_factor, 45.0 + 30.0 * first_factor],
+                ],
+                warning,
+            );
+            assert_amplitude_comparison(
+                &output,
+                "Изменение 1× · опора 2 · ",
+                "интервалы перекрываются",
+                [
+                    [465.52 - 60.0 * second_factor, 465.52 + 60.0 * second_factor],
+                    [0.0, 80.92 + 1000.0 * second_factor],
+                ],
+                warning,
+            );
+        }
+    }
+
     fn two_plane_iq_spreads(ui: &Harness, moved_sensor: bool) -> [[f64; 2]; 4] {
         let shared = ui.app.shared.lock().unwrap();
         let spreads = std::array::from_fn(|i| {
@@ -2717,7 +2877,7 @@ mod tests {
         ui.click("Две плоскости", 0);
         ui.open_session(name);
         ui.scroll_down("Рассчитать");
-        let output = ui.scroll_down("Контрольный пуск 1");
+        let output = ui.scroll("Контрольный пуск 1", -600.0);
         // Амплитуды из геометрии стенда для оставшихся 0,5/0,5 г и 0,2/0,1 г.
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0, 23.23]);
         assert_shown_amplitudes(&output, "Остаток · опора 2 · ", &[80.92, 20.38]);

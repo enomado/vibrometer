@@ -9,6 +9,7 @@ use serde::{
 };
 use vibro_analysis::balance::influence::TrialWeight;
 use vibro_analysis::math::complex::VibroVector;
+use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::{
     Load,
@@ -279,10 +280,12 @@ pub(super) struct ResidualPrediction {
 pub(super) fn show_residual_comparison(
     ui: &mut egui::Ui,
     support: Option<usize>,
-    measured: VibroVector,
+    initial: &RunMeasurement,
+    control: &RunMeasurement,
     expected: Option<ResidualPrediction>,
-    initial_amplitude: f64,
 ) {
+    let initial_amplitude = initial.vector.amplitude;
+    let measured = control.vector;
     let text = |amplitude| {
         let ratio = (initial_amplitude > 1e-10).then(|| amplitude / initial_amplitude);
         residual_text(amplitude, ratio)
@@ -320,6 +323,40 @@ pub(super) fn show_residual_comparison(
         ui.label(comparison)
             .on_hover_text("Модуль разности векторов 1× и оценка её разброса по IQ отдельных оборотов.");
     }
+    show_amplitude_comparison(ui, &support, initial, control);
+}
+
+fn show_amplitude_comparison(
+    ui: &mut egui::Ui,
+    support: &str,
+    initial: &RunMeasurement,
+    control: &RunMeasurement,
+) {
+    // Модули точек диска вокруг среднего IQ лежат в интервале A ± радиус,
+    // с нижней границей в нуле, если диск накрывает начало координат.
+    let interval = |run: &RunMeasurement| {
+        let amplitude = run.vector.amplitude;
+        ((amplitude - run.iq_std).max(0.0), amplitude + run.iq_std)
+    };
+    let (initial_lo, initial_hi) = interval(initial);
+    let (control_lo, control_hi) = interval(control);
+    let decreased = control_hi < initial_lo;
+    let verdict = if decreased {
+        "снижение различимо"
+    } else if initial_hi < control_lo {
+        "рост различим"
+    } else {
+        "интервалы перекрываются"
+    };
+    let mut label = egui::RichText::new(format!(
+        "Изменение 1× · {support}{verdict} · {initial_lo:.2}–{initial_hi:.2} → {control_lo:.2}–{control_hi:.2} LSB при PGA 1"
+    ));
+    if !decreased {
+        label = label.color(ui.visuals().warn_fg_color);
+    }
+    ui.label(label).on_hover_text(
+        "Интервалы амплитуды начального и контрольного пусков построены по радиусам разброса IQ отдельных оборотов. Изменение различимо, если интервалы лежат строго друг за другом.",
+    );
 }
 
 pub(super) fn new_session(ui: &mut egui::Ui) -> bool {

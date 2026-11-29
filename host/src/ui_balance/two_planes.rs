@@ -677,7 +677,7 @@ impl ControlResult {
             .zip(expected)
             .enumerate()
         {
-            show_residual_comparison(ui, Some(i + 1), run.vector, expected, initial.vector.amplitude);
+            show_residual_comparison(ui, Some(i + 1), &initial, &run, expected);
         }
         if self.expected.is_none() {
             ui.small(PREDICTION_HINT);
