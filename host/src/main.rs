@@ -28,6 +28,7 @@ use vibro_protocol::{
     Command,
     Sample,
 };
+use vibro_receiver::balancing::measure_run;
 use vibro_receiver::order_tracking::{
     Channel,
     OrderPoint,
@@ -42,7 +43,6 @@ use vibro_receiver::recording_file::{
 use vibro_receiver::run_estimate::{
     RunError,
     RunMeasurement,
-    measure_window,
 };
 use vibro_types::SampleRateHz;
 
@@ -585,9 +585,8 @@ impl eframe::App for VibroApp {
                 t_to: (vd.end_tick() - vd.start_tick()) as f64 / SYSTIMER_HZ,
             });
             if self.run_estimate.as_ref().is_none_or(|prev| prev.recording != idx || prev.window != window) {
-                let result = measure_window(
-                    &vd.samples, ticks.as_deref().unwrap(), vd.pga, &window, [Channel::Ch0],
-                ).map(|[run]| run);
+                let rec = self.shared.lock().unwrap().recordings[idx].clone();
+                let result = measure_run(&rec, &window, Channel::Ch0);
                 self.run_estimate = Some(ViewedRunEstimate { recording: idx, window, result });
             }
             if let (Some(_), Ok(run)) = (&self.chart.selection, &self.run_estimate.as_ref().unwrap().result) {

@@ -23,9 +23,18 @@ use crate::order_tracking::{
     order_track,
 };
 use crate::recording_file::{
+    Recording,
     SYSTIMER_HZ,
     Selection,
     keyphasor_ticks,
+};
+
+pub mod capture;
+
+use self::capture::{
+    CaptureIntegrity,
+    CaptureIssue,
+    validate_capture,
 };
 
 pub const MAX_RPM_CV: f64 = 0.01;
@@ -38,6 +47,7 @@ pub enum RunError {
     TooFewKeyphasorMarks { found: usize },
     UnorderedKeyphasorMarks,
     InvalidWindow,
+    Capture(CaptureIssue),
     NoFullRevolutionInWindow { window: Selection },
     TooFewRevolutions { found: usize, required: usize },
     DiscontinuousWindow,
@@ -53,6 +63,7 @@ impl std::fmt::Display for RunError {
             Self::TooFewKeyphasorMarks { found } => write!(f, "{found} меток оборота, нужно хотя бы 3"),
             Self::UnorderedKeyphasorMarks => write!(f, "метки оборота идут не по возрастанию времени"),
             Self::InvalidWindow => write!(f, "неверные границы окна"),
+            Self::Capture(issue) => issue.fmt(f),
             Self::NoFullRevolutionInWindow { window } => {
                 write!(
                     f,
@@ -88,18 +99,19 @@ impl std::error::Error for RunError {
 
 #[derive(Debug, Clone, Copy)]
 pub struct RunMeasurement {
-    pub vector:        VibroVector,
-    pub revolutions:   usize,
-    pub rpm:           Rpm,
+    pub vector:            VibroVector,
+    pub capture_integrity: CaptureIntegrity,
+    pub revolutions:       usize,
+    pub rpm:               Rpm,
     /// Отношение СКО сглаженных RPM к среднему.
-    pub rpm_cv:        f64,
+    pub rpm_cv:            f64,
     /// Разброс амплитуд отдельных оборотов, LSB при PGA 1.
-    pub amplitude_std: f64,
+    pub amplitude_std:     f64,
     /// СКО кратчайших угловых отклонений от кругового среднего.
     /// При нулевом сигнале или неопределённом круговом среднем фазы нет.
-    pub phase_std:     Option<AngleRad>,
+    pub phase_std:         Option<AngleRad>,
     /// СКО расстояния от IQ-вектора оборота до среднего IQ-вектора, LSB при PGA 1.
-    pub iq_std:        f64,
+    pub iq_std:            f64,
 }
 
 impl std::fmt::Display for RunMeasurement {
@@ -129,7 +141,7 @@ impl std::fmt::Display for RunMeasurement {
     }
 }
 
-pub fn run_points(samples: &[Sample], ticks: &[u64], pga: u8) -> Result<Vec<OrderPoint>, RunError> {
+fn run_points(samples: &[Sample], ticks: &[u64], pga: u8) -> Result<Vec<OrderPoint>, RunError> {
     let first = samples.first().ok_or(RunError::EmptyRecording)?;
     if pga == 0 {
         return Err(RunError::ZeroPga);
@@ -153,16 +165,42 @@ pub fn run_points(samples: &[Sample], ticks: &[u64], pga: u8) -> Result<Vec<Orde
     ))
 }
 
-pub fn measure_window<const N: usize>(
-    samples: &[Sample],
-    ticks: &[u64],
-    pga: u8,
-    window: &Selection,
+/// Проверка охватывает всё выделение, включая неполные обороты на его краях.
+/// При автовыборе сначала проверяется запись целиком.
+pub fn measure_recording<const N: usize>(
+    rec: &Recording,
+    selection: Option<&Selection>,
+    limits: RunLimits,
     channels: [Channel; N],
-) -> Result<[RunMeasurement; N], RunError> {
-    let points = run_points(samples, ticks, pga)?;
-    let window = RunWindow::select(&points, window, RunLimits::default())?;
-    Ok(channels.map(|channel| window.measure(channel)))
+) -> Result<([RunMeasurement; N], Selection), RunError> {
+    let start = rec.samples.first().ok_or(RunError::EmptyRecording)?.tick;
+    let last = rec.samples.last().unwrap().tick;
+    let (from, to) = match selection {
+        Some(window) => {
+            if !window.t_from.is_finite() || !window.t_to.is_finite() || window.t_from > window.t_to {
+                return Err(RunError::InvalidWindow);
+            }
+            let from = (start as f64 + window.t_from * SYSTIMER_HZ).max(start as f64);
+            let to = (start as f64 + window.t_to * SYSTIMER_HZ).min(last as f64);
+            if from > to {
+                return Err(RunError::NoFullRevolutionInWindow {
+                    window: window.clone(),
+                });
+            }
+            (from, to)
+        }
+        None => (start as f64, last as f64),
+    };
+    let (pga, integrity) = validate_capture(rec, from, to).map_err(RunError::Capture)?;
+    let points = run_points(&rec.samples, &rec.kp_ticks, pga)?;
+    let window = match selection {
+        Some(selection) => RunWindow::select(&points, selection, limits)?,
+        None => RunWindow::longest_steady(&points, limits)?,
+    };
+    Ok((
+        channels.map(|channel| window.measure(channel, integrity)),
+        window.bounds(),
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -207,16 +245,13 @@ impl Moments {
 }
 
 /// Качество скорости проверено один раз для всех каналов окна.
-pub struct RunWindow<'a> {
+struct RunWindow<'a> {
     points: &'a [OrderPoint],
     speed:  Moments,
 }
 
 impl<'a> RunWindow<'a> {
-    pub fn select(points: &'a [OrderPoint], window: &Selection, limits: RunLimits) -> Result<Self, RunError> {
-        if !window.t_from.is_finite() || !window.t_to.is_finite() || window.t_from > window.t_to {
-            return Err(RunError::InvalidWindow);
-        }
+    fn select(points: &'a [OrderPoint], window: &Selection, limits: RunLimits) -> Result<Self, RunError> {
         let from = points.partition_point(|p| p.t_from < window.t_from);
         let to = points.partition_point(|p| p.t_to <= window.t_to);
         let points = &points[from..to.max(from)];
@@ -250,7 +285,7 @@ impl<'a> RunWindow<'a> {
 
     /// Самый длинный непрерывный участок с допустимым CV. CV может снова
     /// снизиться после превышения порога, поэтому проверяем также длинные окна.
-    pub fn longest_steady(points: &'a [OrderPoint], limits: RunLimits) -> Result<Self, RunError> {
+    fn longest_steady(points: &'a [OrderPoint], limits: RunLimits) -> Result<Self, RunError> {
         let mut best = None;
         let mut min_len = limits.min_revs;
         for segment in points.chunk_by(|a, b| a.t_to == b.t_from) {
@@ -277,14 +312,14 @@ impl<'a> RunWindow<'a> {
         })
     }
 
-    pub fn bounds(&self) -> Selection {
+    fn bounds(&self) -> Selection {
         Selection {
             t_from: self.points[0].t_from,
             t_to:   self.points.last().unwrap().t_to,
         }
     }
 
-    pub fn measure(&self, channel: Channel) -> RunMeasurement {
+    fn measure(&self, channel: Channel, capture_integrity: CaptureIntegrity) -> RunMeasurement {
         let n = self.points.len();
         let vectors = || self.points.iter().map(|p| p.vv_1x(channel));
         let mean = vectors().map(|v| v.to_complex()).reduce(|a, b| a + b).unwrap() / n as f64;
@@ -314,6 +349,7 @@ impl<'a> RunWindow<'a> {
         let dof = (n - 1) as f64;
         RunMeasurement {
             vector: VibroVector::from_complex(mean),
+            capture_integrity,
             revolutions: n,
             rpm: Rpm::new(self.speed.mean),
             rpm_cv: self.speed.cv(),
@@ -326,7 +362,10 @@ impl<'a> RunWindow<'a> {
 
 #[cfg(test)]
 mod tests {
-    use vibro_types::AdcCount;
+    use vibro_types::{
+        AdcCount,
+        SampleRateHz,
+    };
 
     use super::*;
 
@@ -372,16 +411,24 @@ mod tests {
             t_to:   t(30),
         };
         let limits = RunLimits::default();
-        let points = run_points(&samples, &ticks, pga).unwrap();
+        let rec = Recording {
+            samples,
+            kp_ticks: ticks,
+            pga,
+            sample_rate: SampleRateHz(8000),
+            capture: None,
+            filename: String::new(),
+            selection: None,
+        };
         assert!(matches!(
-            RunWindow::select(&points, &ramp, limits),
+            measure_recording(&rec, Some(&ramp), limits, [Channel::Ch0]),
             Err(RunError::UnsteadySpeed { .. })
         ));
         let plateau = Selection {
             t_from: t(55),
             t_to:   t(125),
         };
-        let [run] = measure_window(&samples, &ticks, pga, &plateau, [Channel::Ch0]).unwrap();
+        let ([run], _) = measure_recording(&rec, Some(&plateau), limits, [Channel::Ch0]).unwrap();
         assert!((run.rpm.as_f64() - 3000.0).abs() < 0.5, "{run}");
         assert!(run.rpm_cv < 0.001, "{run}");
         assert!((run.vector.amplitude - 999.4).abs() < 3.0, "{run}");
@@ -390,12 +437,13 @@ mod tests {
         let phase_std = run.phase_std.unwrap().to_degrees().as_f64();
         assert!((phase_std - 2.0).abs() < 0.3, "{run}");
 
-        let auto = RunWindow::longest_steady(&points, limits).unwrap();
-        assert!(auto.bounds().t_from > t(20));
-        assert!(auto.measure(Channel::Ch0).revolutions >= 90);
-        assert!(auto.measure(Channel::Ch1).phase_std.is_none());
-        let [same] = measure_window(&samples, &ticks, pga, &auto.bounds(), [Channel::Ch0]).unwrap();
-        assert_eq!(same.vector, auto.measure(Channel::Ch0).vector);
-        assert_eq!(same.revolutions, auto.measure(Channel::Ch0).revolutions);
+        let ([auto_ch0, auto_ch1], bounds) =
+            measure_recording(&rec, None, limits, [Channel::Ch0, Channel::Ch1]).unwrap();
+        assert!(bounds.t_from > t(20));
+        assert!(auto_ch0.revolutions >= 90);
+        assert!(auto_ch1.phase_std.is_none());
+        let ([same], _) = measure_recording(&rec, Some(&bounds), limits, [Channel::Ch0]).unwrap();
+        assert_eq!(same.vector, auto_ch0.vector);
+        assert_eq!(same.revolutions, auto_ch0.revolutions);
     }
 }

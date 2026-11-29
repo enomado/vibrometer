@@ -15,8 +15,7 @@ use vibro_receiver::run_estimate::{
     MIN_REVOLUTIONS,
     RunLimits,
     RunMeasurement,
-    RunWindow,
-    run_points,
+    measure_recording,
 };
 use vibro_types::SampleRateHz;
 
@@ -47,12 +46,8 @@ struct Cli {
 
 fn analyze(path: &Path, limits: RunLimits) -> anyhow::Result<(RunMeasurement, Selection)> {
     let rec = try_load_recording(path, Some(SampleRateHz(7500)))?;
-    let points = run_points(&rec.samples, &rec.kp_ticks, rec.pga)?;
-    let window = match &rec.selection {
-        Some(selection) => RunWindow::select(&points, selection, limits)?,
-        None => RunWindow::longest_steady(&points, limits)?,
-    };
-    Ok((window.measure(Channel::Ch0), window.bounds()))
+    let ([run], bounds) = measure_recording(&rec, rec.selection.as_ref(), limits, [Channel::Ch0])?;
+    Ok((run, bounds))
 }
 
 // --------------------------------------------------------------------------- //
