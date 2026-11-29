@@ -29,6 +29,7 @@ use vibro_protocol::{
     Command,
     Sample,
 };
+use vibro_receiver::balancing::uncertainty::RunIqIntervals;
 use vibro_receiver::capture_summary::CaptureSummary;
 use vibro_receiver::order_tracking::{
     Channel,
@@ -273,6 +274,26 @@ struct ViewedRunEstimate {
 }
 
 impl ViewedRunEstimate {
+    fn show_summary(&self, ui: &mut egui::Ui) {
+        match &self.result {
+            Ok((run, _)) => {
+                ui.label(run.to_string())
+                    .on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+                ui.label(RunIqIntervals::from_measurement(run).to_string());
+                if let Some(warning) = run.iq_warning() {
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                }
+                if let Some(warning) = run.saturation_warning() {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {warning}"));
+                }
+                ui.label(run.capture_report());
+            }
+            Err(err) => {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {err}"));
+            }
+        }
+    }
+
     fn show_revolutions(&self, ui: &mut egui::Ui, channel_label: &str) -> Option<Selection> {
         let Ok((_, revolutions)) = &self.result else {
             return None;
@@ -1121,24 +1142,7 @@ impl eframe::App for VibroApp {
                         }
                         if let Some(estimate) = self.run_estimate.as_ref()
                             .filter(|estimate| Some(estimate.recording) == self.view_recording) {
-                            match &estimate.result {
-                                Ok((run, _)) => {
-                                    ui.label(run.to_string()).on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
-                                    if let Some(warning) = run.iq_warning() {
-                                        ui.colored_label(ui.visuals().warn_fg_color, warning);
-                                    }
-                                    if let Some(warning) = run.saturation_warning() {
-                                        ui.colored_label(
-                                            ui.visuals().warn_fg_color,
-                                            format!("Оценка 1× · {warning}"),
-                                        );
-                                    }
-                                    ui.label(run.capture_report());
-                                }
-                                Err(err) => {
-                                    ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {err}"));
-                                }
-                            }
+                            estimate.show_summary(ui);
                         }
                         if let Some(ct) = self.chart.active_cursor_t() {
                             let suffix = if self.chart.locked_cursor_t.is_some() { " [locked]" } else { "" };

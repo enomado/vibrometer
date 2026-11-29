@@ -15,6 +15,7 @@ use clap::{
     Parser,
     ValueEnum,
 };
+use vibro_receiver::balancing::uncertainty::RunIqIntervals;
 use vibro_receiver::capture_summary::CaptureSummary;
 use vibro_receiver::order_tracking::Channel;
 #[cfg(test)]
@@ -179,8 +180,9 @@ impl fmt::Display for AnalysisRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} · полные обороты {:.3}–{:.3} с · {}",
+            "{} · {} · полные обороты {:.3}–{:.3} с · {}",
             self.run,
+            RunIqIntervals::from_measurement(&self.run),
             self.bounds.t_from,
             self.bounds.t_to,
             self.run.capture_report()
@@ -439,6 +441,41 @@ mod tests {
         run,
         steady_rig,
     };
+
+    #[test]
+    fn run_iq_intervals_reports_the_selected_window_and_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_run_iq_intervals();
+        write_parquet(&dir.path().join(&rec.filename), &rec);
+
+        for (channel, intervals) in ["ch0", "ch1"].into_iter().zip(steady_rig::RUN_IQ_INTERVAL_LABELS) {
+            for flags in [&[][..], &["--list-revolutions"][..]] {
+                let cli = Cli::try_parse_from(
+                    [
+                        "analyze-phase",
+                        "1",
+                        "--dir",
+                        dir.path().to_str().unwrap(),
+                        "--channel",
+                        channel,
+                    ]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+                )
+                .unwrap();
+                let mut output = Vec::new();
+                assert_eq!(run(cli, &mut output).unwrap(), ExitCode::SUCCESS);
+                let output = String::from_utf8(output).unwrap();
+                let estimate = output
+                    .lines()
+                    .find(|line| line.contains("полные обороты"))
+                    .unwrap();
+                assert!(estimate.contains(intervals), "{estimate}");
+                assert!(estimate.contains("3000.0 об/мин · 10 обор."), "{estimate}");
+                assert!(estimate.contains("полные обороты 0.020–0.220 с"), "{estimate}");
+            }
+        }
+    }
 
     #[test]
     fn lists_both_verified_windows_and_marks_the_automatic_choice() {

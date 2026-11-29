@@ -59,6 +59,42 @@ pub(super) fn recording_with_two_channel_plateaus() -> Recording {
     rec
 }
 
+// Границы рассчитаны по гармонике квантованных отсчётов и выборочному
+// разбросу десяти оборотов на первом плато.
+#[allow(dead_code)] // Сценарий используется приёмником и analyze_phase.
+pub(super) const RUN_IQ_INTERVAL_LABELS: [&str; 2] = [
+    "Интервалы 1× по диску IQ · 883.80–1516.25 LSB при PGA 1 · 350.0° ± 15.3°",
+    "Интервалы 1× по диску IQ · 0.00–1254.07 LSB при PGA 1 · фаза не определена",
+];
+
+#[allow(dead_code)] // Сценарий используется приёмником и analyze_phase.
+pub(super) fn recording_with_run_iq_intervals() -> Recording {
+    let mut rec = recording_with_two_plateaus();
+    rec.filename = "001.parquet".into();
+    rec.selection = Some(plateau_windows()[0].clone());
+    rec.pga = 4;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    for sample in &mut rec.samples {
+        let (start, period, amplitudes, phases) = if sample.tick < SLOW_START {
+            let parity = (((sample.tick - BASE) / FAST_REV) % 2) as usize;
+            (
+                BASE,
+                FAST_REV,
+                [[900.0, -800.0], [1500.0, 1200.0]][parity],
+                [350.0, 40.0],
+            )
+        } else {
+            (SLOW_START, SLOW_REV, [700.0, 600.0], [330.0, 65.0])
+        };
+        let theta = TAU * ((sample.tick - start) % period) as f64 / period as f64;
+        [sample.ch0, sample.ch1] = std::array::from_fn(|channel| {
+            let signal = amplitudes[channel] * (theta - f64::to_radians(phases[channel])).cos();
+            AdcCount((f64::from(rec.pga) * signal).round() as i32)
+        });
+    }
+    rec
+}
+
 pub(super) fn recording_with_continuous_plateaus() -> Recording {
     // На коротком плато должно хватить оборотов после перестройки PLL.
     continuous_plateaus(&[(125, FAST_REV, 1200.0, 0.6), (80, SLOW_REV, 700.0, -0.4)])

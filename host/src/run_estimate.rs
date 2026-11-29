@@ -228,6 +228,15 @@ impl std::fmt::Display for RunRevolution {
 }
 
 impl RunMeasurement {
+    pub fn speed_report(&self) -> String {
+        format!(
+            "{:.1} об/мин · {} обор. · CV {:.2} %",
+            self.rpm.as_f64(),
+            self.revolutions,
+            self.rpm_cv * 100.0
+        )
+    }
+
     pub fn capture_report(&self) -> String {
         format!("{} · {}", self.capture_integrity, self.capture_window)
     }
@@ -269,13 +278,7 @@ impl std::fmt::Display for RunMeasurement {
         } else {
             write!(f, "фаза неопределённа")?;
         }
-        write!(
-            f,
-            " · {:.1} об/мин · {} обор. · CV {:.2} %",
-            self.rpm.as_f64(),
-            self.revolutions,
-            self.rpm_cv * 100.0
-        )
+        write!(f, " · {}", self.speed_report())
     }
 }
 

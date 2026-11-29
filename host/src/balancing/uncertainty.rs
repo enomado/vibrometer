@@ -154,6 +154,34 @@ impl fmt::Display for PhaseInterval {
     }
 }
 
+/// Интервалы одного пуска по диску с центром в среднем IQ и радиусом `iq_std`.
+pub struct RunIqIntervals {
+    amplitude: AmplitudeInterval,
+    phase:     PhaseInterval,
+}
+
+impl RunIqIntervals {
+    pub fn from_measurement(run: &RunMeasurement) -> Self {
+        Self {
+            amplitude: AmplitudeInterval::around(run.vector.amplitude, run.iq_std),
+            phase:     PhaseInterval::around(run.vector, run.iq_std),
+        }
+    }
+}
+
+impl fmt::Display for RunIqIntervals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            return write!(f, "IQ {} · {}", self.amplitude, self.phase);
+        }
+        write!(
+            f,
+            "Интервалы 1× по диску IQ · {} LSB при PGA 1 · {}",
+            self.amplitude, self.phase
+        )
+    }
+}
+
 pub struct PhaseComparison {
     before: PhaseInterval,
     after:  PhaseInterval,

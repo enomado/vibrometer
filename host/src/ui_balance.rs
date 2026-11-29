@@ -28,6 +28,7 @@ use vibro_receiver::balancing::session::{
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     CorrectionUncertainty,
+    RunIqIntervals,
     TrialResponse,
 };
 use vibro_receiver::balancing::{
@@ -865,8 +866,13 @@ fn run_row(
 }
 
 fn show_run(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
-    ui.label(format!("{label} · {run}"))
-        .on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+    let intervals = RunIqIntervals::from_measurement(run);
+    ui.label(format!(
+        "{label} · 1× {:.2} LSB · {intervals:#} · {}",
+        run.vector.amplitude,
+        run.speed_report()
+    ))
+    .on_hover_text(format!("{intervals}\nРазброс по оборотам · {run}"));
 }
 
 fn show_iq_warning(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
@@ -1922,6 +1928,45 @@ mod tests {
     }
 
     #[test]
+    fn chart_run_iq_intervals_follow_the_selected_window_and_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_run_iq_intervals();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.app.switch_recording(Some(0));
+        let [ch0, ch1] = steady_rig::RUN_IQ_INTERVAL_LABELS;
+        let assert_interval = |output: &egui::FullOutput, expected| {
+            let intervals = text_shapes(output)
+                .map(|shape| shape.galley.text())
+                .filter(|text| text.starts_with("Интервалы 1× по диску IQ"))
+                .collect::<Vec<_>>();
+            assert_eq!(intervals, [expected]);
+        };
+        assert_interval(&ui.frame(Vec::new()), ch0);
+
+        let [fast, slow] = steady_rig::plateau_windows();
+        for (window, expected) in [
+            (fast, ch1),
+            (
+                slow,
+                "Интервалы 1× по диску IQ · 600.01–600.01 LSB при PGA 1 · 65.0° ± 0.0°",
+            ),
+        ] {
+            ui.app.open_balance_run(ChartRun {
+                filename: rec.filename.clone(),
+                preview:  crate::strip::RunPreview {
+                    window,
+                    channel: Channel::Ch1,
+                },
+            });
+            assert_interval(&ui.frame(Vec::new()), expected);
+        }
+    }
+
+    #[test]
     fn chart_jumps_to_run_revolution_without_changing_the_estimate() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = recording_with_saturated_plateau();
@@ -2450,6 +2495,54 @@ mod tests {
         assert!(contains(&output, "Пуск отклонён"));
         assert!(contains(&output, "смена эпохи или настроек"));
         assert!(!contains(&output, "Корректирующий груз"));
+    }
+
+    #[test]
+    fn assigned_run_iq_intervals_follow_channel_and_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_run_iq_intervals();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        let [fast, slow] = steady_rig::plateau_windows();
+        let assert_intervals = |output: &egui::FullOutput, expected: &[(&str, &str)]| {
+            let intervals = text_shapes(output)
+                .map(|shape| shape.galley.text())
+                .filter(|text| text.contains(" · IQ ") && text.contains(" · 1× "))
+                .collect::<Vec<_>>();
+            assert_eq!(intervals.len(), expected.len(), "{intervals:?}");
+            for (text, &(prefix, interval)) in intervals.into_iter().zip(expected) {
+                assert!(text.starts_with(prefix) && text.contains(interval), "{text}");
+            }
+            assert!(text_shapes(output).any(|shape| shape.galley.text() == "Начальный"));
+            assert!(text_shapes(output).all(|shape| !shape.galley.text().contains("Корректирующий груз")));
+        };
+        let ch0 = "IQ 883.80–1516.25 · 350.0° ± 15.3°";
+        let ch1 = "IQ 0.00–1254.07 · фаза не определена";
+
+        ui.view_run(0, Some(fast.clone()));
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        assert_intervals(&ui.frame(Vec::new()), &[("Готов · 1× 1200.02 LSB", ch0)]);
+        ui.click("ch1", 0);
+        assert_intervals(&ui.frame(Vec::new()), &[("Готов · 1× 199.98 LSB", ch1)]);
+
+        ui.view_run(0, Some(slow));
+        ui.click("Назначить", 0);
+        assert_intervals(
+            &ui.frame(Vec::new()),
+            &[("Готов · 1× 600.01 LSB", "IQ 600.01–600.01 · 65.0° ± 0.0°")],
+        );
+
+        ui.click("Две плоскости", 0);
+        ui.view_run(0, Some(fast));
+        ui.click("Назначить", 0);
+        assert_intervals(
+            &ui.frame(Vec::new()),
+            &[("Опора 1 · ch0 · 1×", ch0), ("Опора 2 · ch1 · 1×", ch1)],
+        );
     }
 
     #[test]
