@@ -212,19 +212,23 @@ pub struct TwoPlaneControl {
 }
 
 impl TwoPlaneMeasurements {
-    pub fn balance(
-        &self,
-        [trial_1, trial_2]: [TrialWeight; 2],
-        saved: Option<InfluenceMatrix>,
-    ) -> Result<TwoPlaneBalance, BalanceError> {
+    pub fn runs(&self, [trial_1, trial_2]: [TrialWeight; 2]) -> TwoPlaneRuns {
         let vectors = |run: [RunMeasurement; 2]| run.map(|m| m.vector);
-        let runs = TwoPlaneRuns {
+        TwoPlaneRuns {
             v0: vectors(self.initial),
             v1: vectors(self.trials[0]),
             v2: vectors(self.trials[1]),
             trial_1,
             trial_2,
-        };
+        }
+    }
+
+    pub fn balance(
+        &self,
+        weights: [TrialWeight; 2],
+        saved: Option<InfluenceMatrix>,
+    ) -> Result<TwoPlaneBalance, BalanceError> {
+        let runs = self.runs(weights);
         let (influence, correction, diagnostics) = match saved {
             Some(matrix) => (matrix, matrix.correction(runs.v0)?, matrix.diagnose(&runs)),
             None => {
@@ -236,7 +240,6 @@ impl TwoPlaneMeasurements {
             }
         };
         let inverse = inverse_magnitudes(influence)?;
-        let weights = [trial_1, trial_2];
         let uncertainty = propagate(correction, weights, inverse, self.initial, self.trials, None);
         let control = self
             .control
@@ -674,7 +677,7 @@ mod tests {
             measure_run(&loaded, &window, Channel::Ch0).unwrap_err(),
             capture_error(CaptureIssue::SampleGap {
                 previous_tick: dropped - 16_000,
-                next_tick:     dropped + 16_000,
+                next_tick: dropped + 16_000,
             }, BOUNDARY, to)
         );
         let after_gap = window_between(dropped + 16_000, to);

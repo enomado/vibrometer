@@ -26,8 +26,11 @@ use vibro_receiver::balancing::{
     TwoPlaneBalance,
     TwoPlaneControl,
     TwoPlaneMeasurements,
+    measure_run,
+    measure_run_pair,
 };
 use vibro_receiver::order_tracking::Channel;
+use vibro_receiver::recording_file::Recording;
 use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::controls::{
@@ -63,6 +66,7 @@ use super::{
     RunSlot,
     RunSource,
     run_row,
+    same_influence,
     show_iq_warning,
     show_rpm_warning,
     show_saturation_warning,
@@ -192,19 +196,26 @@ impl RunRefs {
     fn measure(
         &self,
         acquisition: Acquisition,
-        dir: &Path,
-        shared: &Mutex<Shared>,
+        recording: impl Fn(&RunRef) -> anyhow::Result<Recording>,
     ) -> anyhow::Result<[RunMeasurement; 2]> {
         match (acquisition, &self.second) {
-            (Acquisition::Together, None) => self.first.measure_pair(dir, shared),
+            (Acquisition::Together, None) => {
+                let rec = recording(&self.first)?;
+                self.first
+                    .measurement_context(measure_run_pair(&rec, &self.first.window))
+            }
             (Acquisition::MoveSensor(channel), Some(second)) => {
                 ensure!(
                     self.first.filename != second.filename,
                     "перестановка датчика требует двух разных записей"
                 );
+                let measure = |run: &RunRef| {
+                    let rec = recording(run)?;
+                    run.measurement_context(measure_run(&rec, &run.window, channel))
+                };
                 Ok([
-                    self.first.measure(dir, shared, channel).context("Опора 1")?,
-                    second.measure(dir, shared, channel).context("Опора 2")?,
+                    measure(&self.first).context("Опора 1")?,
+                    measure(second).context("Опора 2")?,
                 ])
             }
             _ => anyhow::bail!("число записей пуска не соответствует способу измерения"),
@@ -265,13 +276,7 @@ impl Setup {
             .flat_map(RunRefs::refs)
     }
 
-    fn evaluate(
-        &self,
-        dir: &Path,
-        shared: &Mutex<Shared>,
-        saved: Option<InfluenceMatrix>,
-        installed: Option<&Installed<2>>,
-    ) -> anyhow::Result<Report> {
+    fn calibrate(&self, source: &RunSource<'_>, saved: Option<InfluenceMatrix>) -> anyhow::Result<Report> {
         let [load1, load2] = self.trials;
         let weights = [
             load1.weight().context("Плоскость 1")?,
@@ -279,8 +284,15 @@ impl Setup {
         ];
 
         let measure = |run: &RunRefs, label: &str| {
-            run.measure(self.acquisition, dir, shared)
-                .with_context(|| format!("{label} пуск"))
+            run.measure(self.acquisition, |run| {
+                // При сверке нужны данные с диска, где Parquet могли заменить под тем же именем.
+                if saved.is_some() {
+                    run.recording_parquet(source.dir)
+                } else {
+                    run.recording(source.dir, source.shared)
+                }
+            })
+            .with_context(|| format!("{label} пуск"))
         };
         let [initial, trial1, trial2] = &self.calibration;
         let measurements = TwoPlaneMeasurements {
@@ -291,25 +303,33 @@ impl Setup {
             ],
             control: None,
         };
-        let balance = measurements.balance(weights, saved)?;
-        let mut report = Report {
+        if let Some(matrix) = saved {
+            let recalculated = measurements.runs(weights).influence_components();
+            for (support, (saved_row, recalculated_row)) in
+                matrix.components().into_iter().zip(recalculated).enumerate()
+            {
+                for (plane, (saved, recalculated)) in saved_row.into_iter().zip(recalculated_row).enumerate()
+                {
+                    let (initial, channel) = initial.sources(self.acquisition)[support];
+                    let (trial, _) = self.calibration[plane + 1].sources(self.acquisition)[support];
+                    ensure!(
+                        same_influence(saved, recalculated),
+                        "Сохранённый коэффициент влияния расходится с расчётом по закреплённым окнам · опора {}, плоскость {} ({}; {})",
+                        support + 1,
+                        plane + 1,
+                        initial.source_label(channel),
+                        trial.source_label(channel),
+                    );
+                }
+            }
+        }
+        Ok(Report {
             setup: self.clone(),
-            balance,
+            balance: measurements.balance(weights, saved)?,
             measurements,
             weights,
             control: None,
-        };
-        let source = RunSource { dir, shared };
-        report.control = self
-            .control
-            .as_ref()
-            .map(|run| {
-                report
-                    .measure_control(run, self.acquisition, &source, installed)
-                    .context("Контрольный пуск")
-            })
-            .transpose()?;
-        Ok(report)
+        })
     }
 }
 
@@ -361,7 +381,11 @@ impl Panel {
                 .references()
                 .chain(self.history.runs().flat_map(RunRefs::refs)),
         )?;
-        let report = setup.evaluate(dir, shared, self.influence, installed)?;
+        let source = RunSource { dir, shared };
+        let mut report = setup
+            .calibrate(&source, self.influence)
+            .inspect_err(|_| self.report = None)?;
+        report.measure_draft(&source, installed)?;
         self.influence = Some(report.balance.influence);
         self.report = Some(report);
         Ok(())
@@ -413,13 +437,15 @@ impl Panel {
         for run in runs() {
             run.check_file(dir)?;
         }
-        let report = (!history.is_empty())
-            .then(|| {
-                check_distinct(runs())?;
-                setup.evaluate(dir, shared, Some(influence), None)
-            })
-            .transpose()?;
+        check_distinct(runs())?;
         let source = RunSource { dir, shared };
+        let mut calibration = setup.calibrate(&source, Some(influence))?;
+        let report = if history.is_empty() {
+            None
+        } else {
+            calibration.measure_draft(&source, None)?;
+            Some(calibration)
+        };
         let history = History::restore(history, |runs, installed| {
             report
                 .as_ref()
@@ -607,6 +633,23 @@ impl Panel {
 }
 
 impl Report {
+    fn measure_draft(
+        &mut self,
+        source: &RunSource<'_>,
+        installed: Option<&Installed<2>>,
+    ) -> anyhow::Result<()> {
+        self.control = self
+            .setup
+            .control
+            .as_ref()
+            .map(|runs| {
+                self.measure_control(runs, self.setup.acquisition, source, installed)
+                    .context("Контрольный пуск")
+            })
+            .transpose()?;
+        Ok(())
+    }
+
     fn predict_residual(&self, loads: [&[TrialWeight]; 2]) -> Result<[VibroVector; 2], BalanceError> {
         self.balance.influence.predict_residual(
             self.measurements.initial.map(|run| run.vector),
@@ -621,7 +664,7 @@ impl Report {
         source: &RunSource<'_>,
         installed: Option<&Installed<2>>,
     ) -> anyhow::Result<ControlResult> {
-        let control = runs.measure(acquisition, source.dir, source.shared)?;
+        let control = runs.measure(acquisition, |run| run.recording(source.dir, source.shared))?;
         let influence = self.balance.influence;
         let measured = self.measurements.trim(control, self.weights, influence)?;
         let expected = installed

@@ -154,9 +154,13 @@ impl RunRef {
     }
 
     fn measure_parquet(&self, dir: &Path, channel: Channel) -> anyhow::Result<RunMeasurement> {
-        self.check_file(dir)?;
-        let rec = try_load_recording(&dir.join(&self.filename), None)?;
+        let rec = self.recording_parquet(dir)?;
         self.measurement_context(measure_run(&rec, &self.window, channel))
+    }
+
+    fn recording_parquet(&self, dir: &Path) -> anyhow::Result<Recording> {
+        self.check_file(dir)?;
+        Ok(try_load_recording(&dir.join(&self.filename), None)?)
     }
 
     fn measure_pair(&self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<[RunMeasurement; 2]> {
@@ -437,7 +441,7 @@ impl Setup {
                 let recalculated = InfluenceCoefficient::from_trial(initial.vector, with_trial.vector, trial)
                     .context("Не удалось пересчитать сохранённый коэффициент влияния")?;
                 ensure!(
-                    same_influence(influence, recalculated),
+                    same_influence(influence.components(), recalculated.components()),
                     "Сохранённый коэффициент влияния расходится с расчётом по закреплённым окнам ({}; {})",
                     self.initial.label(),
                     self.with_trial.label(),
@@ -457,12 +461,11 @@ impl Setup {
     }
 }
 
-fn same_influence(saved: InfluenceCoefficient, recalculated: InfluenceCoefficient) -> bool {
-    let [re, im] = saved.components();
-    let [calc_re, calc_im] = recalculated.components();
+fn same_influence([re, im]: [f64; 2], [calc_re, calc_im]: [f64; 2]) -> bool {
     // Допуск на округление JSON и вычислений. Общий масштаб сохраняет чувствительность к фазе.
     let scale = re.abs().max(im.abs()).max(calc_re.abs()).max(calc_im.abs());
-    (re / scale - calc_re / scale).hypot(im / scale - calc_im / scale) <= 1e-9
+    [re, im] == [calc_re, calc_im]
+        || (re / scale - calc_re / scale).hypot(im / scale - calc_im / scale) <= 1e-9
 }
 
 pub(crate) struct BalancePanel {
@@ -1308,6 +1311,7 @@ mod tests {
     use eframe::App as _;
     use vibro_analysis::balance::influence::TrialQuality;
     use vibro_analysis::math::complex::VibroVector;
+    use vibro_receiver::balancing::TwoPlaneMeasurements;
     use vibro_receiver::recording_file::{
         load_recording,
         write_parquet,
@@ -3654,12 +3658,25 @@ mod tests {
     fn two_plane_polar_compares_selected_control_with_each_support_prediction() {
         let vectors = [
             [(600.0, 0.5), (350.0, -1.0)],
-            [(700.0, 1.4), (280.0, 1.3)],
-            [(540.0, -0.4), (570.0, -2.5)],
             [(1200.0, -0.8), (220.0, 0.3)],
             [(160.0, 2.2), (1700.0, 2.7)],
         ]
         .map(|pair| pair.map(|(amplitude, phase)| VibroVector::new(amplitude, phase)));
+        let [initial, first, second] = vectors;
+        let coefficients = [[(150.0, 20.0), (85.0, -15.0)], [(55.0, -30.0), (130.0, 40.0)]];
+        let weights = TRIALS.map(|load| TrialWeight::new(load.grams, load.angle_deg.to_radians()));
+        let trial = |plane: usize| {
+            let load = weights[plane].to_complex();
+            std::array::from_fn(|support| {
+                let (re, im) = coefficients[support][plane];
+                vector_with_response(
+                    initial[support],
+                    load.re * re - load.im * im,
+                    load.re * im + load.im * re,
+                )
+            })
+        };
+        let vectors = [initial, trial(0), trial(1), first, second];
         let signal = |vector: VibroVector, psi: f64| vector.amplitude * (psi - vector.phase).cos();
         let [initial_first, initial_second] = vectors[0];
         // Суммы вкладов от обеих плоскостей по действительной и мнимой осям.
@@ -3677,28 +3694,39 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let dir = dir.path();
             let mut shared = Shared::new();
+            let mut measurements = Vec::new();
             let [initial, trial1, trial2, first, second] = vectors
                 .into_iter()
                 .zip([30, 32, 34, 38, 36])
                 .map(|([first, second], number)| {
                     let mut save = |rec: Recording, t_from| {
+                        let window = Selection { t_from, t_to: 0.56 };
                         let path = dir.join(&rec.filename);
                         write_parquet(&path, &rec);
                         shared.recordings.push(load_recording(&path, None));
-                        RunRef::capture(&rec, Some(&Selection { t_from, t_to: 0.56 })).unwrap()
+                        (RunRef::capture(&rec, Some(&window)).unwrap(), rec)
                     };
-                    let rec = phase_aligned_recording(8, &format!("{number:03}.parquet"), 5, |psi| {
+                    let rec = phase_aligned_recording(64, &format!("{number:03}.parquet"), 5, |psi| {
                         [
                             signal(first, psi),
                             if moved_sensor { 0.0 } else { signal(second, psi) },
                         ]
                     });
-                    let first = save(rec, 0.30);
-                    let second = moved_sensor.then(|| {
+                    let (first, rec) = save(rec, 0.30);
+                    let (second, measured) = if moved_sensor {
                         let name = format!("{:03}.parquet", number + 1);
-                        let rec = phase_aligned_recording(4, &name, 16, |psi| [signal(second, psi), 0.0]);
-                        save(rec, 0.34)
-                    });
+                        let second_rec =
+                            phase_aligned_recording(32, &name, 16, |psi| [signal(second, psi), 0.0]);
+                        let (second, second_rec) = save(second_rec, 0.34);
+                        let measured = [
+                            measure_run(&rec, &first.window, Channel::Ch0).unwrap(),
+                            measure_run(&second_rec, &second.window, Channel::Ch0).unwrap(),
+                        ];
+                        (Some(second), measured)
+                    } else {
+                        (None, measure_run_pair(&rec, &first.window).unwrap())
+                    };
+                    measurements.push(measured);
                     serde_json::json!({ "first": first, "second": second })
                 })
                 .collect::<Vec<_>>()
@@ -3715,7 +3743,11 @@ mod tests {
                     "calibration": [initial, trial1, trial2],
                     "trials": [{ "mass_g": 3.0, "angle_deg": 60.0 }, { "mass_g": 3.5, "angle_deg": 110.0 }],
                 },
-                "influence": [[[150.0, 20.0], [85.0, -15.0]], [[55.0, -30.0], [130.0, 40.0]]],
+                "influence": TwoPlaneMeasurements {
+                    initial: measurements[0],
+                    trials: [measurements[1], measurements[2]],
+                    control: None,
+                }.runs(weights).influence_components(),
                 "history": {
                     "entries": [
                         { "runs": first, "installed": [
@@ -3809,6 +3841,96 @@ mod tests {
             ui.frame(vec![egui::Event::Text(value.into())]);
         }
         ui.click("Рассчитать", 0);
+    }
+
+    #[test]
+    fn refuses_saved_matrix_when_cross_response_phase_changes_on_disk() {
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let mut ui = two_plane_panel(dir, &TwoPlaneRig::new(), moved_sensor, [[0.0; 2]; 4]);
+            let calibration_count = if moved_sensor { 6 } else { 3 };
+            let shared = ui.app.shared.clone();
+            let recordings = shared.lock().unwrap().recordings.clone();
+            for (i, rec) in recordings.iter().enumerate().skip(calibration_count) {
+                ui.view_run(i, rec.selection.clone());
+                ui.click("Назначить", i);
+            }
+            ui.click("Рассчитать", 0);
+            let name = "Ротор";
+            ui.name_session("Имя сеанса", name);
+            ui.click("Сохранить сеанс", 0);
+            let json = fs::read(dir.join(format!("balance-2planes-session--{name}.json"))).unwrap();
+            let session: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert!(session.get("history").is_none());
+            assert!(session["setup"]["control"].is_object());
+            let session_path = dir.join(LEGACY_TWO_PLANES);
+            fs::write(&session_path, &json).unwrap();
+
+            for rec in &mut shared.lock().unwrap().recordings[..calibration_count] {
+                // Одного оборота в новом выделении недостаточно для калибровки.
+                rec.selection = Some(Selection {
+                    t_from: 0.42,
+                    t_to:   0.44,
+                });
+                let path = dir.join(&rec.filename);
+                write_parquet(&path, rec);
+                assert_eq!(load_recording(&path, None).selection, rec.selection);
+            }
+            let open = || {
+                let mut ui = Harness::new(dir, shared.clone());
+                ui.click("Балансировка", 0);
+                ui.click("Две плоскости", 0);
+                ui.open_legacy(LEGACY_TWO_PLANES);
+                ui
+            };
+            let mut ui = open();
+            assert!(matches!(&ui.app.balance.two_planes.status, Some(Ok(_))));
+            ui.click("Рассчитать", 0);
+            ui.scroll_down("Рассчитать");
+            assert_copied_two_plane_trim(&ui.copy_balance_result(), [0.5, 0.5]);
+
+            let (initial, trial, mismatch) = if moved_sensor {
+                (&recordings[1], &recordings[3], "опора 2, плоскость 1")
+            } else {
+                (&recordings[0], &recordings[2], "опора 1, плоскость 2")
+            };
+            let trial_path = dir.join(&trial.filename);
+            let mut replacement = load_recording(&trial_path, None);
+            // Меняем знак только у вклада груза на одной опоре, сохраняя модуль отклика.
+            for (measured, baseline) in replacement.samples.iter_mut().zip(&initial.samples) {
+                measured.ch0.0 = 2 * baseline.ch0.0 - measured.ch0.0;
+            }
+            let vector = |rec: &Recording| {
+                measure_run(rec, trial.selection.as_ref().unwrap(), Channel::Ch0)
+                    .unwrap()
+                    .vector
+            };
+            let baseline = vector(initial);
+            let old_response = (vector(trial) - baseline).to_complex();
+            let new_response = (vector(&replacement) - baseline).to_complex();
+            assert!((old_response + new_response).norm() < 1e-9 * old_response.norm());
+            write_parquet(&trial_path, &replacement);
+
+            ui.click("Рассчитать", 0);
+            let assert_mismatch = |ui: &Harness| {
+                assert!(
+                    matches!(
+                        &ui.app.balance.two_planes.status,
+                        Some(Err(error)) if error.contains("коэффициент влияния расходится")
+                            && error.contains(mismatch) && error.contains(&trial.filename)
+                    ),
+                    "{:?}",
+                    ui.app.balance.two_planes.status
+                );
+            };
+            assert_mismatch(&ui);
+            assert!(
+                text_shapes(&ui.frame(Vec::new())).all(|shape| shape.galley.text() != COPY_RESULT_LABEL)
+            );
+            assert_mismatch(&open());
+            assert_eq!(fs::read(session_path).unwrap(), json);
+        }
     }
 
     #[test]
@@ -4137,16 +4259,10 @@ mod tests {
         session["influence"] = serde_json::to_value(matrix).unwrap();
         fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
         ui.open_legacy(LEGACY_TWO_PLANES);
-        for (mass, angle) in [("3,5", "20"), ("2", "135")] {
-            ui.fill("Масса", mass);
-            ui.fill("Угол", angle);
-        }
-        ui.click("Рассчитать", 0);
-        let output = ui.scroll_down("Рассчитать");
-        // Удвоенная сохранённая матрица даёт отклик как от грузов 7 г и 4 г.
-        assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 1 · ", &[348.49]);
-        assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 2 · ", &[305.71]);
-        assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.25, 135.0);
+        assert!(matches!(
+            &ui.app.balance.two_planes.status,
+            Some(Err(error)) if error.contains("опора 1, плоскость 1")
+        ));
     }
 
     #[test]

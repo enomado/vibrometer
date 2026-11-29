@@ -225,6 +225,13 @@ pub struct TwoPlaneRuns {
     pub trial_2: TrialWeight,
 }
 
+impl TwoPlaneRuns {
+    /// [Опора][плоскость][Re, Im] до проверки обратимости матрицы.
+    pub fn influence_components(&self) -> [[[f64; 2]; 2]; 2] {
+        trial_matrix(self).data.map(|row| row.map(|c| [c.re, c.im]))
+    }
+}
+
 /// Двухплоскостная балансировка.
 ///
 /// Вычисляет матрицу 2x2 коэффициентов влияния из трёх пусков,
