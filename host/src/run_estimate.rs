@@ -368,7 +368,7 @@ pub fn measure_recording<const N: usize>(
     }
     check_mark_order(&ticks)?;
     let points = if let (Some(selection), Some(capture)) = (selection, &rec.capture) {
-        let segments = verified_segments(rec, capture).map_err(|issue| {
+        let segments = verified_segments(&rec.samples, capture).map_err(|issue| {
             RunError::Capture {
                 window: capture_window,
                 issue,
@@ -441,7 +441,7 @@ fn visit_verified_run_points(
     mut min_revs: usize,
     mut visit: impl FnMut(&[OrderPoint], &mut usize),
 ) -> Result<(), RunError> {
-    let segments = verified_segments(rec, capture).map_err(|issue| {
+    let segments = verified_segments(&rec.samples, capture).map_err(|issue| {
         RunError::Capture {
             window: full_window,
             issue,
@@ -951,7 +951,7 @@ mod tests {
     fn rpm_matched_search_finds_shorter_plateau_within_one_verified_segment() {
         let rec = steady_rig::recording_with_continuous_plateaus();
         assert_eq!(
-            verified_segments(&rec, rec.capture.as_ref().unwrap())
+            verified_segments(&rec.samples, rec.capture.as_ref().unwrap())
                 .unwrap()
                 .len(),
             1
@@ -994,7 +994,7 @@ mod tests {
         assert_eq!(capture.periods.len(), 1);
         assert!(capture.events.is_empty());
         assert_eq!(capture.frame_gaps.as_deref(), Some([].as_slice()));
-        assert_eq!(verified_segments(&rec, capture).unwrap().len(), 1);
+        assert_eq!(verified_segments(&rec.samples, capture).unwrap().len(), 1);
 
         let limits = RunLimits::default().with_reference_rpm(Rpm::new(3000.0));
         let windows = find_steady_windows(&rec, limits).unwrap();

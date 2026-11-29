@@ -87,6 +87,9 @@ impl fmt::Display for AnalysisRow {
         if self.kind == WindowKind::AutoCandidate {
             write!(f, " · кандидат автовыбора")?;
         }
+        if let Some(warning) = self.run.saturation_warning() {
+            write!(f, " · {warning}")?;
+        }
         Ok(())
     }
 }
@@ -293,6 +296,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             [first_text, second_text]
         );
+    }
+
+    #[test]
+    fn reports_saturation_in_the_measured_and_listed_plateau() {
+        const WARNING: &str = "Насыщение ADS1256 · число предельных отсчётов 2";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001.parquet");
+        let mut rec = steady_rig::recording_with_two_plateaus();
+        let [fast, slow] = steady_rig::plateau_windows();
+        let first = rec
+            .samples
+            .partition_point(|sample| sample.tick < rec.kp_ticks[2]);
+        rec.samples[first].ch0 = AdcCount(8_388_607);
+        rec.samples[first + 1].ch0 = AdcCount(-8_388_608);
+        write_parquet(&path, &rec);
+
+        let limits = RunLimits::default();
+        let windows = analyze(&path, limits, true).unwrap();
+        let [first, second] = windows.as_slice() else {
+            panic!("ожидались два плато, найдено {}", windows.len());
+        };
+        assert_eq!(first.bounds, fast);
+        assert!(first.to_string().ends_with(WARNING));
+        assert_eq!(second.bounds, slow);
+        assert!(!second.to_string().contains("Насыщение ADS1256"));
+
+        let automatic = analyze(&path, limits, false).unwrap();
+        assert_eq!(automatic[0].bounds, fast);
+        assert!(automatic[0].to_string().ends_with(WARNING));
+
+        rec.selection = Some(slow.clone());
+        write_parquet(&path, &rec);
+        let selected = analyze(&path, limits, false).unwrap();
+        assert_eq!(selected[0].bounds, slow);
+        assert!(!selected[0].to_string().contains("Насыщение ADS1256"));
+        let windows = analyze(&path, limits, true).unwrap();
+        assert_eq!(windows[0].to_string(), first.to_string());
+        assert_eq!(windows[1].to_string(), second.to_string());
     }
 
     #[test]

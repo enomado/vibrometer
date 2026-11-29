@@ -1,5 +1,6 @@
 use std::fmt;
 use std::ops::Range;
+use std::time::Duration;
 
 use vibro_protocol::{
     CaptureEvent,
@@ -363,25 +364,26 @@ impl CaptureSegment<'_> {
 /// Области поиска между границами покрытия, периода и всеми известными
 /// разрывами. Обе границы среза — реально полученные сэмплы.
 pub(super) fn verified_segments<'a>(
-    rec: &'a Recording,
+    samples: &'a [Sample],
     capture: &RecordingCapture,
 ) -> Result<Vec<CaptureSegment<'a>>, CaptureIssue> {
-    let Some(coverage) = &capture.journal_coverage else {
+    let (Some(first), Some(last), Some(coverage)) =
+        (samples.first(), samples.last(), &capture.journal_coverage)
+    else {
         return Ok(Vec::new());
     };
-    if let Some(pair) = rec.samples.windows(2).find(|w| w[0].tick >= w[1].tick) {
+    if let Some(pair) = samples.windows(2).find(|w| w[0].tick >= w[1].tick) {
         return Err(CaptureIssue::UnorderedSamples {
             previous_tick: pair[0].tick,
             next_tick:     pair[1].tick,
         });
     }
-    let last_tick = rec.samples.last().unwrap().tick;
     let search_end = if capture.ended_by_disconnect {
-        last_tick
+        last.tick
     } else {
-        last_tick.saturating_add(1)
+        last.tick.saturating_add(1)
     };
-    let bounds = coverage.start.max(rec.samples[0].tick)..coverage.end.min(search_end);
+    let bounds = coverage.start.max(first.tick)..coverage.end.min(search_end);
     let cuts = capture_cuts(capture, bounds.end);
     let continuous_spans = journal_spans(&cuts, bounds);
 
@@ -397,9 +399,9 @@ pub(super) fn verified_segments<'a>(
         {
             let from = span.start.max(bounds.start);
             let to = span.end.min(bounds.end);
-            let start = rec.samples.partition_point(|sample| sample.tick < from);
-            let end = rec.samples.partition_point(|sample| sample.tick < to);
-            for samples in sample_chunks(&rec.samples[start..end], period.sample_rate) {
+            let start = samples.partition_point(|sample| sample.tick < from);
+            let end = samples.partition_point(|sample| sample.tick < to);
+            for samples in sample_chunks(&samples[start..end], period.sample_rate) {
                 segments.push(CaptureSegment {
                     samples,
                     pga: period.pga,
@@ -408,6 +410,18 @@ pub(super) fn verified_segments<'a>(
         }
     }
     Ok(segments)
+}
+
+/// Сумма интервалов между первым и последним сэмплами каждого подтверждённого участка.
+pub fn verified_capture_duration(
+    samples: &[Sample],
+    capture: &RecordingCapture,
+) -> Result<Duration, CaptureIssue> {
+    let duration_ticks: u64 = verified_segments(samples, capture)?
+        .iter()
+        .map(|segment| segment.samples.last().unwrap().tick - segment.samples[0].tick)
+        .sum();
+    Ok(Duration::from_secs_f64(duration_ticks as f64 / SYSTIMER_HZ))
 }
 
 /// Непрерывные диапазоны полученных периодов без пересечений.

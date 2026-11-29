@@ -21,6 +21,7 @@ use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
     journal_cuts,
     journal_spans,
+    verified_capture_duration,
 };
 use vibro_types::SampleRateHz;
 
@@ -243,9 +244,10 @@ fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<&[ReceivedFrameGap]>) {
 
 pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
     const TITLE: &str = "Целостность всей записи";
+    const DURATION: &str = "Длительность подтверждённых участков";
     let Some(capture) = &view.capture else {
         ui.label(format!(
-            "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно"
+            "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {DURATION} неизвестна"
         ));
         return;
     };
@@ -264,6 +266,15 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
+            match verified_capture_duration(&view.samples, capture) {
+                Ok(duration) => ui.label(format!("{DURATION} · {:.6} с", duration.as_secs_f64())),
+                Err(issue) => {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{DURATION} неизвестна · {issue}"),
+                    )
+                }
+            };
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                 if !confirmed.is_empty() {
                     ui.label("Подтверждённые тики журнала (верхняя граница исключена)");

@@ -1836,6 +1836,72 @@ mod tests {
     }
 
     #[test]
+    fn chart_reports_saturation_in_the_viewed_channel_and_plateau() {
+        const WARNING: &str = "Насыщение ADS1256 · число предельных отсчётов 2";
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recording_with_saturated_plateau();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let clean = window_between(BASE + REV, BOUNDARY - REV);
+        let saturated = window_between(BOUNDARY + REV, END);
+        let clean_run = measure_run(&rec, &clean, Channel::Ch1).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+
+        ui.click("Найти стационарное окно", 0);
+        assert_eq!(ui.app.chart.selection.as_ref(), Some(&saturated));
+        let output = ui.frame(Vec::new());
+        assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.contains("Насыщение ADS1256")));
+
+        ui.app.chart.open_run(
+            crate::strip::RunPreview {
+                window:  saturated.clone(),
+                channel: Channel::Ch1,
+            },
+            saturated.t_to,
+        );
+        let output = ui.frame(Vec::new());
+        let labels = text_shapes(&output)
+            .map(|shape| shape.galley.job.text.as_str())
+            .collect::<Vec<_>>();
+        let listed_window = labels
+            .iter()
+            .position(|text| text.starts_with("0.260–0.480 с · CH1"))
+            .unwrap();
+        let current_warning = format!("Оценка 1× · {WARNING}");
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|text| text.contains("Насыщение ADS1256"))
+                .copied()
+                .collect::<Vec<_>>(),
+            [WARNING, current_warning.as_str()]
+        );
+        assert!(labels[listed_window + 1..].contains(&WARNING));
+
+        ui.click(
+            &format!(
+                "{:.3}–{:.3} с · CH1\n{clean_run}\nРадиус разброса IQ {:.2} LSB при PGA 1",
+                clean.t_from, clean.t_to, clean_run.iq_std
+            ),
+            0,
+        );
+        let output = ui.frame(Vec::new());
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.window, clean);
+        assert_eq!(estimate.channel, Channel::Ch1);
+        assert_eq!(
+            text_shapes(&output)
+                .map(|shape| shape.galley.job.text.as_str())
+                .filter(|text| text.contains("Насыщение ADS1256"))
+                .collect::<Vec<_>>(),
+            [WARNING]
+        );
+    }
+
+    #[test]
     fn balance_panel_assigns_shorter_matching_plateau() {
         let dir = tempfile::tempdir().unwrap();
         let initial = super::steady_rig::recording_with_two_plateaus();

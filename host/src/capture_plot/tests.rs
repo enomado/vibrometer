@@ -385,7 +385,7 @@ fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
     assert!(!text_shapes(&output).any(|shape| shape.galley.text() == "Захват"));
     assert_shown(
         &output,
-        "Целостность всей записи · покрытие журнала неизвестно · число потерь неизвестно",
+        "Целостность всей записи · покрытие журнала неизвестно · число потерь неизвестно · Длительность подтверждённых участков неизвестна",
     );
     let view = app.view_data().unwrap();
     let plot = CapturePlot::new(&view, true);
@@ -525,6 +525,8 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
 
     let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
     assert_shown(&output, "Целостность всей записи · неполное покрытие журнала");
+    // Участки: 0,0005–0,0195 с, 0,021–0,2395 с и 0,240–0,479 с.
+    assert_shown(&output, "Длительность подтверждённых участков · 0.476500 с");
     assert_shown(&output, &format!("[{}, {})", BASE + 1, END - 1));
     let epochs: Vec<_> = text_shapes(&output)
         .map(|shape| shape.galley.text())
