@@ -1221,18 +1221,10 @@ impl eframe::App for VibroApp {
 
         // --- Central panel: strip chart ---
         egui::CentralPanel::default().show(ui, |ui| {
-            if let Some((_, view)) = self.view_recording.zip(view_data.as_ref())
-                && let Some(window) = capture_plot::summary::show(ui, view, self.chart.visible_selection())
-            {
-                self.select_steady_window(window);
-                self.sections.chart = true;
-                ui.ctx().request_repaint();
-            }
-            if let Some(estimate) = &self.run_estimate
-                && Some(estimate.recording) == self.view_recording
-            {
-                estimate.show_revolutions(ui, channel_label);
-            }
+            let capture_action = self
+                .view_recording
+                .zip(view_data.as_ref())
+                .and_then(|(_, view)| capture_plot::summary::show(ui, view, self.chart.visible_selection()));
             let vd = match &view_data {
                 Some(vd) if !vd.samples.is_empty() => vd,
                 _ => {
@@ -1248,6 +1240,21 @@ impl eframe::App for VibroApp {
             let sample_duration = end_tick.saturating_sub(start_tick) as f64 / SYSTIMER_HZ;
             let follow_recording = self.view_recording.is_none() && self.shared.lock().unwrap().recording;
             self.chart.set_total(sample_duration, follow_recording);
+            if let Some(action) = capture_action {
+                match action {
+                    capture_plot::summary::Action::SelectWindow(window) => self.select_steady_window(window),
+                    capture_plot::summary::Action::ShowJournalEvent(times) => {
+                        self.chart.show_capture_event(times)
+                    }
+                }
+                self.sections.chart = true;
+                ui.ctx().request_repaint();
+            }
+            if let Some(estimate) = &self.run_estimate
+                && Some(estimate.recording) == self.view_recording
+            {
+                estimate.show_revolutions(ui, channel_label);
+            }
 
             // --- Подготовка данных для lanes ---
 

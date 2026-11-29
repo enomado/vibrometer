@@ -1539,6 +1539,31 @@ mod tests {
         assert!((upper - (amplitude + radius)).abs() < 0.2, "{interval}");
     }
 
+    fn assert_prediction_phase(row: &str, phase: f64, amplitude: f64, radius: f64) {
+        let (_, shown) = row.rsplit_once(" · фаза ").unwrap();
+        if radius >= amplitude {
+            assert_eq!(shown, "неопределённа");
+            return;
+        }
+
+        let (center, width) = shown.split_once(" ±").unwrap();
+        let degrees = |text: &str| text.strip_suffix('°').unwrap().parse::<f64>().unwrap();
+        // Длина от центра координат до точки касания по теореме Пифагора.
+        let tangent = (amplitude.powi(2) - radius.powi(2)).sqrt();
+        let expected_width = radius.atan2(tangent).to_degrees();
+        assert!((degrees(center) - phase).abs() < 0.1, "{row}");
+        assert!((degrees(width) - expected_width).abs() < 0.2, "{row}");
+    }
+
+    #[test]
+    fn prediction_phase_is_indeterminate_when_disk_touches_zero() {
+        use vibro_receiver::balancing::uncertainty::disk_phase_half_width;
+
+        assert!(disk_phase_half_width(20.0, 20.0).is_none());
+        assert!(disk_phase_half_width(0.0, 0.0).is_none());
+        assert_eq!(disk_phase_half_width(20.0, 0.0).unwrap().as_f64(), 0.0);
+    }
+
     fn assert_residual_history<const N: usize>(
         ui: &Harness,
         output: &egui::FullOutput,
@@ -2970,15 +2995,10 @@ mod tests {
             let radius =
                 initial_iq * (1.0 - ratio * angle.cos()).hypot(ratio * angle.sin()) + trial_iq * ratio;
             assert_prediction_interval(&output, interval_prefix, amplitude, radius);
-            if amplitude < 1e-10 {
-                continue;
-            }
             let row = text_shapes(&output)
                 .find_map(|shape| shape.galley.text().strip_prefix("Прогноз 1× · "))
                 .unwrap();
-            let (_, phase) = row.split_once(" · фаза ").unwrap();
-            let phase: f64 = phase.strip_suffix('°').unwrap().parse().unwrap();
-            assert!((phase - y.atan2(x).to_degrees()).abs() < 0.1, "{row}");
+            assert_prediction_phase(row, y.atan2(x).to_degrees(), amplitude, radius);
             assert!(
                 row.contains(&format!("({:.2} % начальной)", amplitude / 6.0)),
                 "{row}"
@@ -4005,9 +4025,8 @@ mod tests {
                     .find_map(|shape| shape.galley.text().strip_prefix(&prefix))
                     .unwrap();
                 let (_, ratio) = row.split_once(" LSB при PGA 1 (").unwrap();
-                let (ratio, angle) = ratio.split_once(" % начальной) · фаза ").unwrap();
-                let actual_phase: f64 = angle.strip_suffix('°').unwrap().parse().unwrap();
-                assert!((actual_phase - phase).abs() < 0.1, "{row}");
+                let (ratio, _) = ratio.split_once(" % начальной) · фаза ").unwrap();
+                assert_prediction_phase(row, phase, amplitude, spread);
                 assert!(
                     (ratio.parse::<f64>().unwrap() - amplitude / initial * 100.0).abs() < 0.02,
                     "{row}"
@@ -4071,6 +4090,19 @@ mod tests {
                 &ui.frame(Vec::new()),
                 [(154.11, -179.1), (337.96, -136.2)],
                 spreads([first, Mass { grams: 0.0, ..second }]),
+            );
+            // Сдвиг груза на один градус переносит центр фазы через ±180°.
+            ui.fill("20", "19");
+            check(
+                &ui.frame(Vec::new()),
+                [(147.49, 178.5), (340.88, -135.9)],
+                spreads([
+                    Mass {
+                        angle_deg: 19.0,
+                        ..first
+                    },
+                    Mass { grams: 0.0, ..second },
+                ]),
             );
             ui.fill("3.5", "0");
             let output = ui.frame(Vec::new());

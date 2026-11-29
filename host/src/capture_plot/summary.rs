@@ -28,11 +28,16 @@ use vibro_receiver::run_estimate::capture::{
 use vibro_types::SampleRateHz;
 
 use super::{
-    cut_intersects_recording,
+    capture_mark_times,
     journal_bounds,
     seconds,
 };
 use crate::ViewData;
+
+pub(crate) enum Action {
+    SelectWindow(Selection),
+    ShowJournalEvent(Range<f64>),
+}
 
 struct Period<'a> {
     epoch:        Option<CaptureEpoch>,
@@ -177,48 +182,67 @@ fn show_losses(ui: &mut egui::Ui, events: &[CaptureEvent], ticks: &Range<u64>) {
     });
 }
 
-fn show_journal_timeline(ui: &mut egui::Ui, capture: &RecordingCapture, ticks: RangeInclusive<u64>) {
-    egui::CollapsingHeader::new("Хронология журнала захвата").show(ui, |ui| {
-        let mut cuts = journal_cuts(capture, ticks.end().saturating_add(1));
-        cuts.retain(|cut| cut_intersects_recording(&cut.ticks, &ticks));
-        if cuts.is_empty() {
-            ui.label("В границах записи нет событий журнала");
-            return;
-        }
-        let row_height = ui.text_style_height(&egui::TextStyle::Body);
-        egui::ScrollArea::both()
-            .id_salt("capture_journal")
-            .max_height(180.0)
-            .show_rows(ui, row_height, cuts.len(), |ui, rows| {
-                for cut in &cuts[rows] {
-                    let label = match &cut.issue {
-                        CaptureIssue::Transition {
-                            tick,
-                            state: CaptureState::Armed { epoch, .. },
-                        } => {
-                            format!("Допуск DRDY · эпоха {} · тик {tick}", epoch.0)
+fn show_journal_timeline(
+    ui: &mut egui::Ui,
+    capture: &RecordingCapture,
+    ticks: RangeInclusive<u64>,
+) -> Option<Range<f64>> {
+    egui::CollapsingHeader::new("Хронология журнала захвата")
+        .show(ui, |ui| {
+            let cuts: Vec<_> = journal_cuts(capture, ticks.end().saturating_add(1))
+                .into_iter()
+                .filter_map(|cut| capture_mark_times(&cut.ticks, &ticks).map(|times| (cut.issue, times)))
+                .collect();
+            if cuts.is_empty() {
+                ui.label("В границах записи нет событий журнала");
+                return None;
+            }
+            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::both()
+                .id_salt("capture_journal")
+                .max_height(180.0)
+                .show_rows(ui, row_height, cuts.len(), |ui, rows| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let mut show = None;
+                    for (issue, times) in &cuts[rows] {
+                        let label = match issue {
+                            CaptureIssue::Transition {
+                                tick,
+                                state: CaptureState::Armed { epoch, .. },
+                            } => {
+                                format!("Допуск DRDY · эпоха {} · тик {tick}", epoch.0)
+                            }
+                            CaptureIssue::Transition {
+                                state: CaptureState::Paused(CapturePause::Recovering(_)),
+                                ..
+                            } => {
+                                format!("Восстановление · {issue}")
+                            }
+                            CaptureIssue::Transition {
+                                state: CaptureState::Paused(CapturePause::Stopped(_)),
+                                ..
+                            } => {
+                                format!("Остановка · {issue}")
+                            }
+                            CaptureIssue::JournalGap(gap) => {
+                                format!("{issue} · пропущено переходов {}", gap.omitted_transitions)
+                            }
+                            issue => issue.to_string(),
+                        };
+                        if ui
+                            .link(label)
+                            .on_hover_text("Показать событие на графике")
+                            .clicked()
+                        {
+                            show = Some(times.clone());
                         }
-                        CaptureIssue::Transition {
-                            state: CaptureState::Paused(CapturePause::Recovering(_)),
-                            ..
-                        } => {
-                            format!("Восстановление · {}", cut.issue)
-                        }
-                        CaptureIssue::Transition {
-                            state: CaptureState::Paused(CapturePause::Stopped(_)),
-                            ..
-                        } => {
-                            format!("Остановка · {}", cut.issue)
-                        }
-                        CaptureIssue::JournalGap(gap) => {
-                            format!("{} · пропущено переходов {}", cut.issue, gap.omitted_transitions)
-                        }
-                        issue => issue.to_string(),
-                    };
-                    ui.add(egui::Label::new(label).wrap_mode(egui::TextWrapMode::Extend));
-                }
-            });
-    });
+                    }
+                    show
+                })
+                .inner
+        })
+        .body_returned
+        .flatten()
 }
 
 fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<&[ReceivedFrameGap]>) {
@@ -293,7 +317,7 @@ fn show_verified_ranges(
         .flatten()
 }
 
-pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selection>) -> Option<Selection> {
+pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selection>) -> Option<Action> {
     const TITLE: &str = "Целостность всей записи";
     const DURATION: &str = "Длительность подтверждённых участков";
     const UNKNOWN_COUNTS: &str = "Число сэмплов в подтверждённых участках и вне их неизвестно";
@@ -376,9 +400,11 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
             });
             if !view.samples.is_empty() {
                 show_frame_gaps(ui, capture.frame_gaps.as_deref());
-                show_journal_timeline(ui, capture, view.start_tick()..=view.end_tick());
+                if let Some(times) = show_journal_timeline(ui, capture, view.start_tick()..=view.end_tick()) {
+                    return Some(Action::ShowJournalEvent(times));
+                }
             }
-            selection
+            selection.map(Action::SelectWindow)
         })
         .body_returned
         .flatten()

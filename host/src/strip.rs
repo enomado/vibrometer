@@ -8,6 +8,8 @@
 // Transform переводит между ними. Один общий по X (время),
 // per-lane по Y (каждый lane имеет свой YTransform).
 
+use std::ops::Range;
+
 use eframe::egui;
 use egui::{
     Color32,
@@ -251,6 +253,17 @@ impl StripChart {
         self.cursor_t = None;
         self.locked_cursor_t = None;
         self.run_preview = Some(preview);
+    }
+
+    pub(crate) fn show_capture_event(&mut self, times: Range<f64>) {
+        let center = times.start.midpoint(times.end);
+        // При длинной паузе расширяем вид, чтобы показать интервал целиком.
+        let half_width = self.x_duration().max((times.end - times.start) * 1.2) * 0.5;
+        self.x_min = center - half_width;
+        self.x_max = center + half_width;
+        self.clamp_x();
+        self.auto_follow_x = false;
+        self.locked_cursor_t = Some(center);
     }
 
     pub(crate) fn clear_selection(&mut self) {

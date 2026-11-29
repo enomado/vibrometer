@@ -131,9 +131,9 @@ impl<'a> CapturePlot<'a> {
                 }
                 _ => cut.ticks,
             };
-            if !cut_intersects_recording(&ticks, &recording_ticks) {
+            let Some(times) = capture_mark_times(&ticks, &recording_ticks) else {
                 continue;
-            }
+            };
             let is_warning = !matches!(
                 cut.issue,
                 CaptureIssue::Transition {
@@ -142,8 +142,8 @@ impl<'a> CapturePlot<'a> {
                 }
             );
             plot.marks.push(CaptureMark {
-                from: seconds(ticks.start.max(start), start),
-                to: seconds(ticks.end.min(end), start),
+                from: times.start,
+                to: times.end,
                 label: cut.issue.to_string(),
                 is_warning,
             });
@@ -234,8 +234,10 @@ impl<'a> CapturePlot<'a> {
 
 // У перехода может быть пустой диапазон. В этом случае на шкалу
 // и в хронологию попадает сам тик перехода, в том числе первый тик записи.
-fn cut_intersects_recording(cut: &Range<u64>, recording: &RangeInclusive<u64>) -> bool {
-    cut.start <= *recording.end() && (cut.start >= *recording.start() || cut.end > *recording.start())
+fn capture_mark_times(cut: &Range<u64>, recording: &RangeInclusive<u64>) -> Option<Range<f64>> {
+    let (start, end) = (*recording.start(), *recording.end());
+    (cut.start <= end && (cut.start >= start || cut.end > start))
+        .then(|| seconds(cut.start.max(start), start)..seconds(cut.end.min(end), start))
 }
 
 /// Границы выгрузки журнала внутри записи. Пустой диапазон у правого

@@ -51,6 +51,12 @@ impl TrialResponse {
     }
 }
 
+/// Половина углового диапазона диска. Если он содержит нуль, угол неопределён.
+pub fn disk_phase_half_width(amplitude: f64, radius: f64) -> Option<AngleRad> {
+    // Касательная к диску образует прямоугольный треугольник с гипотенузой |IQ|.
+    (radius < amplitude).then(|| AngleRad::new((radius / amplitude).asin()))
+}
+
 /// Интервал амплитуды 1× в LSB при PGA 1 по радиусу разброса IQ.
 pub struct AmplitudeInterval {
     lower: f64,
@@ -193,7 +199,7 @@ pub(super) fn propagate<const N: usize>(
         let mass = corrections[plane].mass_g.as_f64();
         CorrectionUncertainty {
             mass:  MassGrams::new(radius),
-            angle: (radius < mass).then(|| AngleRad::new((radius / mass).asin())),
+            angle: disk_phase_half_width(mass, radius),
         }
     })
 }

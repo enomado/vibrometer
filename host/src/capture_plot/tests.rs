@@ -29,6 +29,7 @@ use vibro_receiver::recording_file::{
 use super::*;
 use crate::VibroApp;
 use crate::recording::Shared;
+use crate::strip::StripChart;
 
 #[allow(dead_code)]
 #[path = "../../tests/support/capture_rig.rs"]
@@ -54,6 +55,15 @@ const VERIFIED_RANGES_TITLE: &str = "Непрерывные подтверждё
 const TIMELINE_TITLE: &str = "Хронология журнала захвата";
 
 fn render(rec: Recording, use_spline: bool, sections: &[&str]) -> (VibroApp, egui::FullOutput) {
+    render_with_chart(rec, use_spline, sections, |_| {})
+}
+
+fn render_with_chart(
+    rec: Recording,
+    use_spline: bool,
+    sections: &[&str],
+    configure: impl FnOnce(&mut StripChart),
+) -> (VibroApp, egui::FullOutput) {
     let dir = tempfile::tempdir().unwrap();
     let mut shared = Shared::new();
     shared.recordings.push(rec);
@@ -65,6 +75,7 @@ fn render(rec: Recording, use_spline: bool, sections: &[&str]) -> (VibroApp, egu
     );
     app.use_spline = use_spline;
     app.smooth_1x = 5;
+    configure(&mut app.chart);
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.animation_time = 0.0);
     let mut frame = eframe::Frame::_new_kittest();
@@ -876,5 +887,83 @@ fn capture_plot_shows_recovery_timeline_in_tick_order() {
             .position(|&text| text == label)
             .unwrap_or_else(|| panic!("ожидался {label:?}, показано {rendered:?}"))
             + 1;
+    }
+}
+
+#[test]
+fn capture_plot_navigates_from_journal_without_changing_run_window() {
+    let mut rec = recording_with_gain_change();
+    let selection = window_between(BASE + 2 * REV, BASE + 4 * REV);
+    rec.selection = Some(selection.clone());
+    let pause = BOUNDARY - 7 * REV;
+    rec.samples
+        .retain(|sample| !(pause..BOUNDARY).contains(&sample.tick));
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=pause - 8_000;
+    let gap_from = BASE - REV;
+    let gap_to = BASE + REV;
+    capture.events = vec![
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          gap_from,
+            last_tick:           gap_to,
+            omitted_transitions: 1,
+            losses:              CaptureLosses::default(),
+        }),
+        CaptureEvent::Transition {
+            tick:  pause,
+            state: CaptureState::Paused(CapturePause::Reconfiguration),
+        },
+        CaptureEvent::Transition {
+            tick:  BOUNDARY,
+            state: CaptureState::Armed {
+                epoch:       CaptureEpoch(2),
+                sample_rate: SampleRateHz(1000),
+                pga:         8,
+            },
+        },
+    ];
+    let rec = parquet_round_trip(&rec);
+    let window = window_between(BOUNDARY + 2 * REV, BOUNDARY + 8 * REV);
+    for (label, from, to, expected_fraction) in [
+        (
+            format!("пауза захвата (смена настроек), тик {pause}"),
+            pause,
+            BOUNDARY,
+            1.0 / 1.2,
+        ),
+        (
+            format!("пропуск журнала на тиках {gap_from}–{gap_to}"),
+            BASE,
+            gap_to + 1,
+            1.0 / 6.0,
+        ),
+    ] {
+        let (app, output) = render_with_chart(
+            rec.clone(),
+            false,
+            &[SUMMARY_TITLE, TIMELINE_TITLE, &label],
+            |chart| {
+                chart.open_run(
+                    crate::strip::RunPreview {
+                        window:  window.clone(),
+                        channel: Channel::Ch1,
+                    },
+                    seconds(END, BASE),
+                );
+            },
+        );
+        assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.channel, Channel::Ch1);
+        assert_eq!(estimate.window, window);
+        assert!(estimate.result.is_ok());
+        let center = seconds(from, BASE).midpoint(seconds(to, BASE));
+        assert_eq!(app.chart.locked_cursor_t, Some(center));
+        let (rect, points) = graph_lines(&output, WARNING_COLOR)
+            .min_by(|(_, a), (_, b)| a[0].x.total_cmp(&b[0].x))
+            .unwrap_or_else(|| panic!("не видна отметка события {label:?}"));
+        let width = (points[1].x - points[0].x - 3.0) / rect.width();
+        assert!((width - expected_fraction).abs() < 0.01, "{label} · {width}");
     }
 }

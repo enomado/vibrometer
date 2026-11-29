@@ -12,6 +12,7 @@ use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     AmplitudeInterval,
+    disk_phase_half_width,
 };
 use vibro_receiver::run_estimate::RunMeasurement;
 
@@ -363,9 +364,23 @@ pub(super) struct ResidualPrediction {
 impl ResidualPrediction {
     pub(super) fn show_preview(self, ui: &mut egui::Ui, support: Option<usize>, initial_amplitude: f64) {
         let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
-        let vector = residual_vector_text(self.vector, initial_amplitude);
-        ui.label(format!("Прогноз 1× · {support}{vector}"));
-        let interval = AmplitudeInterval::around(self.vector.amplitude, self.spread);
+        let amplitude = self.vector.amplitude;
+        let phase = disk_phase_half_width(amplitude, self.spread).map_or_else(
+            || "фаза неопределённа".into(),
+            |width| {
+                format!(
+                    "фаза {:.1}° ±{:.1}°",
+                    self.vector.phase_deg(),
+                    width.to_degrees().as_f64()
+                )
+            },
+        );
+        let vector = residual_text(amplitude, initial_amplitude);
+        ui.label(format!("Прогноз 1× · {support}{vector} · {phase}"))
+            .on_hover_text(
+                "Погрешность фазы по разбросу IQ. Если диск разброса достигает нуля, фаза неопределённа.",
+            );
+        let interval = AmplitudeInterval::around(amplitude, self.spread);
         ui.label(format!("Интервал амплитуды · {support}{interval} LSB при PGA 1"))
             .on_hover_text("Оценка по разбросу IQ отдельных оборотов начального и пробных пусков.");
     }
