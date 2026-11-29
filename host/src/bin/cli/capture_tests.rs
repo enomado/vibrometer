@@ -40,6 +40,102 @@ use capture_rig::{
 };
 
 #[test]
+fn explicit_window_replays_the_second_capture_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    let mut rec = recording_with_gain_change();
+    rec.selection = Some(window_between(BASE, BOUNDARY - 8000));
+    write_parquet(&path, &rec);
+    let summary = read_capture_summary(dir.path());
+    assert!(
+        summary.contains(&format!(
+            "тики сэмплов {BOUNDARY}–{END} · PGA ×8 · номинал 1000 Гц"
+        )),
+        "{summary}"
+    );
+
+    let analyze = |extra: &[&str]| {
+        let cli = Cli::try_parse_from(
+            [
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--channel",
+                "ch1",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .unwrap();
+        let mut buffer = Vec::new();
+        let code = run(cli, &mut buffer).unwrap();
+        (code, String::from_utf8(buffer).unwrap())
+    };
+    let (code, saved) = analyze(&[]);
+    assert_eq!(code, ExitCode::SUCCESS, "{saved}");
+    assert!(
+        saved.contains(&format!("тики окна {BASE}–{}", BOUNDARY - 8000)),
+        "{saved}"
+    );
+
+    let bounds = format!("{BOUNDARY},{END}");
+    let (code, explicit) = analyze(&["--window-ticks", &bounds, "--list-revolutions"]);
+    assert_eq!(code, ExitCode::SUCCESS, "{explicit}");
+    assert!(explicit.contains("Канал ch1"), "{explicit}");
+    let (_, value) = explicit.split_once("1× ").unwrap();
+    let (amplitude, _) = value.split_once(" ± ").unwrap();
+    assert!(
+        (amplitude.parse::<f64>().unwrap() - 600.0).abs() < 0.1,
+        "{explicit}"
+    );
+    assert!(explicit.contains("@ 34.4°"), "{explicit}");
+    assert!(explicit.contains("3000.0 об/мин"), "{explicit}");
+    assert!(
+        explicit.contains(&format!("Целостность подтверждена · тики окна {BOUNDARY}–{END}")),
+        "{explicit}"
+    );
+    assert_eq!(
+        explicit
+            .lines()
+            .filter(|line| line.trim_start().starts_with("1  оборот "))
+            .count(),
+        11,
+        "{explicit}"
+    );
+
+    let gap = BOUNDARY + 6 * REV;
+    rec.capture.as_mut().unwrap().frame_gaps = Some(vec![ReceivedFrameGap {
+        before_tick:    gap,
+        after_tick:     gap + 16_000,
+        missing_frames: 1,
+    }]);
+    write_parquet(&path, &rec);
+    let (code, rejected) = analyze(&["--window-ticks", &bounds]);
+    assert_eq!(code, ExitCode::FAILURE, "{rejected}");
+    assert!(
+        rejected.contains("должно целиком находиться в одном подтверждённом участке"),
+        "{rejected}"
+    );
+    assert!(!rejected.contains(" LSB @ "), "{rejected}");
+}
+
+#[test]
+fn explicit_window_validates_ticks_and_recording_count() {
+    for args in [
+        &["--window-ticks", "1,2"][..],
+        &["1", "--window-ticks", "2,1"][..],
+        &["1", "--window-ticks", "1"][..],
+        &["1", "--window-ticks", "1,2", "--capture-summary"][..],
+        &["1", "--window-ticks", "1,2", "--list-windows"][..],
+    ] {
+        assert!(Cli::try_parse_from(["analyze-phase"].into_iter().chain(args.iter().copied())).is_err());
+    }
+    let cli = Cli::try_parse_from(["analyze-phase", "1", "2", "--window-ticks", "1,2"]).unwrap();
+    assert_eq!(run(cli, Vec::new()).unwrap(), ExitCode::from(2));
+}
+
+#[test]
 fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis() {
     let dir = tempfile::tempdir().unwrap();
     let mut rec = recording_with_gain_change();

@@ -19,6 +19,7 @@ use rig::{
     recording,
 };
 use two_plane_rig::{
+    INSTALLED,
     TwoPlaneRig,
     iq_perturbation,
 };
@@ -154,6 +155,41 @@ fn assert_amplitude_comparison(output: &str, support: &str, verdict: &str, expec
             assert!((bound.parse::<f64>().unwrap() - expected).abs() < 0.2, "{line}");
         }
     }
+}
+
+fn assert_control_prediction(
+    output: &str,
+    support: &str,
+    [amplitude, phase]: [f64; 2],
+    [difference, spread]: [f64; 2],
+    verdict: &str,
+) {
+    let row = |label| {
+        let prefix = format!("{label} · {support}");
+        let mut lines = output.lines().filter_map(|line| line.strip_prefix(&prefix));
+        let row = lines
+            .next()
+            .unwrap_or_else(|| panic!("нет {prefix:?} в {output}"));
+        assert!(lines.next().is_none(), "повтор {prefix:?}");
+        row
+    };
+    let expected = row("Ожидаемый 1×");
+    let (shown_amplitude, shown_phase) = expected.split_once(" LSB при PGA 1 · фаза ").unwrap();
+    let comparison = row("Расхождение 1×");
+    let (shown_difference, rest) = comparison.split_once(" LSB при PGA 1 · разброс IQ ").unwrap();
+    let (shown_spread, shown_verdict) = rest.split_once(" LSB при PGA 1 · ").unwrap();
+    for (shown, value, tolerance) in [
+        (shown_amplitude, amplitude, 0.1),
+        (shown_phase.trim_end_matches('°'), phase, 0.1),
+        (shown_difference, difference, 0.1),
+        (shown_spread, spread, 0.3),
+    ] {
+        assert!(
+            (shown.parse::<f64>().unwrap() - value).abs() < tolerance,
+            "{output}"
+        );
+    }
+    assert_eq!(shown_verdict, verdict, "{output}");
 }
 
 #[test]
@@ -439,6 +475,112 @@ fn balance_cli_compares_control_amplitudes_per_support() {
 }
 
 #[test]
+fn two_plane_control_prediction() {
+    let rig = TwoPlaneRig::new();
+    let scatter = [[24.0, 36.0], [36.0, 48.0], [42.0, 60.0], [12.0, 240.0]];
+    let within = "в пределах разброса";
+    for moved_sensor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        rig.write_runs(dir, moved_sensor, scatter);
+        for rec in rig.run([None, Some(INSTALLED[1])], moved_sensor, 38, scatter[3]) {
+            write_parquet(&dir.join(&rec.filename), &rec);
+        }
+        let (runs, control, only_second) = if moved_sensor {
+            (["30,31", "32,33", "34,35"], "36,37", "38,39")
+        } else {
+            (["30", "32", "34"], "36", "38")
+        };
+        let cli = |extra: &[&str]| assert_success(two_plane_cli(dir, runs, extra));
+        let legacy = cli(&["--control", control]);
+        assert!(!legacy.contains("Ожидаемый 1×"));
+        assert!(!legacy.contains("Расхождение 1×"));
+
+        // Оракул получен суммой центробежных откликов на обеих опорах.
+        // СКО для отклонений ±A на двух оборотах из 12 равно A·sqrt(2/11).
+        // При перестановке окно второй опоры содержит 10 оборотов.
+        let second_spread_factor = if moved_sensor {
+            (11.0_f64 / 9.0).sqrt()
+        } else {
+            1.0
+        };
+        let correct = cli(&[
+            "--control",
+            control,
+            "--installed1",
+            "1.5,20",
+            "--installed1",
+            "2,20",
+            "--installed2",
+            "2,-225",
+        ]);
+        assert_control_prediction(&correct, "опора 1 · ", [45.00, 284.0], [0.0, 39.95], within);
+        assert_control_prediction(
+            &correct,
+            "опора 2 · ",
+            [80.92, 210.2],
+            [0.0, 150.88 * second_spread_factor],
+            within,
+        );
+
+        // Лишний грамм в первой плоскости даёт 150 и 55 LSB расхождения.
+        // Меньший разброс на первой опоре позволяет отличить расхождение только там.
+        let wrong = cli(&[
+            "--control",
+            control,
+            "--installed1",
+            "4.5,20",
+            "--installed2",
+            "2,135",
+        ]);
+        assert_control_prediction(
+            &wrong,
+            "опора 1 · ",
+            [113.30, 145.5],
+            [150.0, 48.44],
+            "выше разброса",
+        );
+        assert_control_prediction(
+            &wrong,
+            "опора 2 · ",
+            [58.43, 253.0],
+            [55.0, 162.75 * second_spread_factor],
+            within,
+        );
+        let remaining_lines: Vec<_> = wrong
+            .lines()
+            .filter(|line| !line.starts_with("Ожидаемый 1×") && !line.starts_with("Расхождение 1×"))
+            .collect();
+        assert_eq!(remaining_lines, legacy.lines().collect::<Vec<_>>());
+
+        let empty_first = cli(&["--control", only_second, "--installed2", "2,135"]);
+        assert_control_prediction(&empty_first, "опора 1 · ", [564.41, 311.7], [0.0, 20.87], within);
+        assert_control_prediction(
+            &empty_first,
+            "опора 2 · ",
+            [255.27, 177.2],
+            [0.0, 125.23 * second_spread_factor],
+            within,
+        );
+    }
+}
+
+#[test]
+fn two_plane_control_prediction_validates_installed_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = ["30", "32", "34"];
+    for flag in ["--installed1", "--installed2"] {
+        let output = two_plane_cli(dir.path(), runs, &[flag, "2,20"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--control"));
+
+        let output = two_plane_cli(dir.path(), runs, &["--control", "36", flag, "2"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("МАССА,УГОЛ"));
+    }
+}
+
+#[test]
 fn balance_cli_keeps_legacy_one_plane_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig {
@@ -627,43 +769,26 @@ fn one_plane_control_prediction() {
             "11",
             &["--control", "12", "--installed", mass_arg, "--installed", "2,50"],
         ));
-        let expected = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("Ожидаемый 1× · "))
-            .unwrap_or_else(|| panic!("{stdout}"));
-        let (amplitude, phase) = expected.split_once(" LSB при PGA 1 · фаза ").unwrap();
         // В системе координат остатка лишний груз повёрнут на 150°.
         let extra = rig.gain * extra_grams;
         let (sin, cos) = 150.0_f64.to_radians().sin_cos();
         let x = residual + extra * cos;
         let y = extra * sin;
-        assert!(
-            (amplitude.parse::<f64>().unwrap() - x.hypot(y)).abs() < 0.1,
-            "{stdout}"
-        );
-        let phase = phase.trim_end_matches('°').parse::<f64>().unwrap();
         // Нуль сигнала стенда отстаёт от метки на один из 40 сэмплов оборота.
         let residual_phase = unbalance.angle_deg + rig.sensor_deg + rig.lag_deg + 360.0 / 40.0;
         let expected_phase = (residual_phase + y.atan2(x).to_degrees()).rem_euclid(360.0);
-        assert!((phase - expected_phase).abs() < 0.1, "{stdout}");
-
-        let comparison = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("Расхождение 1× · "))
-            .unwrap_or_else(|| panic!("{stdout}"));
-        let (difference, rest) = comparison.split_once(" LSB при PGA 1 · разброс IQ ").unwrap();
-        let (spread, shown_verdict) = rest.split_once(" LSB при PGA 1 · ").unwrap();
-        assert!(
-            (difference.parse::<f64>().unwrap() - extra).abs() < 0.1,
-            "{stdout}"
-        );
         let (sin1, cos1) = (-70.0_f64).to_radians().sin_cos();
         let (sin2, cos2) = (-10.0_f64).to_radians().sin_cos();
         let re = ((2.0 + extra_grams) * cos1 + 2.0 * cos2) / trial.grams;
         let im = ((2.0 + extra_grams) * sin1 + 2.0 * sin2) / trial.grams;
         let radius = (24.0 * (1.0 - re).hypot(im) + 36.0 * re.hypot(im) + 60.0) * (2.0_f64 / 11.0).sqrt();
-        assert!((spread.parse::<f64>().unwrap() - radius).abs() < 0.3, "{stdout}");
-        assert_eq!(shown_verdict, verdict, "{stdout}");
+        assert_control_prediction(
+            &stdout,
+            "",
+            [x.hypot(y), expected_phase],
+            [extra, radius],
+            verdict,
+        );
 
         let previous_lines: Vec<_> = stdout
             .lines()

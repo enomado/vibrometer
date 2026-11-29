@@ -22,6 +22,7 @@ use vibro_receiver::balancing::uncertainty::{
     ResidualComparison,
     TrialResponse,
     control_residual_spread,
+    control_residual_spreads,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
@@ -129,6 +130,14 @@ struct TwoPlaneArgs {
     /// Контрольный пуск с установленной коррекцией.
     #[arg(long)]
     control:      Option<RunNumbers>,
+    /// Масса в граммах и угол в градусах установленного груза в плоскости 1.
+    /// Для нескольких грузов повторите параметр. Радиус установки тот же, что у пробного груза.
+    #[arg(long, value_name = "МАССА,УГОЛ", value_parser = installed_weight, requires = "control")]
+    installed1:   Vec<TrialWeight>,
+    /// Масса в граммах и угол в градусах установленного груза в плоскости 2.
+    /// Для нескольких грузов повторите параметр. Радиус установки тот же, что у пробного груза.
+    #[arg(long, value_name = "МАССА,УГОЛ", value_parser = installed_weight, requires = "control")]
+    installed2:   Vec<TrialWeight>,
     /// Масса пробного груза в плоскости 1, г.
     #[arg(long)]
     trial1_mass:  f64,
@@ -342,16 +351,24 @@ fn weight(mass: f64, angle: f64, role: &str) -> anyhow::Result<TrialWeight> {
     Ok(TrialWeight::new(mass, AngleDeg::new(angle).to_radians()))
 }
 
-fn print_control_prediction(expected: VibroVector, measured: VibroVector, spread: f64) {
+fn print_control_prediction(
+    support: fmt::Arguments<'_>,
+    expected: VibroVector,
+    measured: VibroVector,
+    spread: f64,
+) {
     let phase = if expected.amplitude > 1e-10 {
         format!("фаза {:.1}°", expected.phase_deg().rem_euclid(360.0))
     } else {
         "фаза неопределённа".into()
     };
-    println!("Ожидаемый 1× · {:.2} LSB при PGA 1 · {phase}", expected.amplitude);
+    println!(
+        "Ожидаемый 1× · {support}{:.2} LSB при PGA 1 · {phase}",
+        expected.amplitude
+    );
     let comparison = ResidualComparison::between(measured, expected, spread);
     println!(
-        "Расхождение 1× · {:.2} LSB при PGA 1 · разброс IQ {:.2} LSB при PGA 1 · {}",
+        "Расхождение 1× · {support}{:.2} LSB при PGA 1 · разброс IQ {:.2} LSB при PGA 1 · {}",
         comparison.difference,
         comparison.spread,
         comparison.verdict(),
@@ -420,7 +437,7 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
                 .predict_residual(initial.vector, args.installed.iter().copied())
                 .context("Прогноз контрольного пуска")?;
             let spread = control_residual_spread(&initial, &with_trial, &control, trial, &args.installed);
-            print_control_prediction(expected, control.vector, spread);
+            print_control_prediction(format_args!(""), expected, control.vector, spread);
         }
         let comparison = AmplitudeComparison::between(&initial, &control);
         println!("Изменение 1× · {comparison}");
@@ -511,12 +528,35 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
         println!("{}", balance.uncertainty[i]);
     }
     if let Some(control) = balance.control {
+        let installed = [args.installed1.as_slice(), args.installed2.as_slice()];
+        let prediction = if installed.iter().all(|loads| loads.is_empty()) {
+            None
+        } else {
+            let expected = balance
+                .influence
+                .predict_residual(
+                    runs.initial.map(|run| run.vector),
+                    installed.map(|loads| loads.iter().copied()),
+                )
+                .context("Прогноз контрольного пуска")?;
+            let spreads =
+                control_residual_spreads(&runs.initial, &runs.trials, &control.runs, weights, installed);
+            Some((expected, spreads))
+        };
         for (i, ratio) in control.residual_ratios.into_iter().enumerate() {
             if let Some(ratio) = ratio {
                 println!(
                     "Остаток на опоре {} · {:.2} % начальной амплитуды",
                     i + 1,
                     ratio * 100.0
+                );
+            }
+            if let Some((expected, spreads)) = prediction {
+                print_control_prediction(
+                    format_args!("опора {} · ", i + 1),
+                    expected[i],
+                    control.runs[i].vector,
+                    spreads[i],
                 );
             }
             let comparison = AmplitudeComparison::between(&runs.initial[i], &control.runs[i]);
