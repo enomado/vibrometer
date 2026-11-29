@@ -17,6 +17,7 @@ use vibro_receiver::capture_summary::{
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
     VerifiedRangeRow,
+    loss_details,
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::Selection;
@@ -33,8 +34,13 @@ pub(crate) enum Action {
     ShowCaptureInterval(CaptureMark),
 }
 
-fn show_losses(ui: &mut egui::Ui, losses: &[LossCount]) {
-    ui.label("Потери, учтённые журналом в границах записи");
+fn show_losses(ui: &mut egui::Ui, losses: &[LossCount], outside: Option<String>) {
+    const TOTAL: &str = "Потери, учтённые журналом в границах записи";
+    if let Some(details) = outside {
+        ui.label(format!("{TOTAL}  │  Потери без привязки к эпохе · {details}"));
+    } else {
+        ui.label(TOTAL);
+    }
     if losses.iter().any(|loss| loss.crossing_bounds != 0) {
         ui.label(LOSS_BOUNDARY_NOTE);
     }
@@ -272,6 +278,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     }
 
                     let marks = summary.epoch_keyphasor_stats(&view.kp_ticks);
+                    let epoch_losses = summary.losses_by_epoch();
                     ui.label(format!("Периоды захвата · {}", marks.between_label()));
                     let (periods, issue) = match summary.periods_with_interval_stats() {
                         Ok(periods) => (periods, None),
@@ -339,6 +346,13 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                                 }
                             },
                         );
+                        if let Some(details) = epoch_losses
+                            .as_ref()
+                            .and_then(|losses| period.journal_losses(losses))
+                            .and_then(loss_details)
+                        {
+                            ui.label(format!("Потери по журналу · {details}"));
+                        }
                         let first_saturated =
                             [(Channel::Ch0, "ch0"), (Channel::Ch1, "ch1")].map(|(channel, name)| {
                                 period
@@ -376,7 +390,10 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     }
                     if let Some(losses) = summary.losses() {
                         ui.separator();
-                        show_losses(ui, &losses);
+                        let outside = epoch_losses
+                            .as_ref()
+                            .and_then(|losses| loss_details(&losses.outside));
+                        show_losses(ui, &losses, outside);
                     }
                     interval
                 })

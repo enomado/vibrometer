@@ -78,6 +78,34 @@ pub(super) fn recording_with_gain_change() -> Recording {
     }
 }
 
+pub(super) fn recording_with_epoch_losses() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let end_first = BOUNDARY - 8000;
+    let point_loss = |tick, kind, count| {
+        CaptureEvent::Loss(CaptureLoss {
+            kind,
+            count,
+            first_tick: tick,
+            last_tick: tick,
+        })
+    };
+    rec.capture.as_mut().unwrap().events = vec![
+        point_loss(end_first, CaptureLossKind::SampleQueue, 2),
+        point_loss(BOUNDARY - 4000, CaptureLossKind::SampleSpi, 3),
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          end_first,
+            last_tick:           BOUNDARY,
+            omitted_transitions: 1,
+            losses:              CaptureLosses {
+                sample_queue: 7,
+                ..CaptureLosses::default()
+            },
+        }),
+        point_loss(BOUNDARY, CaptureLossKind::SampleQueue, 5),
+    ];
+    rec
+}
+
 pub(super) fn recording_with_capture_pauses() -> Recording {
     let mut rec = recording_with_gain_change();
     let pause = BOUNDARY - 32_000;

@@ -47,11 +47,29 @@ pub(super) enum Action {
 
 #[derive(Default)]
 pub(super) struct Picker {
-    name:   String,
-    active: Option<SessionFile>,
+    name:              String,
+    active:            Option<SessionFile>,
+    calibration_saved: bool,
 }
 
 impl Picker {
+    pub(super) fn calibration_changed(&mut self) {
+        // Открытый файл остаётся доступен для обновления после нового расчёта.
+        self.calibration_saved = false;
+    }
+
+    pub(super) fn calibration_source(&self, mode: Mode) -> String {
+        if self.calibration_saved {
+            let file = self
+                .active
+                .as_ref()
+                .expect("сохранённая калибровка имеет файл сеанса");
+            format!("Источник калибровки · {}", file.label(mode))
+        } else {
+            "Источник калибровки · расчёт по текущим назначениям пусков".into()
+        }
+    }
+
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, dir: &Path, mode: Mode, can_save: bool) -> Option<Action> {
         ui.add(
             egui::TextEdit::singleline(&mut self.name)
@@ -160,6 +178,7 @@ impl Picker {
             SessionFile::Legacy => String::new(),
         };
         self.active = Some(file);
+        self.calibration_saved = true;
         Ok(message)
     }
 }

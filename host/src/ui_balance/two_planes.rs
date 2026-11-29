@@ -412,6 +412,7 @@ impl Panel {
         }
         ui.label("Пробный груз ставьте только в указанной плоскости. Углы — от метки против вращения. Сохраняйте радиус установки в каждой плоскости.");
         if calibration_changed {
+            self.sessions.calibration_changed();
             self.installed = InstalledFields::default();
             self.preview = ResidualPreview::default();
             self.influence = None;
@@ -457,7 +458,13 @@ impl Panel {
         show_status(ui, &self.status);
         if let Some(report) = &mut self.report {
             let acquisition = report.setup.acquisition;
-            if report.show(ui, &self.history, &mut self.preview, &mut self.installed) {
+            if report.show(
+                ui,
+                &self.history,
+                &self.sessions,
+                &mut self.preview,
+                &mut self.installed,
+            ) {
                 self.status = Some(Ok(TRANSFER_PREVIEW_STATUS.into()));
             }
             self.history.show(
@@ -573,7 +580,11 @@ impl Report {
         )
     }
 
-    fn operator_text(&self, history: &History<RunRefs, Installed<2>, ControlResult>) -> String {
+    fn operator_text(
+        &self,
+        history: &History<RunRefs, Installed<2>, ControlResult>,
+        sessions: &Picker,
+    ) -> String {
         let mut text = format!("Двухплоскостная балансировка\n{LOAD_ANGLE_CONVENTION}\n");
         writeln!(text, "{}", self.matrix_conditioning_text()).unwrap();
         if let Some(warning) = self.balance.diagnostics.matrix_warning() {
@@ -593,6 +604,7 @@ impl Report {
                 write_influence_coefficient(&mut text, &label, coefficient);
             }
         }
+        writeln!(text, "{}", sessions.calibration_source(Mode::TwoPlanes)).unwrap();
         writeln!(text, "Калибровочные пуски").unwrap();
         let acquisition = self.setup.acquisition;
         let [trial1, trial2] = &self.measurements.trials;
@@ -672,6 +684,7 @@ impl Report {
         &mut self,
         ui: &mut egui::Ui,
         history: &History<RunRefs, Installed<2>, ControlResult>,
+        sessions: &Picker,
         preview: &mut ResidualPreview,
         fields: &mut InstalledFields<2>,
     ) -> bool {
@@ -681,7 +694,7 @@ impl Report {
         ui.horizontal_wrapped(|ui| {
             ui.label(self.matrix_conditioning_text());
             if ui.button(COPY_RESULT_LABEL).clicked() {
-                ui.ctx().copy_text(self.operator_text(history));
+                ui.ctx().copy_text(self.operator_text(history, sessions));
             }
             ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });

@@ -634,6 +634,7 @@ impl BalancePanel {
         }
         ui.label(format!("{LOAD_ANGLE_CONVENTION} Сохраняйте радиус установки."));
         if calibration_changed {
+            self.sessions.calibration_changed();
             self.installed = InstalledFields::default();
             self.preview = ResidualPreview::default();
             self.influence = None;
@@ -683,7 +684,13 @@ impl BalancePanel {
         show_status(ui, &self.status);
         if let Some(report) = &mut self.report {
             let channel = report.setup.channel;
-            if report.show(ui, &self.history, &mut self.preview, &mut self.installed) {
+            if report.show(
+                ui,
+                &self.history,
+                &self.sessions,
+                &mut self.preview,
+                &mut self.installed,
+            ) {
                 self.status = Some(Ok(TRANSFER_PREVIEW_STATUS.into()));
             }
             self.history.show(
@@ -1062,7 +1069,11 @@ impl Report {
         })
     }
 
-    fn operator_text(&self, history: &History<RunRef, Installed<1>, ControlResult>) -> String {
+    fn operator_text(
+        &self,
+        history: &History<RunRef, Installed<1>, ControlResult>,
+        sessions: &Picker,
+    ) -> String {
         let correction = self.balance.correction;
         let uncertainty = self.balance.uncertainty;
         let mut text = format!(
@@ -1076,6 +1087,7 @@ impl Report {
             "Коэффициент влияния",
             self.balance.influence.components(),
         );
+        writeln!(text, "{}", sessions.calibration_source(Mode::OnePlane)).unwrap();
         writeln!(text, "Калибровочные пуски").unwrap();
         let channel = self.setup.channel;
         write_run_iq_intervals(
@@ -1120,6 +1132,7 @@ impl Report {
         &mut self,
         ui: &mut egui::Ui,
         history: &History<RunRef, Installed<1>, ControlResult>,
+        sessions: &Picker,
         preview: &mut ResidualPreview,
         fields: &mut InstalledFields<1>,
     ) -> bool {
@@ -1138,7 +1151,7 @@ impl Report {
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Корректирующий груз · {}°", balance.correction));
             if ui.button(COPY_RESULT_LABEL).clicked() {
-                ui.ctx().copy_text(self.operator_text(history));
+                ui.ctx().copy_text(self.operator_text(history, sessions));
             }
             ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });
@@ -1840,6 +1853,100 @@ mod tests {
                 assert_copied_influence(&ui.copy_balance_result(), &expected);
             }
         }
+    }
+
+    fn assert_copied_calibration_source(text: &str, expected: &str) {
+        let sources: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("Источник калибровки · "))
+            .collect();
+        assert_eq!(sources, [expected], "{text}");
+    }
+
+    fn exercise_copied_calibration_source<'a>(
+        dir: &Path,
+        mode: Mode,
+        session: &impl serde::Serialize,
+        runs: impl Iterator<Item = &'a RunRef>,
+        trial: &RunRef,
+    ) {
+        let first = "Калибровка А";
+        let second = "Калибровка Б";
+        let legacy = SessionFile::Legacy.filename(mode);
+        let json = serde_json::to_vec(session).unwrap();
+        for name in [first, second] {
+            let file = SessionFile::Named(SessionName::parse(name).unwrap());
+            fs::write(dir.join(file.filename(mode)), &json).unwrap();
+        }
+        fs::write(dir.join(&legacy), &json).unwrap();
+
+        let replacement = "099.parquet";
+        fs::copy(dir.join(&trial.filename), dir.join(replacement)).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = runs
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let replacement_index = shared.recordings.len();
+        shared
+            .recordings
+            .push(load_recording(&dir.join(replacement), None));
+
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        if matches!(mode, Mode::TwoPlanes) {
+            ui.click("Две плоскости", 0);
+        }
+        ui.open_legacy(&legacy);
+        ui.click("Рассчитать", 0);
+        assert_copied_calibration_source(&ui.copy_balance_result(), &format!("Прежний JSON ({legacy})"));
+        for name in [first, second] {
+            ui.open_session(name);
+            ui.click("Рассчитать", 0);
+            assert_copied_calibration_source(&ui.copy_balance_result(), name);
+        }
+
+        ui.name_session(second, "Черновое имя");
+        assert_copied_calibration_source(&ui.copy_balance_result(), second);
+        ui.view_run(replacement_index, Some(trial.window.clone()));
+        ui.click("Назначить", 1);
+        ui.click("Рассчитать", 0);
+        let copied = ui.copy_balance_result();
+        assert_copied_calibration_source(&copied, "расчёт по текущим назначениям пусков");
+        assert!(copied.contains(replacement), "{copied}");
+
+        ui.name_session("Черновое имя", second);
+        ui.click("Обновить сеанс", 0);
+        assert_copied_calibration_source(&ui.copy_balance_result(), second);
+    }
+
+    #[test]
+    fn copied_calibration_source_one_plane() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = session_rig::write_fixture(dir);
+        session.history = SavedHistory::default();
+        exercise_copied_calibration_source(
+            dir,
+            Mode::OnePlane,
+            &session,
+            session.setup.runs(),
+            &session.setup.with_trial,
+        );
+    }
+
+    #[test]
+    fn copied_calibration_source_two_planes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = two_plane_rig::session_fixture(dir, Acquisition::Together);
+        session.history = SavedHistory::default();
+        exercise_copied_calibration_source(
+            dir,
+            Mode::TwoPlanes,
+            &session,
+            session.setup.references(),
+            &session.setup.calibration[1].first,
+        );
     }
 
     fn assert_copied_run_iq_intervals(text: &str, dir: &Path, role: &str, run: &RunRef, channel: Channel) {
@@ -4294,6 +4401,8 @@ mod tests {
             assert_copied_run_iq_intervals(&calibration_text, dir, role, run, Channel::Ch0);
         }
         assert_eq!(calibration_text.matches("Интервалы 1× по диску IQ").count(), 2);
+        let saved_calibration_text = ui.copy_balance_result();
+        assert_copied_calibration_source(&saved_calibration_text, first);
         for (recording, slot) in [(3, 0), (4, 1)] {
             ui.view_run(recording, None);
             ui.click("Назначить", slot);
@@ -4386,7 +4495,7 @@ mod tests {
         }
         assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
         let draft = ui.copy_balance_result();
-        assert!(draft.starts_with(&calibration_text));
+        assert!(draft.starts_with(&saved_calibration_text));
         assert_copied_lines(&draft, &["Докоррекция · 0.50 г @ 20.0°"]);
         assert_copied_residual(&draft, "Остаток 1× · ", 75.0);
         assert_copied_control_prediction(&draft, &output, 0);
@@ -4537,7 +4646,7 @@ mod tests {
         ui.click("Балансировка", 0);
         ui.open_session(first);
         let copied = ui.copy_balance_result();
-        assert!(copied.starts_with(&calibration_text));
+        assert!(copied.starts_with(&saved_calibration_text));
         let assert_control_intervals = |text: &str, index: ControlIndex| {
             let run: RunRef = serde_json::from_value(entries[index.0]["runs"].clone()).unwrap();
             assert_copied_run_iq_intervals(text, dir, "Контрольный пуск", &run, Channel::Ch0);
@@ -4578,7 +4687,7 @@ mod tests {
         assert_rendered_weight(&output, "Докоррекция", 0.58, 20.0);
         ui.scroll("Контрольный пуск 1", 400.0);
         let copied = ui.copy_balance_result();
-        assert!(copied.starts_with(&calibration_text));
+        assert!(copied.starts_with(&saved_calibration_text));
         assert_control_intervals(&copied, ControlIndex(0));
         assert_copied_lines(
             &copied,

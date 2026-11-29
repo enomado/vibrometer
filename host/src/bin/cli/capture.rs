@@ -8,7 +8,6 @@ use vibro_receiver::capture_summary::{
     CaptureSummary,
     JOURNAL_TIMELINE_TITLE,
     LOSS_BOUNDARY_NOTE,
-    LossCount,
     NO_KEYPHASOR_INTERVAL,
     SAMPLE_GAPS_TITLE,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
@@ -16,6 +15,7 @@ use vibro_receiver::capture_summary::{
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
+    loss_details,
 };
 use vibro_receiver::recording_file::{
     Recording,
@@ -154,16 +154,6 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         writeln!(out, "    {entry}")?;
     }
     Ok(())
-}
-
-fn loss_details(losses: &[LossCount; 5]) -> Option<String> {
-    let details = losses
-        .iter()
-        .filter(|loss| loss.is_reported())
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    (!details.is_empty()).then_some(details)
 }
 
 fn write_unknown_ranges(out: &mut impl Write, reason: impl fmt::Display) -> io::Result<()> {

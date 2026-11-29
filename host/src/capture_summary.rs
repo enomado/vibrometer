@@ -794,6 +794,16 @@ impl fmt::Display for LossCount {
     }
 }
 
+pub fn loss_details(losses: &[LossCount; 5]) -> Option<String> {
+    let details = losses
+        .iter()
+        .filter(|loss| loss.is_reported())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!details.is_empty()).then_some(details)
+}
+
 fn empty_loss_counts() -> [LossCount; 5] {
     [
         "Очередь сэмплов",

@@ -44,6 +44,7 @@ use capture_rig::{
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_keyphasor_intervals,
+    recording_with_epoch_losses,
     recording_with_epoch_saturation_counts,
     recording_with_gain_change,
     verified_range_start_reason_cases,
@@ -290,30 +291,7 @@ fn read_capture_summary(dir: &Path) -> String {
 #[test]
 fn capture_epoch_losses_cli() {
     let dir = tempfile::tempdir().unwrap();
-    let mut rec = recording_with_gain_change();
-    let end_first = BOUNDARY - 8000;
-    let point_loss = |tick, kind, count| {
-        CaptureEvent::Loss(CaptureLoss {
-            kind,
-            count,
-            first_tick: tick,
-            last_tick: tick,
-        })
-    };
-    rec.capture.as_mut().unwrap().events = vec![
-        point_loss(end_first, CaptureLossKind::SampleQueue, 2),
-        point_loss(BOUNDARY - 4000, CaptureLossKind::SampleSpi, 3),
-        CaptureEvent::JournalGap(CaptureJournalGap {
-            first_tick:          end_first,
-            last_tick:           BOUNDARY,
-            omitted_transitions: 1,
-            losses:              CaptureLosses {
-                sample_queue: 7,
-                ..CaptureLosses::default()
-            },
-        }),
-        point_loss(BOUNDARY, CaptureLossKind::SampleQueue, 5),
-    ];
+    let rec = recording_with_epoch_losses();
     write_parquet(&dir.path().join("001.parquet"), &rec);
     let out = read_capture_summary(dir.path());
     let mut rows = out.lines().map(str::trim);

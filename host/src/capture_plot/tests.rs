@@ -55,6 +55,7 @@ use capture_rig::{
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_keyphasor_intervals,
+    recording_with_epoch_losses,
     recording_with_epoch_saturation_counts,
     recording_with_gain_change,
     verified_capture_fraction_cases,
@@ -1042,6 +1043,39 @@ fn capture_epoch_keyphasor_counts_panel() {
     let (_, output) = render(parquet_round_trip(&legacy_recording(&rec)), false, &[]);
     assert_shown(&output, "Число меток оборота по эпохам и между ними неизвестно");
     assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with("Эпоха ")));
+}
+
+#[test]
+fn capture_epoch_losses_panel() {
+    let rec = parquet_round_trip(&recording_with_epoch_losses());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
+    let epochs_and_losses: Vec<_> = text_shapes(&output)
+        .map(|shape| shape.galley.text())
+        .filter(|row| {
+            row.starts_with("Эпоха ")
+                || row.starts_with("Потери")
+                || row.starts_with("Очередь ")
+                || row.starts_with("Ошибки RDATA")
+                || row.starts_with("Отсчёты без тика")
+                || row.starts_with("Таймауты DRDY")
+        })
+        .collect();
+    assert_eq!(epochs_and_losses.len(), 10, "{epochs_and_losses:?}");
+    assert!(epochs_and_losses[0].starts_with("Эпоха 1 ·"));
+    assert_eq!(epochs_and_losses[1], "Потери по журналу · Очередь сэмплов · 2");
+    assert!(epochs_and_losses[2].starts_with("Эпоха 2 ·"));
+    assert_eq!(epochs_and_losses[3], "Потери по журналу · Очередь сэмплов · 5");
+    assert_eq!(
+        epochs_and_losses[4..],
+        [
+            "Потери, учтённые журналом в границах записи  │  Потери без привязки к эпохе · Очередь сэмплов · 7, Ошибки RDATA · 3",
+            "Очередь сэмплов · 14",
+            "Очередь меток оборота · 0",
+            "Ошибки RDATA · 3",
+            "Отсчёты без тика · 0",
+            "Таймауты DRDY · 0",
+        ]
+    );
 }
 
 #[test]
