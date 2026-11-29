@@ -31,6 +31,26 @@ impl fmt::Display for CorrectionUncertainty {
     }
 }
 
+/// Отклик пробного груза и радиус разброса разности IQ, в LSB при PGA 1.
+pub struct TrialResponse {
+    pub magnitude: f64,
+    pub spread:    f64,
+}
+
+impl TrialResponse {
+    pub fn between(initial: &RunMeasurement, with_trial: &RunMeasurement) -> Self {
+        Self {
+            magnitude: (with_trial.vector - initial.vector).amplitude,
+            spread:    initial.iq_std + with_trial.iq_std,
+        }
+    }
+
+    /// Нуль лежит вне диска разброса отклика, если расстояние больше его радиуса.
+    pub fn is_distinguishable(&self) -> bool {
+        self.magnitude > self.spread
+    }
+}
+
 /// Радиус разброса разности «измерение − прогноз» в LSB при PGA 1.
 pub fn control_residual_spread(
     initial: &RunMeasurement,

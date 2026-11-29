@@ -54,6 +54,7 @@ use super::{
     show_iq_warning,
     show_rpm_warning,
     show_status,
+    show_trial_response,
     trial_fields,
 };
 use crate::recording::Shared;
@@ -75,6 +76,13 @@ struct RunSlots {
 }
 
 impl RunSlots {
+    fn measurements(&self, acquisition: Acquisition) -> [Option<&RunMeasurement>; 2] {
+        match acquisition {
+            Acquisition::Together => [Channel::Ch0, Channel::Ch1].map(|ch| self.first.measurement(ch)),
+            Acquisition::MoveSensor(ch) => [&self.first, &self.second].map(|slot| slot.measurement(ch)),
+        }
+    }
+
     fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -439,8 +447,16 @@ impl Panel {
         let [initial_role, trial_roles @ ..] = CALIBRATION_LABELS;
         calibration_changed |= initial.ui(ui, initial_role, self.acquisition, &mut rows, None);
         let reference = Some(&initial.first);
+        let initial_measurements = initial.measurements(self.acquisition);
         for (role, slot) in trial_roles.into_iter().zip(trials) {
             calibration_changed |= slot.ui(ui, role, self.acquisition, &mut rows, reference);
+            for (i, (initial, with_trial)) in initial_measurements
+                .into_iter()
+                .zip(slot.measurements(self.acquisition))
+                .enumerate()
+            {
+                show_trial_response(ui, &format!("{role} · опора {}", i + 1), initial, with_trial);
+            }
         }
         calibration_changed |= ui
             .add_enabled_ui(editable, |ui| {

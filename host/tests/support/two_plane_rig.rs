@@ -44,6 +44,17 @@ pub(super) const INSTALLED: [Mass; 2] = [
     },
 ];
 
+/// Отклонения ±A на двух оборотах внутри тестового окна сохраняют средний 1×.
+/// Нуль синуса у метки уменьшает влияние интерполяции соседних сэмплов.
+pub(super) fn iq_perturbation(psi: f64, amplitude: f64) -> f64 {
+    let delta = match psi.div_euclid(TAU) as i64 {
+        19 => amplitude,
+        20 => -amplitude,
+        _ => 0.0,
+    };
+    delta * psi.sin()
+}
+
 /// Отдельные коэффициент и фаза для пути от каждой плоскости к каждой опоре.
 pub(super) struct TwoPlaneRig([[Rig; 2]; 2]);
 
@@ -108,15 +119,7 @@ impl TwoPlaneRig {
                         + load.map_or(0.0, |mass| rig.displacement(&[mass], psi))
                 })
                 .sum();
-            // Два полных оборота внутри выделения имеют отклонения ±A.
-            // Средний 1× сохраняется, а выборочное СКО равно A·√(2/(n−1)).
-            let delta = match psi.div_euclid(TAU) as i64 {
-                19 => scatter,
-                20 => -scatter,
-                _ => 0.0,
-            };
-            // Нуль синуса у метки уменьшает влияние интерполяции соседних сэмплов.
-            mean + delta * psi.sin()
+            mean + iq_perturbation(psi, scatter)
         };
         let [first, second] = self.0;
         let [scatter_first, scatter_second] = iq_scatter;

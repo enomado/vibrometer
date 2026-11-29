@@ -21,6 +21,7 @@ use vibro_analysis::balance::influence::{
 };
 use vibro_receiver::balancing::uncertainty::{
     CorrectionUncertainty,
+    TrialResponse,
     control_residual_spread,
 };
 use vibro_receiver::balancing::{
@@ -191,6 +192,19 @@ impl RunSlot {
         match &self.checked.as_ref()?.1 {
             Ok(RunVectors::Single(run) | RunVectors::Pair([run, _])) => Some(run.rpm),
             Err(_) => None,
+        }
+    }
+
+    fn measurement(&self, channel: Channel) -> Option<&RunMeasurement> {
+        match self.checked.as_ref()? {
+            (RunChannels::Single(cached), Ok(RunVectors::Single(run))) if *cached == channel => Some(run),
+            (RunChannels::Pair, Ok(RunVectors::Pair([first, second]))) => {
+                Some(match channel {
+                    Channel::Ch0 => first,
+                    Channel::Ch1 => second,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -536,7 +550,7 @@ impl BalancePanel {
             .id(egui::Id::unique("balance_panel"))
             .open(&mut open)
             .default_width(680.0)
-            .default_height(730.0)
+            .default_height(810.0)
             .vscroll(true)
             .show(ctx, |ui| self.ui(ui, current.as_ref(), shared, &mut chart_run));
         self.open = open;
@@ -601,6 +615,12 @@ impl BalancePanel {
             channels,
             &mut rows,
             self.initial.rpm(),
+        );
+        show_trial_response(
+            ui,
+            "Пробный",
+            self.initial.measurement(self.channel),
+            self.with_trial.measurement(self.channel),
         );
         calibration_changed |= ui
             .add_enabled_ui(editable, |ui| {
@@ -819,6 +839,36 @@ fn show_iq_warning(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
     }
 }
 
+fn show_trial_response(
+    ui: &mut egui::Ui,
+    role: &str,
+    initial: Option<&RunMeasurement>,
+    with_trial: Option<&RunMeasurement>,
+) {
+    let (Some(initial), Some(with_trial)) = (initial, with_trial) else {
+        return;
+    };
+    let response = TrialResponse::between(initial, with_trial);
+    let distinguishable = response.is_distinguishable();
+    let verdict = if distinguishable {
+        "различим"
+    } else {
+        "неразличим"
+    };
+    let label = egui::RichText::new(format!(
+        "{role} · отклик 1× {:.2} LSB · сумма радиусов IQ {:.2} LSB · {verdict}",
+        response.magnitude, response.spread,
+    ));
+    let label = if distinguishable {
+        label
+    } else {
+        label.color(ui.visuals().warn_fg_color)
+    };
+    ui.label(label).on_hover_text(
+        "Отклик различим, если модуль разности средних IQ-векторов больше суммы радиусов разброса двух пусков. LSB при PGA 1.",
+    );
+}
+
 fn show_rpm_warning(ui: &mut egui::Ui, role: &str, reference: Option<Rpm>, rpm: Rpm) {
     let Some(reference) = reference else { return };
     let change = relative_rpm_change(reference, rpm);
@@ -955,6 +1005,7 @@ mod tests {
         INSTALLED,
         TRIALS,
         TwoPlaneRig,
+        iq_perturbation,
     };
     use super::*;
     use crate::VibroApp;
@@ -1113,6 +1164,30 @@ mod tests {
         for (amplitude, expected) in actual.into_iter().zip(expected) {
             assert!((amplitude - expected).abs() < 0.1, "{prefix} · {amplitude}");
         }
+    }
+
+    fn assert_trial_response(
+        output: &egui::FullOutput,
+        role: &str,
+        magnitude: f64,
+        spread: f64,
+        verdict: &str,
+    ) {
+        let prefix = format!("{role} · отклик 1× ");
+        let text = text_shapes(output)
+            .find_map(|shape| shape.galley.job.text.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("нет строки {prefix}"));
+        let (shown_magnitude, rest) = text.split_once(" LSB · сумма радиусов IQ ").unwrap();
+        let (shown_spread, shown_verdict) = rest.split_once(" LSB · ").unwrap();
+        assert!(
+            (shown_magnitude.parse::<f64>().unwrap() - magnitude).abs() < 0.1,
+            "{text}"
+        );
+        assert!(
+            (shown_spread.parse::<f64>().unwrap() - spread).abs() < 0.3,
+            "{text}"
+        );
+        assert_eq!(shown_verdict, verdict, "{role}");
     }
 
     fn assert_run_on_chart(ui: &mut Harness, run: &RunRef, channel: Channel, expected: RunMeasurement) {
@@ -1501,6 +1576,62 @@ mod tests {
     }
 
     #[test]
+    fn balance_compares_trial_response_with_iq_spread_before_calculation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::new();
+        let window = Selection {
+            t_from: 0.30,
+            t_to:   0.56,
+        };
+        for (name, response, scatter) in [
+            ("010.parquet", 0.0, 140.0),
+            ("011.parquet", 100.0, 25.0),
+            ("012.parquet", 100.0, 140.0),
+        ] {
+            let mut rec = super::rig::recording(8, name, 5, |psi| {
+                // Квадратурный отклик меняет фазу при малом изменении амплитуды.
+                [
+                    800.0 * psi.cos() + response * psi.sin() + iq_perturbation(psi, scatter),
+                    0.0,
+                ]
+            });
+            rec.selection = Some(window.clone());
+            let path = dir.path().join(name);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.view_run(0, Some(window.clone()));
+        ui.click("Назначить", 0);
+        // В окне 12 полных оборотов. Сумма двух СКО для рассеянного пуска
+        // превышает 100 LSB, хотя каждое СКО по отдельности меньше отклика.
+        let sample_factor = (2.0_f64 / 11.0).sqrt();
+        for (index, trial_scatter, verdict) in [(1, 25.0, "различим"), (2, 140.0, "неразличим")]
+        {
+            ui.view_run(index, Some(window.clone()));
+            ui.click("Назначить", 1);
+            let output = ui.frame(Vec::new());
+            assert_trial_response(
+                &output,
+                "Пробный",
+                100.0,
+                (140.0 + trial_scatter) * sample_factor,
+                verdict,
+            );
+            let trial = ui.app.balance.with_trial.measurement(Channel::Ch0).unwrap();
+            assert!((trial.rpm.as_f64() - 3000.0).abs() < 0.1);
+            assert!(ui.app.balance.mass.is_empty());
+            assert!(ui.app.balance.report.is_none());
+        }
+
+        ui.click("Снять", 1);
+        let output = ui.frame(Vec::new());
+        assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Пробный · отклик 1×")));
+    }
+
+    #[test]
     fn balance_panel_calibrates_and_restores_session() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
@@ -1878,7 +2009,7 @@ mod tests {
 
     const TWO_PLANE_SCATTER: [[f64; 2]; 4] = [[12.0, 36.0], [18.0, 50.0], [30.0, 65.0], [24.0, 50.0]];
 
-    fn two_plane_panel(
+    fn two_plane_panel_with_runs(
         dir: &Path,
         rig: &TwoPlaneRig,
         moved_sensor: bool,
@@ -1903,6 +2034,16 @@ mod tests {
             ui.view_run(i, selection);
             ui.click("Назначить", i);
         }
+        ui
+    }
+
+    fn two_plane_panel(
+        dir: &Path,
+        rig: &TwoPlaneRig,
+        moved_sensor: bool,
+        iq_scatter: [[f64; 2]; 4],
+    ) -> Harness {
+        let mut ui = two_plane_panel_with_runs(dir, rig, moved_sensor, iq_scatter);
         for (field, value) in [("Масса", "3"), ("Угол", "60"), ("Масса", "3,5"), ("Угол", "110")]
         {
             ui.click(field, 0);
@@ -1910,6 +2051,34 @@ mod tests {
         }
         ui.click("Рассчитать", 0);
         ui
+    }
+
+    #[test]
+    fn two_plane_panel_compares_each_trial_response_before_calculation() {
+        let rig = TwoPlaneRig::new();
+        let scatter = [[40.0, 30.0], [15.0, 420.0], [760.0, 20.0], [0.0, 0.0]];
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ui = two_plane_panel_with_runs(dir.path(), &rig, moved_sensor, scatter);
+            let output = ui.frame(Vec::new());
+            let first_factor = (2.0_f64 / 11.0).sqrt();
+            let second_factor = if moved_sensor {
+                (2.0_f64 / 9.0).sqrt()
+            } else {
+                first_factor
+            };
+            for (role, response, spread, verdict) in [
+                ("Пробный 1 · опора 1", 450.0, 55.0 * first_factor, "различим"),
+                ("Пробный 1 · опора 2", 165.0, 450.0 * second_factor, "неразличим"),
+                ("Пробный 2 · опора 1", 297.5, 800.0 * first_factor, "неразличим"),
+                ("Пробный 2 · опора 2", 455.0, 50.0 * second_factor, "различим"),
+            ] {
+                assert_trial_response(&output, role, response, spread, verdict);
+            }
+            assert!(
+                text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Корректирующий груз"))
+            );
+        }
     }
 
     fn two_plane_iq_spreads(ui: &Harness, moved_sensor: bool) -> [[f64; 2]; 4] {
