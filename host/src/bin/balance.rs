@@ -22,18 +22,22 @@ use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
     TwoPlaneMeasurements,
     balance_1plane,
-    measure_run,
-    measure_run_pair,
     whole_recording,
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
-    Recording,
     Selection,
     try_load_recording,
 };
-use vibro_receiver::run_estimate::RunMeasurement;
-use vibro_types::AngleDeg;
+use vibro_receiver::run_estimate::{
+    RunLimits,
+    RunMeasurement,
+    measure_recording,
+};
+use vibro_types::{
+    AngleDeg,
+    Rpm,
+};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ChannelArg {
@@ -91,6 +95,10 @@ struct OnePlaneArgs {
     /// Канал АЦП.
     #[arg(long, value_enum, default_value_t = ChannelArg::Ch0)]
     channel: ChannelArg,
+
+    /// Без сохранённого выделения подобрать окно пробного пуска по начальным оборотам.
+    #[arg(long)]
+    match_rpm: bool,
 }
 
 #[derive(Subcommand)]
@@ -126,6 +134,9 @@ struct TwoPlaneArgs {
     /// Канал при перестановке датчика, по умолчанию ch0.
     #[arg(long, value_enum)]
     channel:      Option<ChannelArg>,
+    /// Без сохранённых выделений подобрать окна пробных и контрольного пусков по начальным оборотам опоры 1.
+    #[arg(long)]
+    match_rpm:    bool,
 }
 
 #[derive(Clone, Copy)]
@@ -153,40 +164,67 @@ impl RunNumbers {
         }
     }
 
-    fn measure(self, dir: &Path, channel: Channel) -> anyhow::Result<[RunMeasurement; 2]> {
+    fn measure(
+        self,
+        dir: &Path,
+        channel: Channel,
+        reference_rpm: Option<Rpm>,
+    ) -> anyhow::Result<[RunMeasurement; 2]> {
         match self {
             Self::Together(num) => {
-                let (rec, window) = read_run(dir, num)?;
-                let runs = measure_run_pair(&rec, &window).with_context(|| format!("запись {num:03}"))?;
+                let (runs, window) = read_run(dir, num, [Channel::Ch0, Channel::Ch1], reference_rpm)?;
                 print_run(format_args!("{num:03} · опора 1/ch0"), &window, runs[0]);
                 print_run(format_args!("{num:03} · опора 2/ch1"), &window, runs[1]);
                 Ok(runs)
             }
             Self::Separate([first, second]) => {
-                let first = measure(dir, first, channel, format_args!("{first:03} · опора 1"))?;
-                let second = measure(dir, second, channel, format_args!("{second:03} · опора 2"))?;
+                let first = measure(
+                    dir,
+                    first,
+                    channel,
+                    reference_rpm,
+                    format_args!("{first:03} · опора 1"),
+                )?;
+                let second = measure(
+                    dir,
+                    second,
+                    channel,
+                    reference_rpm,
+                    format_args!("{second:03} · опора 2"),
+                )?;
                 Ok([first, second])
             }
         }
     }
 }
 
-fn read_run(dir: &Path, num: u32) -> anyhow::Result<(Recording, Selection)> {
+fn read_run<const N: usize>(
+    dir: &Path,
+    num: u32,
+    channels: [Channel; N],
+    reference_rpm: Option<Rpm>,
+) -> anyhow::Result<([RunMeasurement; N], Selection)> {
     let path = dir.join(format!("{num:03}.parquet"));
     let rec = try_load_recording(&path, None)?;
     anyhow::ensure!(!rec.samples.is_empty(), "в {} нет сэмплов", path.display());
-    let window = rec.selection.clone().unwrap_or_else(|| whole_recording(&rec));
-    Ok((rec, window))
+    let limits = RunLimits::default();
+    let measured = if let (None, Some(reference)) = (&rec.selection, reference_rpm) {
+        measure_recording(&rec, None, limits.with_reference_rpm(reference), channels)
+    } else {
+        let window = rec.selection.clone().unwrap_or_else(|| whole_recording(&rec));
+        measure_recording(&rec, Some(&window), limits, channels).map(|(runs, _)| (runs, window))
+    };
+    measured.with_context(|| format!("запись {num:03}.parquet"))
 }
 
 fn measure(
     dir: &Path,
     num: u32,
     channel: Channel,
+    reference_rpm: Option<Rpm>,
     label: fmt::Arguments<'_>,
 ) -> anyhow::Result<RunMeasurement> {
-    let (rec, window) = read_run(dir, num)?;
-    let run = measure_run(&rec, &window, channel).with_context(|| format!("запись {num:03}"))?;
+    let ([run], window) = read_run(dir, num, [channel], reference_rpm)?;
     print_run(label, &window, run);
     Ok(run)
 }
@@ -241,8 +279,15 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         args.trial_angle.expect("угол обязателен"),
     )?;
     let channel = args.channel.into();
-    let initial = measure(dir, initial, channel, format_args!("{initial:03}"))?;
-    let with_trial = measure(dir, with_trial, channel, format_args!("{with_trial:03}"))?;
+    let initial = measure(dir, initial, channel, None, format_args!("{initial:03}"))?;
+    let reference_rpm = args.match_rpm.then_some(initial.rpm);
+    let with_trial = measure(
+        dir,
+        with_trial,
+        channel,
+        reference_rpm,
+        format_args!("{with_trial:03}"),
+    )?;
     print_trial_response(format_args!("Пробный пуск · опора 1"), &initial, &with_trial);
     let result = balance_1plane(&initial, &with_trial, trial)?;
 
@@ -291,10 +336,11 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
         trial_weight(args.trial2_mass, args.trial2_angle)?,
     ];
     let channel = args.channel.unwrap_or(ChannelArg::Ch0).into();
-    let initial = args.initial.measure(dir, channel)?;
+    let initial = args.initial.measure(dir, channel, None)?;
+    let reference_rpm = args.match_rpm.then_some(initial[0].rpm);
     let trials = [
-        args.trial1.measure(dir, channel)?,
-        args.trial2.measure(dir, channel)?,
+        args.trial1.measure(dir, channel, reference_rpm)?,
+        args.trial2.measure(dir, channel, reference_rpm)?,
     ];
     for (plane, trial) in trials.iter().enumerate() {
         for (support, (initial, trial)) in initial.iter().zip(trial).enumerate() {
@@ -308,7 +354,10 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
     let runs = TwoPlaneMeasurements {
         initial,
         trials,
-        control: args.control.map(|run| run.measure(dir, channel)).transpose()?,
+        control: args
+            .control
+            .map(|run| run.measure(dir, channel, reference_rpm))
+            .transpose()?,
     };
     if let Some(warning) = runs.rpm_warning() {
         eprintln!("ВНИМАНИЕ. {warning}");

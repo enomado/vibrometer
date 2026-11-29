@@ -32,11 +32,14 @@ use vibro_receiver::recording_file::{
     Selection,
     write_parquet,
 };
+use vibro_types::SampleRateHz;
 
 #[path = "support/capture_rig.rs"]
 mod capture_rig;
 #[path = "support/balancing_rig.rs"]
 mod rig;
+#[path = "support/steady_rig.rs"]
+mod steady_rig;
 #[path = "support/two_plane_rig.rs"]
 mod two_plane_rig;
 
@@ -47,6 +50,12 @@ fn cli(dir: &Path, args: &[&str]) -> Output {
         .arg(dir)
         .output()
         .unwrap()
+}
+
+fn one_plane_cli(dir: &Path, trial: &str, extra: &[&str]) -> Output {
+    let mut args = vec!["10", trial, "--trial-mass", "3", "--trial-angle", "60"];
+    args.extend(extra);
+    cli(dir, &args)
 }
 
 fn two_plane_cli(dir: &Path, runs: [&str; 3], extra: &[&str]) -> Output {
@@ -88,6 +97,15 @@ fn corrections(text: &str, role: &str) -> [Mass; 2] {
             angle_deg: angle.parse().unwrap(),
         }
     })
+}
+
+fn assert_corrections(output: &str, role: &str, expected: [(f64, f64); 2]) -> [Mass; 2] {
+    let measured = corrections(output, role);
+    for (mass, (grams, angle)) in measured.into_iter().zip(expected) {
+        assert!((mass.grams - grams).abs() < 0.02);
+        assert!((mass.angle_deg - angle).abs() < 0.5);
+    }
+    measured
 }
 
 fn assert_trial_response(output: &str, role: &str, magnitude: f64, spread: f64, distinguishable: bool) {
@@ -135,11 +153,7 @@ fn balance_cli_corrects_both_supports_from_either_acquisition() {
         if moved_sensor {
             assert!(stdout.contains("031 · опора 2 · окно 0.34–0.56 с"));
         }
-        let correction = corrections(&stdout, "Корректирующий груз");
-        for (estimated, (grams, angle)) in correction.into_iter().zip([(4.0, 20.0), (2.5, 135.0)]) {
-            assert!((estimated.grams - grams).abs() < 0.02);
-            assert!((estimated.angle_deg - angle).abs() < 0.5);
-        }
+        let correction = assert_corrections(&stdout, "Корректирующий груз", [(4.0, 20.0), (2.5, 135.0)]);
         let corrected = rig.run(correction.map(Some), moved_sensor, 38, [0.0; 2]);
         let measured = |records: &[Recording]| {
             if moved_sensor {
@@ -156,12 +170,102 @@ fn balance_cli_corrects_both_supports_from_either_acquisition() {
             let residual = after.vector.amplitude / initial.vector.amplitude;
             assert!(residual < 0.05, "остаток {residual:.3}");
         }
-        let trim = corrections(&stdout, "Докоррекция");
-        for (estimated, angle) in trim.into_iter().zip([20.0, 135.0]) {
-            assert!((estimated.grams - 0.5).abs() < 0.02);
-            assert!((estimated.angle_deg - angle).abs() < 0.5);
+        assert_corrections(&stdout, "Докоррекция", [(0.5, 20.0), (0.5, 135.0)]);
+    }
+}
+
+#[test]
+fn balance_cli_matches_trial_and_control_windows_on_both_supports() {
+    let rig = TwoPlaneRig::new();
+    for moved_sensor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut records = rig.write_runs(dir.path(), moved_sensor, [[0.0; 2]; 4]);
+        let initial_records = if moved_sensor { 2 } else { 1 };
+        for rec in &mut records[initial_records..] {
+            rec.selection = None;
+            write_parquet(&dir.path().join(&rec.filename), rec);
+        }
+        let (runs, control) = if moved_sensor {
+            (["30,31", "32,33", "34,35"], "36,37")
+        } else {
+            (["30", "32", "34"], "36")
+        };
+        let stdout = assert_success(two_plane_cli(
+            dir.path(),
+            runs,
+            &["--match-rpm", "--control", control],
+        ));
+        assert_corrections(&stdout, "Корректирующий груз", [(4.0, 20.0), (2.5, 135.0)]);
+        assert_corrections(&stdout, "Докоррекция", [(0.5, 20.0), (0.5, 135.0)]);
+        for num in [32, 34, 36] {
+            if moved_sensor {
+                assert!(
+                    stdout.contains(&format!("{num:03} · опора 1 · окно 0.02–0.58 с")),
+                    "{stdout}"
+                );
+                let second = num + 1;
+                assert!(
+                    stdout.contains(&format!("{second:03} · опора 2 · окно 0.03–0.59 с")),
+                    "{stdout}"
+                );
+            } else {
+                for (support, channel) in [(1, "ch0"), (2, "ch1")] {
+                    assert!(
+                        stdout.contains(&format!(
+                            "{num:03} · опора {support}/{channel} · окно 0.02–0.58 с"
+                        )),
+                        "{stdout}"
+                    );
+                }
+            }
         }
     }
+}
+
+#[test]
+fn balance_cli_names_second_support_recording_without_matching_rpm() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = TwoPlaneRig::new();
+    let records = rig.write_runs(dir.path(), true, [[0.0; 2]; 4]);
+    for mut rec in records.into_iter().filter(|rec| {
+        matches!(
+            rec.filename.as_str(),
+            "031.parquet" | "032.parquet" | "033.parquet"
+        )
+    }) {
+        if rec.filename != "032.parquet" {
+            let base = rec.samples[0].tick;
+            for tick in rec
+                .samples
+                .iter_mut()
+                .map(|s| &mut s.tick)
+                .chain(&mut rec.kp_ticks)
+            {
+                *tick = base + (*tick - base) * 2;
+            }
+            rec.sample_rate = SampleRateHz(1000);
+        }
+        // Начальный замер опоры 2 имеет другую скорость. Эталон для подбора
+        // берётся с опоры 1, поэтому на ней пробный пуск 032 проходит.
+        rec.selection = rec
+            .selection
+            .filter(|_| rec.filename == "031.parquet")
+            .map(|window| {
+                Selection {
+                    t_from: window.t_from * 2.0,
+                    t_to:   window.t_to * 2.0,
+                }
+            });
+        write_parquet(&dir.path().join(&rec.filename), &rec);
+    }
+    let output = two_plane_cli(dir.path(), ["30,31", "32,33", "34,35"], &["--match-rpm"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("запись 033.parquet"), "{stderr}");
+    assert!(stderr.contains("±1.0 % от 3000.0 об/мин"), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("032 · опора 1"));
+    assert!(!stdout.contains("Корректирующий груз"));
 }
 
 #[test]
@@ -254,12 +358,77 @@ fn balance_cli_keeps_legacy_one_plane_arguments() {
         let rec = rig.recording(&masses, 8, name);
         write_parquet(&dir.path().join(name), &rec);
     }
-    let stdout = assert_success(cli(
-        dir.path(),
-        &["10", "11", "--trial-mass", "3", "--trial-angle", "60"],
-    ));
+    let stdout = assert_success(one_plane_cli(dir.path(), "11", &[]));
     assert!(stdout.contains("4.00 г @ 20.0"));
     assert!(stdout.contains("Оценка погрешности по оборотам"));
+}
+
+#[test]
+fn balance_cli_matches_shorter_trial_plateau_unless_selection_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = steady_rig::recording_with_two_plateaus();
+    let [_, slow_window] = steady_rig::plateau_windows();
+    initial.selection = Some(slow_window);
+    for sample in &mut initial.samples {
+        sample.ch0.0 /= 2;
+    }
+    write_parquet(&dir.path().join("010.parquet"), &initial);
+
+    let mut trial = steady_rig::recording_with_continuous_plateaus();
+    write_parquet(&dir.path().join("011.parquet"), &trial);
+    let default = one_plane_cli(dir.path(), "11", &[]);
+    assert!(!default.status.success());
+    assert!(String::from_utf8_lossy(&default.stderr).contains("нестационарное окно"));
+
+    let stdout = assert_success(one_plane_cli(dir.path(), "11", &["--match-rpm"]));
+    assert!(stdout.contains("010 · окно 0.28–0.52 с"), "{stdout}");
+    let trial_line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("011 · окно "))
+        .unwrap();
+    let (bounds, measured) = trial_line.split_once(" с · ").unwrap();
+    let (from, to) = bounds.split_once('–').unwrap();
+    assert!(
+        from.parse::<f64>().unwrap() >= 2.5 && to.parse::<f64>().unwrap() > 5.6,
+        "{stdout}"
+    );
+    let (rpm_field, _) = measured.split_once(" об/мин").unwrap();
+    let (_, rpm) = rpm_field.rsplit_once(" · ").unwrap();
+    assert!((rpm.parse::<f64>().unwrap() - 1500.0).abs() <= 15.0, "{stdout}");
+    assert!(!stdout.contains("обороты пусков различаются"), "{stdout}");
+
+    // Сохранённое ручное окно имеет приоритет даже при несовпадении оборотов.
+    trial.selection = Some(Selection {
+        t_from: 0.4,
+        t_to:   1.2,
+    });
+    write_parquet(&dir.path().join("011.parquet"), &trial);
+    let stdout = assert_success(one_plane_cli(dir.path(), "11", &["--match-rpm"]));
+    assert!(stdout.contains("011 · окно 0.40–1.20 с"), "{stdout}");
+    assert!(
+        stdout.contains("обороты пусков различаются на 100.0 %"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn balance_cli_names_trial_recording_without_matching_rpm() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = steady_rig::recording_with_two_plateaus();
+    let [_, slow_window] = steady_rig::plateau_windows();
+    initial.selection = Some(slow_window);
+    write_parquet(&dir.path().join("010.parquet"), &initial);
+    let trial = recording(8, "011.parquet", 5, |psi| [800.0 * psi.cos(), 0.0]);
+    write_parquet(&dir.path().join("011.parquet"), &trial);
+
+    let output = one_plane_cli(dir.path(), "11", &["--match-rpm"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("запись 011.parquet"), "{stderr}");
+    assert!(stderr.contains("нет стационарного участка"), "{stderr}");
+    assert!(stderr.contains("±1.0 % от 1500.0 об/мин"), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("Корректирующий груз"));
 }
 
 #[test]

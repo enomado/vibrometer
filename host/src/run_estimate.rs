@@ -289,6 +289,14 @@ fn selection_tick(start: u64, seconds: f64) -> f64 {
     start as f64 + offset
 }
 
+fn selection_capture_window(start: u64, selection: &Selection) -> CaptureWindow {
+    CaptureWindow {
+        recording_start_tick: start,
+        from: selection_tick(start, selection.t_from),
+        to: selection_tick(start, selection.t_to),
+    }
+}
+
 /// Проверка охватывает всё выделение, включая неполные обороты на его краях.
 /// PLL инициализируется на непрерывном участке с подтверждённым захватом.
 /// Без выделения поиск идёт по всем таким участкам. В записях без журнала
@@ -371,9 +379,15 @@ pub fn measure_recording<const N: usize>(
         Some(selection) => RunWindow::select(&points, selection, limits)?,
         None => RunWindow::longest_steady(&points, limits).ok_or_else(|| limits.no_steady_window())?,
     };
+    let bounds = window.bounds();
+    let capture_window = if selection.is_none() {
+        selection_capture_window(start, &bounds)
+    } else {
+        capture_window
+    };
     Ok((
         channels.map(|channel| window.measure(channel, integrity, capture_window)),
-        window.bounds(),
+        bounds,
     ))
 }
 
@@ -390,11 +404,7 @@ fn measure_longest_verified<const N: usize>(
         // Для автовыбора достаточно просматривать окна длиннее текущего.
         *next_min_revs = window.speed.n + 1;
         let bounds = window.bounds();
-        let capture_window = CaptureWindow {
-            recording_start_tick: start,
-            from: selection_tick(start, bounds.t_from),
-            to: selection_tick(start, bounds.t_to),
-        };
+        let capture_window = selection_capture_window(start, &bounds);
         best = Some((
             channels.map(|channel| window.measure(channel, CaptureIntegrity::Verified, capture_window)),
             bounds,
@@ -882,5 +892,6 @@ mod tests {
         let ([same], _) = measure_recording(&rec, Some(&bounds), limits, [Channel::Ch0]).unwrap();
         assert_eq!(same.vector, auto_ch0.vector);
         assert_eq!(same.revolutions, auto_ch0.revolutions);
+        assert_eq!(same.capture_window, auto_ch0.capture_window);
     }
 }
