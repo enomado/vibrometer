@@ -15,6 +15,11 @@ use esp_hal::spi::master::SpiDma;
 /// - После переключения MUX нужен SYNC + WAKEUP + ожидание DRDY
 use esp_hal::timer::systimer::SystemTimer;
 
+use crate::ads1256_settings::{
+    drate_from_sps,
+    encode_pga,
+};
+
 // Регистры ADS1256
 const REG_STATUS: u8 = 0x00;
 const REG_MUX: u8 = 0x01;
@@ -38,40 +43,6 @@ const MUX_DIFF_CH1: u8 = 0x23;
 const STATUS_DEFAULT: u8 = 0x00;
 const ADCON_DEFAULT: u8 = 0x00;
 const DRATE_DEFAULT: u8 = 0x92;
-
-fn encode_pga(pga: u8) -> u8 {
-    match pga {
-        1 => 0,
-        2 => 1,
-        4 => 2,
-        8 => 3,
-        16 => 4,
-        32 => 5,
-        64 => 6,
-        _ => 0,
-    }
-}
-
-fn drate_from_sps(sps: u16) -> Option<u8> {
-    match sps {
-        30000 => Some(0xF0),
-        15000 => Some(0xE0),
-        7500 => Some(0xD0),
-        3750 => Some(0xC0),
-        2000 => Some(0xB0),
-        1000 => Some(0xA1),
-        500 => Some(0x92),
-        100 => Some(0x82),
-        60 => Some(0x72),
-        50 => Some(0x63),
-        30 => Some(0x53),
-        25 => Some(0x43),
-        15 => Some(0x33),
-        10 => Some(0x20),
-        5 => Some(0x13),
-        _ => None,
-    }
-}
 
 /// Декодировать 24-бит two's complement из 3 байт MSB-first.
 pub(crate) fn decode_i24(buf: &[u8; 3]) -> i32 {
@@ -376,7 +347,9 @@ impl<'a> Ads1256<'a> {
     }
 
     pub fn set_pga(&mut self, pga: u8) -> bool {
-        let pga_bits = encode_pga(pga);
+        let Some(pga_bits) = encode_pga(pga) else {
+            return false;
+        };
         esp_println::println!("ADS1256: set PGA={}", pga);
         if !self.write_verify_reg(REG_ADCON, pga_bits) {
             return false;

@@ -2,6 +2,7 @@
 #![no_main]
 
 pub mod ads1256;
+mod ads1256_settings;
 pub mod ble;
 mod command_rx;
 pub mod isr_capture;

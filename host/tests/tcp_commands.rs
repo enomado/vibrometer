@@ -8,9 +8,15 @@ use std::task::{
 use vibro_protocol::Command;
 use vibro_types::SampleRateHz;
 
-// Тот же приёмник команд, который вызывается в stream_loop прошивки.
+// Проверяем разбор TCP и решение о перенастройке на тех же модулях, что и прошивка.
+#[path = "../../firmware/src/ads1256_settings.rs"]
+mod ads1256_settings;
 #[path = "../../firmware/src/command_rx.rs"]
 mod command_rx;
+use ads1256_settings::{
+    Reconfiguration,
+    encode_pga,
+};
 use command_rx::{
     CommandFrameError,
     CommandRx,
@@ -18,6 +24,38 @@ use command_rx::{
 
 const PGA: [u8; 6] = [0, 0, 0, 2, 0, 8];
 const RATE: [u8; 7] = [0, 0, 0, 3, 1, 0xd0, 0x0f];
+
+#[test]
+fn checks_every_wire_gain_before_pausing_capture() {
+    for gain in u8::MIN..=u8::MAX {
+        let supported = [1, 2, 4, 8, 16, 32, 64];
+        let code = supported.iter().position(|&v| v == gain);
+        assert_eq!(encode_pga(gain), code.map(|i| i as u8));
+        let decision = match (gain, code) {
+            (_, None) => Reconfiguration::Unsupported,
+            (8, _) => Reconfiguration::Unchanged,
+            _ => Reconfiguration::Apply,
+        };
+        assert_eq!(
+            Reconfiguration::for_command(Command::SetPga(gain), 8, SampleRateHz(500)),
+            decision
+        );
+    }
+}
+
+#[test]
+fn checks_rate_command_before_pausing_capture() {
+    for (rate, expected) in [
+        (0, Reconfiguration::Unsupported),
+        (500, Reconfiguration::Unchanged),
+        (501, Reconfiguration::Unsupported),
+        (7500, Reconfiguration::Apply),
+        (30000, Reconfiguration::Apply),
+    ] {
+        let cmd = Command::SetDataRate(SampleRateHz(rate));
+        assert_eq!(Reconfiguration::for_command(cmd, 8, SampleRateHz(500)), expected);
+    }
+}
 
 fn recv(
     receiver: &mut CommandRx,

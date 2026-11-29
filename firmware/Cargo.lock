@@ -2404,6 +2404,7 @@ dependencies = [
  "esp-sync",
  "heapless",
  "libm",
+ "nb 1.1.0",
  "postcard",
  "serde",
  "static_cell",

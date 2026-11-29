@@ -24,13 +24,17 @@ use vibro_protocol::{
     KpEvent,
     Sample,
 };
-use vibro_types::AdcCount;
+use vibro_types::{
+    AdcCount,
+    SampleRateHz,
+};
 
 /// Задачи сбора данных:
 /// - ISR (isr_capture): DRDY↓ и keyphasor edges → Priority2 ISR → Sample/KpEvent в SPSC.
 ///   Keyphasor tick захватывается прямо в ISR — точность на уровне ISR entry latency (~µs).
 /// - adc_command_task: обработка команд (SetPga, SetDataRate) — забирает периферию из ISR.
 use crate::ads1256::Ads1256;
+use crate::ads1256_settings::Reconfiguration;
 
 /// Размер lock-free SPSC очереди сэмплов.
 /// 4096 сэмплов ≈ 546 мс при 7500 SPS, 2 сек при 2000 SPS.
@@ -178,6 +182,18 @@ pub async fn isr_stats_task() {
 pub async fn adc_command_task() {
     loop {
         let cmd = CMD_QUEUE.receive().await;
+        match Reconfiguration::for_command(
+            cmd,
+            CURRENT_PGA.load(Ordering::Relaxed),
+            SampleRateHz(CURRENT_SAMPLE_RATE.load(Ordering::Relaxed)),
+        ) {
+            Reconfiguration::Unsupported => {
+                esp_println::println!("ADS1256: unsupported command {:?}", cmd);
+                continue;
+            }
+            Reconfiguration::Unchanged => continue,
+            Reconfiguration::Apply => {}
+        }
         esp_println::println!("adc_command_task: got cmd {:?}, taking peripherals...", cmd);
 
         // Сигнализируем stream_loop: начинаем reconfig, старые сэмплы из очереди — мусор.
@@ -192,29 +208,17 @@ pub async fn adc_command_task() {
 
         match cmd {
             Command::SetPga(v) => {
-                let current = CURRENT_PGA.load(Ordering::Relaxed);
-                if current == v {
-                    esp_println::println!("ADS1256: PGA already {}, skip", v);
+                if adc.set_pga(v) {
+                    CURRENT_PGA.store(v, Ordering::Relaxed);
                 } else {
-                    esp_println::println!("ADS1256: set PGA={}", v);
-                    if !adc.set_pga(v) {
-                        esp_println::println!("ADS1256: set PGA failed");
-                    } else {
-                        CURRENT_PGA.store(v, Ordering::Relaxed);
-                    }
+                    esp_println::println!("ADS1256: set PGA failed");
                 }
             }
             Command::SetDataRate(rate) => {
-                let current = CURRENT_SAMPLE_RATE.load(Ordering::Relaxed);
-                if current == rate.0 {
-                    esp_println::println!("ADS1256: sample rate already {} SPS, skip", rate.0);
+                if adc.set_data_rate(rate.0) {
+                    CURRENT_SAMPLE_RATE.store(rate.0, Ordering::Relaxed);
                 } else {
-                    esp_println::println!("ADS1256: set sample rate={} SPS", rate.0);
-                    if adc.set_data_rate(rate.0) {
-                        CURRENT_SAMPLE_RATE.store(rate.0, Ordering::Relaxed);
-                    } else {
-                        esp_println::println!("ADS1256: set sample rate failed");
-                    }
+                    esp_println::println!("ADS1256: set sample rate failed");
                 }
             }
         }
