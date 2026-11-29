@@ -43,8 +43,8 @@ use super::sessions::{
     SessionName,
 };
 use super::{
-    ChartRun,
     Load,
+    RunAction,
     RunChannels,
     RunRef,
     RunRows,
@@ -409,14 +409,14 @@ impl Panel {
         current: Option<&RunRef>,
         dir: &Path,
         shared: &Mutex<Shared>,
-        chart_run: &mut Option<ChartRun>,
+        run_action: &mut Option<RunAction>,
     ) {
         let editable = self.history.is_empty();
         let mut rows = RunRows {
             current,
             source: RunSource { dir, shared },
             editable,
-            chart_run,
+            run_action,
         };
         let mut calibration_changed = ui.add_enabled_ui(editable, |ui| {
             let old_acquisition = self.acquisition;
@@ -538,14 +538,14 @@ impl Panel {
                             for (support, run) in runs.refs().enumerate() {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(format!("Опора {} · {}", support + 1, run.label()));
-                                    run.chart_links(ui, RunChannels::Single(channel), chart_run);
+                                    run.chart_links(ui, RunChannels::Single(channel), run_action);
                                 });
                             }
                         }
                         Acquisition::Together => {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(runs.first.label());
-                                runs.first.chart_links(ui, RunChannels::Pair, chart_run);
+                                runs.first.chart_links(ui, RunChannels::Pair, run_action);
                             });
                         }
                     }

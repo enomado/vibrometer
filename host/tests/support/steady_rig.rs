@@ -29,9 +29,24 @@ const END: u64 = SLOW_START + 7 * SLOW_REV;
 const SAMPLE_STEP: usize = 8000;
 
 pub(super) fn recording_with_two_plateaus() -> Recording {
+    two_plateaus(FAST_END, SLOW_START, END)
+}
+
+pub(super) fn recording_with_continuous_plateaus() -> Recording {
+    let transition = BASE + 125 * FAST_REV;
+    // На коротком плато должно хватить оборотов после перестройки PLL.
+    two_plateaus(transition, transition, transition + 80 * SLOW_REV)
+}
+
+fn two_plateaus(fast_end: u64, slow_start: u64, end: u64) -> Recording {
+    let last_fast_sample = if fast_end == slow_start {
+        fast_end - SAMPLE_STEP as u64
+    } else {
+        fast_end
+    };
     let plateaus = [
-        (BASE..=FAST_END, FAST_REV, 1200.0, 0.6),
-        (SLOW_START..=END, SLOW_REV, 700.0, -0.4),
+        (BASE..=last_fast_sample, FAST_REV, 1200.0, 0.6),
+        (slow_start..=end, SLOW_REV, 700.0, -0.4),
     ];
     let samples = plateaus
         .iter()
@@ -54,27 +69,32 @@ pub(super) fn recording_with_two_plateaus() -> Recording {
         .flat_map(|(span, rev, _, _)| span.clone().step_by(*rev as usize))
         .collect();
     let sample_rate = SampleRateHz(2000);
-    let first_lost = FAST_END + SAMPLE_STEP as u64;
-    let last_lost = SLOW_START - SAMPLE_STEP as u64;
+    let events = if fast_end < slow_start {
+        let first_lost = fast_end + SAMPLE_STEP as u64;
+        let last_lost = slow_start - SAMPLE_STEP as u64;
+        vec![CaptureEvent::Loss(CaptureLoss {
+            kind:       CaptureLossKind::SampleSpi,
+            first_tick: first_lost,
+            last_tick:  last_lost,
+            count:      (last_lost - first_lost) / SAMPLE_STEP as u64 + 1,
+        })]
+    } else {
+        Vec::new()
+    };
     Recording {
         samples,
         kp_ticks,
         pga: 1,
         sample_rate,
         capture: Some(RecordingCapture {
-            periods:             vec![ReceivedPeriod {
+            periods: vec![ReceivedPeriod {
                 epoch: Some(CaptureEpoch(1)),
                 sample_rate,
                 pga: 1,
-                ticks: BASE..=END,
+                ticks: BASE..=end,
             }],
-            events:              vec![CaptureEvent::Loss(CaptureLoss {
-                kind:       CaptureLossKind::SampleSpi,
-                first_tick: first_lost,
-                last_tick:  last_lost,
-                count:      (last_lost - first_lost) / SAMPLE_STEP as u64 + 1,
-            })],
-            journal_coverage:    Some(BASE..END + 1),
+            events,
+            journal_coverage: Some(BASE..end + 1),
             ended_by_disconnect: false,
         }),
         filename: "two-plateaus.parquet".into(),

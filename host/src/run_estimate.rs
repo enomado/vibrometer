@@ -17,6 +17,10 @@ use vibro_types::{
     Rpm,
 };
 
+use crate::balancing::{
+    MAX_BALANCE_RPM_CHANGE,
+    relative_rpm_change,
+};
 use crate::order_tracking::{
     Channel,
     OrderPoint,
@@ -77,6 +81,15 @@ pub enum RunError {
         limit:    f64,
         min_revs: usize,
     },
+    NoSteadyWindowAtRpm {
+        limit:     f64,
+        min_revs:  usize,
+        reference: Rpm,
+    },
+    SpeedOutsideBalanceRange {
+        measured:  Rpm,
+        reference: Rpm,
+    },
 }
 
 impl std::fmt::Display for RunError {
@@ -115,6 +128,28 @@ impl std::fmt::Display for RunError {
                     f,
                     "нет стационарного участка от {min_revs} оборотов с CV ≤ {:.2} %",
                     100.0 * limit
+                )
+            }
+            Self::NoSteadyWindowAtRpm {
+                limit,
+                min_revs,
+                reference,
+            } => {
+                write!(
+                    f,
+                    "нет стационарного участка от {min_revs} оборотов с CV ≤ {:.2} % и скоростью в пределах ±{:.1} % от {:.1} об/мин",
+                    100.0 * limit,
+                    100.0 * MAX_BALANCE_RPM_CHANGE,
+                    reference.as_f64()
+                )
+            }
+            Self::SpeedOutsideBalanceRange { measured, reference } => {
+                write!(
+                    f,
+                    "скорость окна {:.1} об/мин вне допуска ±{:.1} % от {:.1} об/мин",
+                    measured.as_f64(),
+                    100.0 * MAX_BALANCE_RPM_CHANGE,
+                    reference.as_f64()
                 )
             }
         }
@@ -193,8 +228,17 @@ pub struct SteadyWindow {
     pub rpm_cv:      f64,
 }
 
+impl SteadyWindow {
+    pub fn longest(windows: &[Self]) -> Option<&Self> {
+        // max_by_key при равенстве берёт последний элемент. Обратный
+        // порядок сохраняет более раннее окно.
+        windows.iter().rev().max_by_key(|window| window.revolutions)
+    }
+}
+
 /// По одному лучшему окну на подтверждённый участок, в порядке времени.
 /// Длина измеряется числом полных оборотов. При равенстве берётся раннее окно.
+/// Если задана скорость начального пуска, допуск проверяется по среднему RPM окна.
 /// Для старой записи без журнала доступен только прежний автовыбор по всей записи.
 pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<SteadyWindow>, RunError> {
     let Some(capture) = &rec.capture else {
@@ -401,28 +445,56 @@ fn check_mark_order(ticks: &[u64]) -> Result<(), RunError> {
 
 #[derive(Clone, Copy)]
 pub struct RunLimits {
-    max_cv:   f64,
-    min_revs: usize,
+    max_cv:        f64,
+    min_revs:      usize,
+    reference_rpm: Option<Rpm>,
 }
 
 impl Default for RunLimits {
     fn default() -> Self {
         Self {
-            max_cv:   MAX_RPM_CV,
-            min_revs: MIN_REVOLUTIONS,
+            max_cv:        MAX_RPM_CV,
+            min_revs:      MIN_REVOLUTIONS,
+            reference_rpm: None,
         }
     }
 }
 
 impl RunLimits {
     pub fn new(max_cv: f64, min_revs: usize) -> Option<Self> {
-        (max_cv.is_finite() && max_cv > 0.0 && min_revs >= 2).then_some(Self { max_cv, min_revs })
+        (max_cv.is_finite() && max_cv > 0.0 && min_revs >= 2).then_some(Self {
+            max_cv,
+            min_revs,
+            reference_rpm: None,
+        })
+    }
+
+    /// Ограничить среднюю скорость окна допуском балансировки от начального пуска.
+    pub fn with_reference_rpm(mut self, reference: Rpm) -> Self {
+        self.reference_rpm = Some(reference);
+        self
+    }
+
+    fn accepts_rpm(self, rpm: Rpm) -> bool {
+        self.reference_rpm
+            .is_none_or(|reference| relative_rpm_change(reference, rpm).abs() <= MAX_BALANCE_RPM_CHANGE)
     }
 
     fn no_steady_window(self) -> RunError {
-        RunError::NoSteadyWindow {
-            limit:    self.max_cv,
-            min_revs: self.min_revs,
+        match self.reference_rpm {
+            Some(reference) => {
+                RunError::NoSteadyWindowAtRpm {
+                    limit: self.max_cv,
+                    min_revs: self.min_revs,
+                    reference,
+                }
+            }
+            None => {
+                RunError::NoSteadyWindow {
+                    limit:    self.max_cv,
+                    min_revs: self.min_revs,
+                }
+            }
         }
     }
 }
@@ -483,15 +555,33 @@ impl<'a> RunWindow<'a> {
                 limit: limits.max_cv,
             });
         }
+        let measured = Rpm::new(speed.mean);
+        if let Some(reference) = limits.reference_rpm
+            && !limits.accepts_rpm(measured)
+        {
+            return Err(RunError::SpeedOutsideBalanceRange { measured, reference });
+        }
         Ok(Self { points, speed })
     }
 
-    /// Самый длинный непрерывный участок с допустимым CV. CV может снова
-    /// снизиться после превышения порога, поэтому проверяем также длинные окна.
+    /// Самое длинное непрерывное окно с допустимыми CV и средней скоростью.
+    /// CV и среднее могут вернуться в допуск при добавлении оборотов.
     fn longest_steady(points: &'a [OrderPoint], limits: RunLimits) -> Option<Self> {
         let mut best = None;
         let mut min_len = limits.min_revs;
         for segment in points.chunk_by(|a, b| a.t_to == b.t_from) {
+            // Среднее не может попасть в допуск, если все обороты лежат
+            // по одну его сторону. Такой участок не требует перебора окон.
+            if let Some(reference) = limits.reference_rpm {
+                let change = |point: &OrderPoint| relative_rpm_change(reference, Rpm::new(point.rpm));
+                if segment
+                    .iter()
+                    .all(|point| change(point) < -MAX_BALANCE_RPM_CHANGE)
+                    || segment.iter().all(|point| change(point) > MAX_BALANCE_RPM_CHANGE)
+                {
+                    continue;
+                }
+            }
             for from in 0..segment.len() {
                 if segment.len() - from < min_len {
                     break;
@@ -499,7 +589,10 @@ impl<'a> RunWindow<'a> {
                 let mut speed = Moments::default();
                 for p in &segment[from..] {
                     speed.push(p.rpm);
-                    if speed.n >= min_len && speed.cv() <= limits.max_cv {
+                    if speed.n >= min_len
+                        && speed.cv() <= limits.max_cv
+                        && limits.accepts_rpm(Rpm::new(speed.mean))
+                    {
                         best = Some(Self {
                             points: &segment[from..from + speed.n],
                             speed,
@@ -613,6 +706,57 @@ mod tests {
         assert_eq!(auto.revolutions, windows[0].revolutions);
         assert_eq!(auto.rpm, windows[0].rpm);
         assert_eq!(auto.rpm_cv, windows[0].rpm_cv);
+    }
+
+    #[test]
+    fn rpm_matched_search_finds_shorter_plateau_within_one_verified_segment() {
+        let rec = steady_rig::recording_with_continuous_plateaus();
+        assert_eq!(
+            verified_segments(&rec, rec.capture.as_ref().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        let limits = RunLimits::default();
+        let [longer]: [SteadyWindow; 1] = find_steady_windows(&rec, limits).unwrap().try_into().unwrap();
+        assert!((longer.rpm.as_f64() - 3000.0).abs() < 15.0);
+
+        let reference = Rpm::new(1500.0);
+        let limits = limits.with_reference_rpm(reference);
+        let windows = find_steady_windows(&rec, limits).unwrap();
+        assert_eq!(windows.len(), 1);
+        let matched = &windows[0];
+        assert!(matched.bounds.t_from >= 2.5 && matched.bounds.t_to > 5.6);
+        assert!(matched.revolutions >= 60 && matched.revolutions < longer.revolutions);
+        assert!((matched.rpm.as_f64() - 1500.0).abs() <= 15.0);
+        assert!(matched.rpm_cv <= MAX_RPM_CV);
+
+        let ([measured], bounds) =
+            measure_recording(&rec, Some(&matched.bounds), limits, [Channel::Ch0]).unwrap();
+        assert_eq!(bounds, matched.bounds);
+        assert_eq!(measured.rpm, matched.rpm);
+        assert_eq!(measured.revolutions, matched.revolutions);
+        assert!(matches!(
+            measure_recording(&rec, Some(&longer.bounds), limits, [Channel::Ch0]),
+            Err(RunError::SpeedOutsideBalanceRange { .. })
+        ));
+    }
+
+    #[test]
+    fn rpm_matched_search_reports_absence_of_matching_speed() {
+        let rec = steady_rig::recording_with_continuous_plateaus();
+        let reference = Rpm::new(4500.0);
+        let limits = RunLimits::default().with_reference_rpm(reference);
+        let error = find_steady_windows(&rec, limits).unwrap_err();
+        assert_eq!(
+            error,
+            RunError::NoSteadyWindowAtRpm {
+                limit: MAX_RPM_CV,
+                min_revs: MIN_REVOLUTIONS,
+                reference,
+            }
+        );
+        assert!(error.to_string().contains("±1.0 % от 4500.0 об/мин"));
     }
 
     #[test]

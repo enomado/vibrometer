@@ -491,7 +491,7 @@ impl VibroApp {
             self.balance.open = false;
         } else {
             self.balance
-                .show_chart_error(format!("Запись {} не загружена в приёмник", run.filename));
+                .set_run_action_error(Some(format!("Запись {} не загружена в приёмник", run.filename)));
         }
     }
 
@@ -499,13 +499,7 @@ impl VibroApp {
         let rec = self.shared.lock().unwrap().recordings[idx].clone();
         let result = find_steady_windows(&rec, RunLimits::default());
         if let Ok(windows) = &result {
-            // max_by_key при равенстве берёт последний элемент. Обратный
-            // порядок сохраняет более раннее окно, как в автовыборе CLI.
-            let best = windows
-                .iter()
-                .rev()
-                .max_by_key(|window| window.revolutions)
-                .unwrap();
+            let best = SteadyWindow::longest(windows).expect("поиск вернул хотя бы одно окно");
             self.select_steady_window(best.bounds.clone());
         }
         self.steady_windows = Some(result);
@@ -1392,13 +1386,22 @@ impl eframe::App for VibroApp {
                 .collect();
             show_strip_chart(ui, &mut self.chart, visible_lanes, &capture_plot.marks);
         });
-        if let Some(run) = self.balance.show(
+        if let Some(action) = self.balance.show(
             ui.ctx(),
             &self.shared,
             self.view_recording,
             self.chart.visible_selection(),
         ) {
-            self.open_balance_run(run);
+            match action {
+                ui_balance::RunAction::OpenOnChart(run) => self.open_balance_run(run),
+                ui_balance::RunAction::ApplyWindow(window) => {
+                    self.select_steady_window(window);
+                    self.balance.set_run_action_error(None);
+                }
+                ui_balance::RunAction::SearchFailed(message) => {
+                    self.balance.set_run_action_error(Some(message))
+                }
+            }
             ui.ctx().request_repaint();
         }
     }
