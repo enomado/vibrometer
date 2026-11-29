@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod packing;
+
 use serde::{
     Deserialize,
     Serialize,
@@ -73,6 +75,7 @@ pub struct Packet<'a> {
 /// - ch0: 24-bit signed big-endian
 /// - flags: u8
 /// - dt: u16 big-endian (delta tick from previous sample; first sample = 0)
+/// После интервала больше 65 535 тиков начинается новый пакет со своим base_tick.
 #[derive(Debug, Clone, Serialize)]
 pub struct PackedPacket<'a> {
     pub seq:         PacketSeq,

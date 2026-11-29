@@ -16,6 +16,7 @@ use esp_radio::wifi::{
     WifiController,
 };
 use heapless::spsc::Consumer;
+use vibro_protocol::packing::pack_samples_ch0;
 use vibro_protocol::{
     Command,
     Frame,
@@ -73,33 +74,6 @@ fn drain_samples(rx: &mut Consumer<'static, Sample>, buf: &mut heapless::Vec<Sam
             break;
         }
     }
-}
-
-fn encode_i24_be(value: i32, out: &mut [u8; 3]) {
-    out[0] = ((value >> 16) & 0xFF) as u8;
-    out[1] = ((value >> 8) & 0xFF) as u8;
-    out[2] = (value & 0xFF) as u8;
-}
-
-fn pack_samples_ch0(samples: &[Sample], packed: &mut heapless::Vec<u8, MAX_PACKED_BATCH_SIZE>) -> u64 {
-    packed.clear();
-    let base_tick = samples.first().map(|s| s.tick).unwrap_or(0);
-    let mut prev_tick = base_tick;
-
-    for sample in samples {
-        let mut ch0 = [0u8; 3];
-        encode_i24_be(sample.ch0.as_i32(), &mut ch0);
-        let dt = sample.tick.wrapping_sub(prev_tick);
-        let dt = u16::try_from(dt).unwrap_or(u16::MAX);
-
-        packed.extend_from_slice(&ch0).unwrap();
-        packed.push(sample.flags).unwrap();
-        packed.extend_from_slice(&dt.to_be_bytes()).unwrap();
-
-        prev_tick = sample.tick;
-    }
-
-    base_tick
 }
 
 /// Попытаться прочитать и обработать одну команду из rx_buffer сокета.
@@ -231,7 +205,7 @@ pub async fn stream_loop(
         let mut cmd_buf = [0u8; 256];
         let mut cmd_buf_used = 0usize;
         let mut body_buf = [0u8; 4096];
-        let mut packed_samples = heapless::Vec::<u8, MAX_PACKED_BATCH_SIZE>::new();
+        let mut packed_samples = [0; MAX_PACKED_BATCH_SIZE];
 
         'connected: loop {
             let had_cmd = try_recv_command(&mut socket, &mut cmd_buf, &mut cmd_buf_used).await;
@@ -274,24 +248,24 @@ pub async fn stream_loop(
                 continue;
             }
 
-            seq += 1;
-
-            let base_tick = pack_samples_ch0(&samples, &mut packed_samples);
-
-            let frame = Frame::DataPacked(PackedPacket {
-                seq: PacketSeq(seq),
-                sample_rate: SampleRateHz(CURRENT_SAMPLE_RATE.load(Ordering::Relaxed)),
-                pga: CURRENT_PGA.load(Ordering::Relaxed),
-                base_tick,
-                samples: &packed_samples,
-            });
-
-            match send_frame(&mut socket, &frame, &mut body_buf).await {
-                Ok(()) => {}
-                Err(e) => {
+            // Все части уже снятого батча относятся к одним настройкам АЦП.
+            let sample_rate = SampleRateHz(CURRENT_SAMPLE_RATE.load(Ordering::Relaxed));
+            let pga = CURRENT_PGA.load(Ordering::Relaxed);
+            let mut remaining = samples.as_slice();
+            while let Some((base_tick, packed, rest)) = pack_samples_ch0(remaining, &mut packed_samples) {
+                seq = seq.wrapping_add(1);
+                let frame = Frame::DataPacked(PackedPacket {
+                    seq: PacketSeq(seq),
+                    sample_rate,
+                    pga,
+                    base_tick,
+                    samples: packed,
+                });
+                if let Err(e) = send_frame(&mut socket, &frame, &mut body_buf).await {
                     println!("tcp: write error {:?}", e);
                     break 'connected;
                 }
+                remaining = rest;
             }
         }
 

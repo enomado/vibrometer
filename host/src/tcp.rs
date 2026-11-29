@@ -151,6 +151,19 @@ fn decode_i24_be(bytes: &[u8]) -> i32 {
     }
 }
 
+fn unpack_samples_ch0(mut tick: u64, packed: &[u8]) -> impl Iterator<Item = Sample> {
+    packed.chunks_exact(PACKED_CH0_SAMPLE_SIZE).map(move |chunk| {
+        let dt = u16::from_be_bytes([chunk[4], chunk[5]]);
+        tick = tick.wrapping_add(u64::from(dt));
+        Sample {
+            ch0: AdcCount(decode_i24_be(&chunk[..3])),
+            ch1: AdcCount::ZERO,
+            flags: chunk[3],
+            tick,
+        }
+    })
+}
+
 pub(crate) fn tcp_listener_thread(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
     let addr = "0.0.0.0:7100";
     let listener = TcpListener::bind(addr).unwrap();
@@ -347,17 +360,7 @@ pub(crate) fn tcp_listener_thread(shared: Arc<Mutex<Shared>>, ctx: egui::Context
                     sh.last_seq = pkt.seq;
                     sh.last_packet_at = Some(Instant::now());
 
-                    let mut tick = pkt.base_tick;
-                    for chunk in pkt.samples.chunks_exact(PACKED_CH0_SAMPLE_SIZE) {
-                        let dt = u16::from_be_bytes([chunk[4], chunk[5]]) as u64;
-                        tick = tick.wrapping_add(dt);
-                        let sample = Sample {
-                            ch0: AdcCount(decode_i24_be(&chunk[..3])),
-                            ch1: AdcCount::ZERO,
-                            flags: chunk[3],
-                            tick,
-                        };
-
+                    for sample in unpack_samples_ch0(pkt.base_tick, &pkt.samples) {
                         if sh.live_buf.len() >= LIVE_BUF_SIZE {
                             sh.live_buf.pop_front();
                         }
@@ -426,5 +429,112 @@ pub(crate) fn tcp_listener_thread(shared: Arc<Mutex<Shared>>, ctx: egui::Context
             diag.maybe_print(&peer_str);
             diag.maybe_repaint(&ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use vibro_protocol::packing::pack_samples_ch0;
+    use vibro_protocol::{
+        Frame,
+        MAX_PACKED_BATCH_SIZE,
+        PackedPacket,
+    };
+    use vibro_types::PacketSeq;
+
+    use super::*;
+
+    fn assert_packed_tcp_frames(sample_rate: SampleRateHz, ticks: &[u64], frame_counts: &[usize]) -> Vec<u8> {
+        let samples: Vec<_> = ticks
+            .iter()
+            .enumerate()
+            .map(|(index, &tick)| {
+                Sample {
+                    ch0: AdcCount(if index % 2 == 0 { -0x80_0000 } else { 0x7F_FFFF }),
+                    ch1: AdcCount::ZERO,
+                    flags: (index % 4) as u8,
+                    tick,
+                }
+            })
+            .collect();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let mut remaining = samples.as_slice();
+        let mut packed_buf = [0; MAX_PACKED_BATCH_SIZE];
+        let mut frame_buf = [0; 4096];
+        let mut recv_buf = Vec::new();
+        let mut wire = Vec::new();
+        for (index, &count) in frame_counts.iter().enumerate() {
+            let (base_tick, packed, rest) = pack_samples_ch0(remaining, &mut packed_buf).unwrap();
+            let seq = PacketSeq(index as u32 + 1);
+            let frame = Frame::DataPacked(PackedPacket {
+                seq,
+                sample_rate,
+                pga: 8,
+                base_tick,
+                samples: packed,
+            });
+            let payload_len = postcard::to_slice(&frame, &mut frame_buf[HEADER_SIZE..])
+                .unwrap()
+                .len();
+            frame_buf[..HEADER_SIZE].copy_from_slice(&(payload_len as u32).to_be_bytes());
+            let bytes = &frame_buf[..HEADER_SIZE + payload_len];
+            sender.write_all(bytes).unwrap();
+            wire.extend_from_slice(bytes);
+
+            let FrameOwned::DataPacked(packet) = read_frame(&mut receiver, &mut recv_buf).unwrap() else {
+                panic!("ожидался кадр DataPacked");
+            };
+            assert_eq!(packet.seq, seq);
+            assert_eq!(packet.sample_rate, sample_rate);
+            assert_eq!(packet.pga, 8);
+            assert_eq!(packet.base_tick, remaining[0].tick);
+            assert_eq!(packet.samples.len(), count * PACKED_CH0_SAMPLE_SIZE);
+            for (actual, expected) in
+                unpack_samples_ch0(packet.base_tick, &packet.samples).zip(&remaining[..count])
+            {
+                assert_eq!(actual.tick, expected.tick);
+                assert_eq!(actual.ch0, expected.ch0);
+                assert_eq!(actual.ch1, expected.ch1);
+                assert_eq!(actual.flags, expected.flags);
+            }
+            remaining = rest;
+        }
+        assert!(remaining.is_empty());
+        wire
+    }
+
+    #[test]
+    fn packed_tcp_preserves_long_sample_intervals() {
+        let base_tick = u64::from(u32::MAX) + 1;
+        assert_packed_tcp_frames(SampleRateHz(100), &[base_tick, base_tick + 160_000], &[1, 1]);
+
+        let at_limit = base_tick + 65_535;
+        let after_gap = at_limit + 65_536;
+        assert_packed_tcp_frames(
+            SampleRateHz(2000),
+            &[base_tick, at_limit, after_gap, after_gap + 8_000],
+            &[2, 2],
+        );
+    }
+
+    #[test]
+    fn packed_tcp_keeps_2khz_wire_format() {
+        let base_tick = u64::from(u32::MAX) + 1;
+        let wire = assert_packed_tcp_frames(SampleRateHz(2000), &[base_tick, base_tick + 8_000], &[2]);
+        assert_eq!(
+            wire,
+            [
+                0, 0, 0, 23, // Длина Postcard payload
+                1, 1, 0xD0, 0x0F, 8, 0x80, 0x80, 0x80, 0x80, 0x10, 12, // Заголовок DataPacked
+                0x80, 0, 0, 0, 0, 0, // Первый сэмпл, dt = 0
+                0x7F, 0xFF, 0xFF, 1, 0x1F, 0x40, // Второй сэмпл, dt = 8000
+            ]
+        );
     }
 }
