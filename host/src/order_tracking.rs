@@ -7,6 +7,15 @@ use std::f64::consts::TAU;
 use vibro_analysis::math::complex::VibroVector;
 use vibro_analysis::signal::pll::PllPoint;
 use vibro_protocol::Sample;
+use vibro_types::{
+    AdcCount,
+    SampleCount,
+};
+
+pub(crate) fn is_ads1256_saturated(raw: AdcCount) -> bool {
+    // Предельные 24-битные коды ADS1256 после расширения знака (таблица 16).
+    matches!(raw.as_i32(), 8_388_607 | -8_388_608)
+}
 
 /// Результат IQ-демодуляции в одной точке (один оборот).
 pub struct OrderPoint {
@@ -25,6 +34,8 @@ pub struct OrderPoint {
     /// Границы полного оборота в секундах от start_tick.
     pub t_from:    f64,
     pub t_to:      f64,
+    saturated_ch0: SampleCount,
+    saturated_ch1: SampleCount,
 }
 
 fn snap_roundoff_tick(tick: f64) -> f64 {
@@ -86,6 +97,8 @@ pub fn order_track(
         let mut i1_2x = 0.0f64;
         let mut q1_2x = 0.0f64;
         let mut n = 0usize;
+        let mut saturated_ch0 = 0;
+        let mut saturated_ch1 = 0;
 
         // Пропускаем сэмплы до начала этого оборота.
         while si < samples.len() && (samples[si].tick as f64) < tick_from {
@@ -117,6 +130,8 @@ pub fn order_track(
             q0_2x += x0 * sin2;
             i1_2x += x1 * cos2;
             q1_2x += x1 * sin2;
+            saturated_ch0 += usize::from(is_ads1256_saturated(s.ch0));
+            saturated_ch1 += usize::from(is_ads1256_saturated(s.ch1));
             n += 1;
             j += 1;
         }
@@ -154,6 +169,8 @@ pub fn order_track(
             vv_ch1_1x,
             vv_ch0_2x,
             vv_ch1_2x,
+            saturated_ch0: SampleCount(saturated_ch0),
+            saturated_ch1: SampleCount(saturated_ch1),
         });
     }
 
@@ -203,14 +220,16 @@ pub fn smooth_order_points(pts: Vec<OrderPoint>, window: usize) -> Vec<OrderPoin
             |i: f64, q: f64| VibroVector::new((i / count).hypot(q / count), (q / count).atan2(i / count));
 
         out.push(OrderPoint {
-            t_mid:     pts[i].t_mid,
-            rpm:       pts[i].rpm,
-            t_from:    pts[i].t_from,
-            t_to:      pts[i].t_to,
-            vv_ch0_1x: avg(i0_1x, q0_1x),
-            vv_ch1_1x: avg(i1_1x, q1_1x),
-            vv_ch0_2x: avg(i0_2x, q0_2x),
-            vv_ch1_2x: avg(i1_2x, q1_2x),
+            t_mid:         pts[i].t_mid,
+            rpm:           pts[i].rpm,
+            t_from:        pts[i].t_from,
+            t_to:          pts[i].t_to,
+            vv_ch0_1x:     avg(i0_1x, q0_1x),
+            vv_ch1_1x:     avg(i1_1x, q1_1x),
+            vv_ch0_2x:     avg(i0_2x, q0_2x),
+            vv_ch1_2x:     avg(i1_2x, q1_2x),
+            saturated_ch0: pts[i].saturated_ch0,
+            saturated_ch1: pts[i].saturated_ch1,
         });
     }
     out
@@ -225,6 +244,14 @@ pub enum Channel {
 }
 
 impl OrderPoint {
+    /// Предельные сырые отсчёты в полуоткрытых границах этого оборота.
+    pub(crate) fn saturated_samples(&self, channel: Channel) -> SampleCount {
+        match channel {
+            Channel::Ch0 => self.saturated_ch0,
+            Channel::Ch1 => self.saturated_ch1,
+        }
+    }
+
     /// 1× вибровектор оборота для выбранного канала.
     pub fn vv_1x(&self, channel: Channel) -> VibroVector {
         match channel {
@@ -240,7 +267,6 @@ mod tests {
         PllParams,
         run_pll,
     };
-    use vibro_types::AdcCount;
 
     use super::*;
     use crate::recording_file::SYSTIMER_HZ;

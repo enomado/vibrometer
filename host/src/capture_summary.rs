@@ -1,5 +1,8 @@
 //! Сводка целостности по всей записи для панели и CLI.
-use std::collections::BTreeMap;
+use std::collections::{
+    BTreeMap,
+    HashMap,
+};
 use std::fmt;
 use std::ops::{
     Range,
@@ -71,6 +74,30 @@ impl<'a> CaptureSummary<'a> {
 
     pub fn periods(&self) -> Vec<Period<'a>> {
         periods(self.capture, self.samples)
+    }
+
+    pub fn periods_with_interval_stats(
+        &self,
+    ) -> Result<Vec<(Period<'a>, Option<SampleIntervalStats>)>, CaptureIssue> {
+        check_sample_order(self.samples)?;
+        // Связываем нормализованный диапазон с исходной строкой, также при
+        // пересекающихся границах и в старых записях без номера эпохи.
+        let stats: HashMap<_, _> = period_spans(&self.capture.periods)
+            .filter_map(|(period, ticks)| {
+                let stats = SampleIntervalStats::measure(samples_in_ticks(self.samples, &ticks))?;
+                Some((std::ptr::from_ref(&period.ticks), stats))
+            })
+            .collect();
+        Ok(self
+            .periods()
+            .into_iter()
+            .map(|period| {
+                let intervals = period
+                    .sample_ticks
+                    .and_then(|ticks| stats.get(&std::ptr::from_ref(ticks)).copied());
+                (period, intervals)
+            })
+            .collect())
     }
 
     /// У пустой записи нет границ, в которых можно считать потери.
@@ -207,6 +234,48 @@ pub struct FrameGaps<'a> {
 
 pub const UNKNOWN_FRAME_GAPS: &str = "Число пропущенных кадров данных неизвестно";
 pub const SAMPLE_GAPS_TITLE: &str = "Разрывы между сэмплами";
+
+#[derive(Clone, Copy)]
+struct SampleIntervalTicks(u64);
+
+impl fmt::Display for SampleIntervalTicks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} тиков ({:.9} с)", self.0, self.0 as f64 / SYSTIMER_HZ)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SampleIntervalStats {
+    p99: SampleIntervalTicks,
+    max: SampleIntervalTicks,
+}
+
+impl SampleIntervalStats {
+    fn measure(samples: &[Sample]) -> Option<Self> {
+        if samples.len() < 2 {
+            return None;
+        }
+        let mut intervals: Vec<_> = samples.windows(2).map(|w| w[1].tick - w[0].tick).collect();
+        // Ранг p99 равен ceil(0,99·n). Выбираем элемент без полной сортировки.
+        let index = intervals.len() - intervals.len() / 100 - 1;
+        let (_, &mut p99, above) = intervals.select_nth_unstable(index);
+        let max = above.iter().copied().max().unwrap_or(p99);
+        Some(Self {
+            p99: SampleIntervalTicks(p99),
+            max: SampleIntervalTicks(max),
+        })
+    }
+}
+
+impl fmt::Display for SampleIntervalStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "интервалы между сэмплами · p99 {} · максимум {}",
+            self.p99, self.max
+        )
+    }
+}
 
 pub struct SampleGapRow {
     pub ticks: RangeInclusive<u64>,

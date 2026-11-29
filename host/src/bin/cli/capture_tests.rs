@@ -12,10 +12,12 @@ use vibro_protocol::{
     CaptureLosses,
     CapturePause,
     CaptureState,
+    Sample,
 };
 use vibro_receiver::recording_file::{
     self,
     ReceivedFrameGap,
+    ReceivedPeriod,
     write_parquet,
 };
 use vibro_types::SampleRateHz;
@@ -218,15 +220,15 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
         format!("[{BASE}, {})", BASE + REV),
         format!("[{}, {})", BASE + REV + 8001, END + 1),
         format!(
-            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 480",
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 480 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 8000 тиков (0.000500000 с)",
             BOUNDARY - 8000
         ),
         format!(
-            "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0",
+            "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · интервалы между сэмплами не измерены",
             BOUNDARY - 4000
         ),
         format!(
-            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241"
+            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)"
         ),
         "Потери, учтённые журналом в границах записи".to_string(),
         "В скобках указаны счётчики интервалов, пересекающих границы записи. Их вклад неизвестен."
@@ -261,6 +263,76 @@ fn read_capture_summary(dir: &Path) -> String {
     let mut out = Vec::new();
     assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
     String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn capture_epoch_interval_stats_uses_measured_steps_within_each_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = recording_with_gain_change();
+    let sample = rec.samples[0];
+    let first_epoch: Vec<u64> = std::iter::once(BASE)
+        .chain(
+            [8100, 80_000]
+                .into_iter()
+                .chain((0..98).map(|i| 7998 + i % 5))
+                .scan(BASE, |tick, step| {
+                    *tick += step;
+                    Some(*tick)
+                }),
+        )
+        .collect();
+    let second_epoch = [BOUNDARY, BOUNDARY + 15_990, BOUNDARY + 31_994];
+    rec.samples = first_epoch
+        .iter()
+        .chain(&second_epoch)
+        .chain([&END])
+        .map(|&tick| Sample { tick, ..sample })
+        .collect();
+    rec.kp_ticks.clear();
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=*first_epoch.last().unwrap();
+    capture.periods[1].ticks = BOUNDARY..=*second_epoch.last().unwrap();
+    capture.periods.push(ReceivedPeriod {
+        epoch:       Some(CaptureEpoch(4)),
+        sample_rate: SampleRateHz(1000),
+        pga:         8,
+        ticks:       END..=END,
+    });
+    capture.events.push(CaptureEvent::Transition {
+        tick:  BOUNDARY + REV,
+        state: CaptureState::Armed {
+            epoch:       CaptureEpoch(3),
+            sample_rate: SampleRateHz(1000),
+            pga:         8,
+        },
+    });
+    capture.frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    first_epoch[1],
+        after_tick:     first_epoch[2],
+    }]);
+    write_parquet(&dir.path().join("001.parquet"), &rec);
+
+    let out = read_capture_summary(dir.path());
+    let periods: Vec<_> = out
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("Эпоха "))
+        .collect();
+    assert_eq!(periods.len(), 4, "{out}");
+    for (line, number) in periods.iter().zip(1..) {
+        assert!(line.starts_with(&format!("Эпоха {number} ·")), "{line}");
+    }
+    assert!(periods[0].ends_with("принято сэмплов 101 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)"), "{out}");
+    assert!(periods[1].ends_with("принято сэмплов 3 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)"), "{out}");
+    assert!(
+        periods[2].ends_with("принято сэмплов 0 · интервалы между сэмплами не измерены"),
+        "{out}"
+    );
+    assert!(
+        periods[3].ends_with("принято сэмплов 1 · интервалы между сэмплами не измерены"),
+        "{out}"
+    );
 }
 
 #[test]

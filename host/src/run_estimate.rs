@@ -25,6 +25,7 @@ use crate::balancing::{
 use crate::order_tracking::{
     Channel,
     OrderPoint,
+    is_ads1256_saturated,
     order_track,
 };
 #[cfg(test)]
@@ -53,10 +54,6 @@ use self::capture::{
 
 pub const MAX_RPM_CV: f64 = 0.01;
 pub const MIN_REVOLUTIONS: usize = 5;
-
-// Предельные 24-битные коды ADS1256 после расширения знака (таблица 16).
-const ADS1256_POSITIVE_RAIL: i32 = 8_388_607;
-const ADS1256_NEGATIVE_RAIL: i32 = -8_388_608;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunError {
@@ -198,9 +195,10 @@ pub struct RunMeasurement {
 
 /// Вклад одного полного оборота в вектор выбранного канала при PGA 1.
 pub struct RunRevolution {
-    pub bounds: Selection,
-    pub rpm:    Rpm,
-    pub vector: VibroVector,
+    pub bounds:            Selection,
+    pub rpm:               Rpm,
+    pub vector:            VibroVector,
+    pub saturated_samples: SampleCount,
 }
 
 impl std::fmt::Display for RunRevolution {
@@ -214,10 +212,18 @@ impl std::fmt::Display for RunRevolution {
             self.vector.amplitude,
         )?;
         if self.vector.amplitude > 0.0 {
-            write!(f, "{:.6}°", self.vector.phase_deg().rem_euclid(360.0))
+            write!(f, "{:.6}°", self.vector.phase_deg().rem_euclid(360.0))?;
         } else {
-            f.write_str("фаза неопределённа")
+            f.write_str("фаза неопределённа")?;
         }
+        if self.saturated_samples != SampleCount::ZERO {
+            write!(
+                f,
+                " · насыщение ADS1256 · число предельных отсчётов {}",
+                self.saturated_samples
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -449,12 +455,13 @@ pub fn measure_recording_with_revolutions(
                 .iter()
                 .map(|p| {
                     RunRevolution {
-                        bounds: Selection {
+                        bounds:            Selection {
                             t_from: p.t_from,
                             t_to:   p.t_to,
                         },
-                        rpm:    Rpm::new(p.rpm),
-                        vector: p.vv_1x(channel),
+                        rpm:               Rpm::new(p.rpm),
+                        vector:            p.vv_1x(channel),
+                        saturated_samples: p.saturated_samples(channel),
                     }
                 })
                 .collect()
@@ -857,7 +864,7 @@ impl<'a> RunWindow<'a> {
                         Channel::Ch0 => sample.ch0,
                         Channel::Ch1 => sample.ch1,
                     };
-                    matches!(raw.as_i32(), ADS1256_POSITIVE_RAIL | ADS1256_NEGATIVE_RAIL)
+                    is_ads1256_saturated(raw)
                 })
                 .filter(|sample| (capture_window.from..=capture_window.to).contains(&(sample.tick as f64)))
                 .count();

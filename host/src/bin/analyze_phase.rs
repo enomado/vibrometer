@@ -430,11 +430,13 @@ mod tests {
     use super::{
         Channel,
         Cli,
+        ExitCode,
         Parser,
         RunLimits,
         Selection,
         WindowKind,
         analyze,
+        run,
         steady_rig,
     };
 
@@ -680,6 +682,73 @@ mod tests {
                 sum += VibroVector::new(amplitude, phase).to_complex();
             }
             assert!((sum / count as f64 - row.run.vector.to_complex()).norm() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn revolution_saturation_reports_only_the_selected_channels_samples_in_each_revolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_two_channel_plateaus();
+        let start = rec.kp_ticks[0];
+        let period = rec.kp_ticks[1] - start;
+        let step = rec.samples[1].tick - rec.samples[0].tick;
+        let sample_idx = |revolution, step_in_revolution| {
+            ((period * revolution + step * step_in_revolution) / step) as usize
+        };
+        rec.samples[sample_idx(3, 1)].ch1 = AdcCount(8_388_607);
+        rec.samples[sample_idx(3, 2)].ch1 = AdcCount(-8_388_608);
+        rec.samples[sample_idx(4, 0)].ch1 = AdcCount(8_388_607);
+        rec.samples[sample_idx(5, 1)].ch0 = AdcCount(-8_388_608);
+        // Этот отсчёт в выделении между его началом и первым полным оборотом.
+        rec.samples[sample_idx(1, 20)].ch1 = AdcCount(8_388_607);
+        rec.selection = Some(Selection {
+            t_from: 0.025,
+            t_to:   0.215,
+        });
+        write_parquet(&dir.path().join("001.parquet"), &rec);
+
+        for (channel, total, saturated_revolutions) in
+            [("ch0", 1, &[(5, 1)][..]), ("ch1", 4, &[(3, 2), (4, 1)][..])]
+        {
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--list-revolutions",
+                "--channel",
+                channel,
+                "1",
+            ])
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            assert!(
+                out.contains(&format!("Насыщение ADS1256 · число предельных отсчётов {total}")),
+                "{out}"
+            );
+            let rows = out
+                .lines()
+                .filter_map(|line| line.split_once("  оборот ").map(|(_, row)| row))
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 8, "{out}");
+            let seconds = |revolution| (revolution * period) as f64 / SYSTIMER_HZ;
+            for (row, revolution) in rows.into_iter().zip(2..10) {
+                assert!(
+                    row.starts_with(&format!(
+                        "{:.6}–{:.6} с · ",
+                        seconds(revolution),
+                        seconds(revolution + 1)
+                    )),
+                    "{row}"
+                );
+                let measurement = row.split_once(" · насыщение ADS1256 · число предельных отсчётов ");
+                let count = measurement.map(|(_, count)| count.parse::<usize>().unwrap());
+                let expected = saturated_revolutions
+                    .iter()
+                    .find_map(|&(r, count)| (r == revolution).then_some(count));
+                assert_eq!(count, expected, "{row}");
+            }
         }
     }
 

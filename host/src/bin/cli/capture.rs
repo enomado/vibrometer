@@ -38,8 +38,21 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             writeln!(out, "    [{}, {})", span.start, span.end)?;
         }
     }
-    for period in summary.periods() {
-        writeln!(out, "  {period}")?;
+    match summary.periods_with_interval_stats() {
+        Ok(periods) => {
+            for (period, intervals) in periods {
+                match intervals {
+                    Some(stats) => writeln!(out, "  {period} · {stats}")?,
+                    None => writeln!(out, "  {period} · интервалы между сэмплами не измерены")?,
+                }
+            }
+        }
+        Err(issue) => {
+            for period in summary.periods() {
+                writeln!(out, "  {period}")?;
+            }
+            writeln!(out, "  Интервалы между сэмплами по эпохам неизвестны · {issue}")?;
+        }
     }
     if let Some(losses) = summary.losses() {
         writeln!(out, "  Потери, учтённые журналом в границах записи")?;
