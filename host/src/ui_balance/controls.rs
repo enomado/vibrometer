@@ -1,6 +1,7 @@
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::math::complex::VibroVector;
+use vibro_receiver::balancing::ResidualPrediction;
 use vibro_receiver::balancing::session::{
     ControlIndex,
     Entry,
@@ -9,15 +10,11 @@ use vibro_receiver::balancing::session::{
     SavedHistory,
 };
 use vibro_receiver::balancing::uncertainty::{
+    AdjacentControlComparison,
     AmplitudeComparison,
     AmplitudeInterval,
     ResidualComparison,
     disk_phase_half_width,
-};
-use vibro_receiver::balancing::{
-    MAX_BALANCE_RPM_CHANGE,
-    ResidualPrediction,
-    relative_rpm_change,
 };
 use vibro_receiver::run_estimate::RunMeasurement;
 
@@ -166,21 +163,14 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
             if N > 1 {
                 label.push_str(&format!("опора {} · ", support + 1));
             }
-            let change = relative_rpm_change(before.rpm, after.rpm);
-            if change.abs() > MAX_BALANCE_RPM_CHANGE {
+            let comparison = AdjacentControlComparison::between(before, after);
+            if let Some(amplitude) = comparison.amplitude() {
+                show_amplitude_comparison(ui, format!("{label}{amplitude}"), amplitude);
+            } else {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!(
-                        "{label}пуски несопоставимы · обороты {:.1} → {:.1} об/мин ({:+.2} %, превышен допуск ±{:.1} %)",
-                        before.rpm.as_f64(),
-                        after.rpm.as_f64(),
-                        change * 100.0,
-                        MAX_BALANCE_RPM_CHANGE * 100.0,
-                    ),
+                    format!("{label}пуски несопоставимы · {}", comparison.rpm_report()),
                 );
-            } else {
-                let comparison = AmplitudeComparison::between(before, after);
-                show_amplitude_comparison(ui, format!("{label}{comparison}"), &comparison);
             }
         }
     }

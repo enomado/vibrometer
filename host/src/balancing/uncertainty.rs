@@ -9,8 +9,13 @@ use vibro_analysis::math::complex::VibroVector;
 use vibro_types::{
     AngleRad,
     MassGrams,
+    Rpm,
 };
 
+use super::{
+    MAX_BALANCE_RPM_CHANGE,
+    relative_rpm_change,
+};
 use crate::run_estimate::RunMeasurement;
 
 /// Оценка погрешности по разбросу IQ оборотов. Масса и угол получены
@@ -108,6 +113,47 @@ impl fmt::Display for AmplitudeComparison {
             "интервалы перекрываются"
         };
         write!(f, "{verdict} · {} → {} LSB при PGA 1", self.initial, self.control)
+    }
+}
+
+/// Сравнение соседних контрольных пусков на одной опоре.
+pub struct AdjacentControlComparison {
+    before:    Rpm,
+    after:     Rpm,
+    change:    f64,
+    amplitude: Option<AmplitudeComparison>,
+}
+
+impl AdjacentControlComparison {
+    pub fn between(before: &RunMeasurement, after: &RunMeasurement) -> Self {
+        let change = relative_rpm_change(before.rpm, after.rpm);
+        Self {
+            before: before.rpm,
+            after: after.rpm,
+            change,
+            amplitude: (change.abs() <= MAX_BALANCE_RPM_CHANGE)
+                .then(|| AmplitudeComparison::between(before, after)),
+        }
+    }
+
+    /// При превышении допуска по оборотам интервалы 1× несопоставимы.
+    pub fn amplitude(&self) -> Option<&AmplitudeComparison> {
+        self.amplitude.as_ref()
+    }
+
+    pub fn rpm_report(&self) -> String {
+        let verdict = if self.amplitude.is_some() {
+            "в допуске"
+        } else {
+            "превышен допуск"
+        };
+        format!(
+            "обороты {:.1} → {:.1} об/мин ({:+.2} %, {verdict} ±{:.1} %)",
+            self.before.as_f64(),
+            self.after.as_f64(),
+            self.change * 100.0,
+            MAX_BALANCE_RPM_CHANGE * 100.0,
+        )
     }
 }
 

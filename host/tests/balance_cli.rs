@@ -14,6 +14,10 @@ use capture_rig::{
     recording_with_saturated_plateau,
     window_between,
 };
+use control_history_rig::{
+    adjacent_control_interval,
+    write_adjacent_control,
+};
 use rig::{
     Mass,
     Rig,
@@ -55,6 +59,8 @@ use vibro_types::{
 
 #[path = "support/capture_rig.rs"]
 mod capture_rig;
+#[path = "support/control_history_rig.rs"]
+mod control_history_rig;
 #[path = "support/balancing_rig.rs"]
 mod rig;
 #[path = "support/one_plane_session_rig.rs"]
@@ -161,6 +167,10 @@ fn assert_amplitude_comparison(output: &str, support: &str, verdict: &str, expec
         .next()
         .unwrap_or_else(|| panic!("нет {prefix:?} в {output}"));
     assert!(lines.next().is_none(), "повтор оценки {support}");
+    assert_amplitude_intervals(line, verdict, expected);
+}
+
+fn assert_amplitude_intervals(line: &str, verdict: &str, expected: [[f64; 2]; 2]) {
     let (shown_verdict, intervals) = line.split_once(" · ").unwrap();
     assert_eq!(shown_verdict, verdict, "{line}");
     let (initial, control) = intervals
@@ -175,6 +185,25 @@ fn assert_amplitude_comparison(output: &str, support: &str, verdict: &str, expec
         }
     }
 }
+
+fn adjacent_control_rows(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix("Сравнение 1× · "))
+        .collect()
+}
+
+fn assert_adjacent_control_amplitude(row: &str, pair: &str, verdict: &str, expected: [[f64; 2]; 2]) {
+    let comparison = row
+        .strip_prefix(pair)
+        .unwrap_or_else(|| panic!("нет {pair:?} в {row}"));
+    let (amplitudes, rpm) = comparison.rsplit_once(" · ").unwrap();
+    assert_eq!(rpm, "обороты 3000.0 → 3000.0 об/мин (+0.00 %, в допуске ±1.0 %)");
+    assert_amplitude_intervals(amplitudes, verdict, expected);
+}
+
+const ADJACENT_RPM_MISMATCH: &str =
+    "пуски несопоставимы · обороты 3000.0 → 1500.0 об/мин (-50.00 %, превышен допуск ±1.0 %)";
 
 fn assert_control_prediction(
     output: &str,
@@ -337,6 +366,69 @@ fn replay_session_history_one_plane_uses_order_and_loads_of_each_run() {
         runs[1].contains(&format!("Докоррекция · {:.2} г @ 20.0°", session_rig::TRIM)),
         "{stdout}"
     );
+}
+
+#[test]
+fn compare_adjacent_controls_cli_one_plane() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = session_rig::write_fixture(dir);
+    session.history.entries = [
+        (24, [600.0, 40.0], false),
+        (23, [250.0, 60.0], false),
+        (21, [215.0, 50.0], false),
+        (22, [20.0, 0.0], true),
+    ]
+    .map(|(number, signal, half_speed)| {
+        Entry {
+            runs:      write_adjacent_control(dir, number, [[50.0, 0.0], signal], half_speed),
+            installed: [vec![]],
+        }
+    })
+    .into();
+    session.history.selected = Some(ControlIndex(2));
+    session_rig::write_session(dir, &session);
+
+    let stdout = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME, "--history"]));
+    let reports: Vec<_> = stdout.split("\n\nКонтрольный пуск ").skip(1).collect();
+    assert_eq!(reports.len(), 4, "{stdout}");
+    for (index, (report, file)) in reports.iter().zip([24, 23, 21, 22]).enumerate() {
+        assert!(
+            report.starts_with(&format!("{} · {file:03}.parquet", index + 1)),
+            "{report}"
+        );
+    }
+    assert!(adjacent_control_rows(reports[0]).is_empty(), "{stdout}");
+    let common = adjacent_control_interval(250.0, 60.0);
+    for (index, verdict, intervals) in [
+        (
+            1,
+            "снижение различимо",
+            [adjacent_control_interval(600.0, 40.0), common],
+        ),
+        (
+            2,
+            "интервалы перекрываются",
+            [common, adjacent_control_interval(215.0, 50.0)],
+        ),
+    ] {
+        let rows = adjacent_control_rows(reports[index]);
+        assert_eq!(rows.len(), 1, "{}", reports[index]);
+        let pair = format!("пуск {index} → {} · ", index + 1);
+        assert_adjacent_control_amplitude(rows[0], &pair, verdict, intervals);
+    }
+    assert_eq!(
+        adjacent_control_rows(reports[3]),
+        [format!("пуск 3 → 4 · {ADJACENT_RPM_MISMATCH}")]
+    );
+    assert!(reports[3].contains("Докоррекция"), "{}", reports[3]);
+
+    let selected = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME]));
+    assert!(
+        selected.contains("Контрольный пуск 3 · 021.parquet"),
+        "{selected}"
+    );
+    assert!(adjacent_control_rows(&selected).is_empty(), "{selected}");
 }
 
 #[test]
@@ -647,6 +739,93 @@ fn replay_session_history_two_plane_uses_each_run_in_both_acquisition_modes() {
                 );
             }
             assert_corrections(report, "Докоррекция", trim);
+        }
+    }
+}
+
+#[test]
+fn compare_adjacent_controls_cli_two_plane() {
+    for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = two_plane_session_fixture(dir, acquisition);
+        session.history.entries = [
+            (44, [600.0, 40.0], [250.0, 60.0]),
+            (40, [250.0, 60.0], [215.0, 50.0]),
+            (42, [120.0, 0.0], [80.0, 0.0]),
+        ]
+        .map(|(number, first, second)| {
+            let runs = match acquisition {
+                Acquisition::Together => {
+                    RunRefs {
+                        first:  write_adjacent_control(dir, number, [first, second], false),
+                        second: None,
+                    }
+                }
+                Acquisition::MoveSensor(_) => {
+                    RunRefs {
+                        first:  write_adjacent_control(dir, number, [[50.0, 0.0], first], false),
+                        second: Some(write_adjacent_control(
+                            dir,
+                            number + 1,
+                            [[50.0, 0.0], second],
+                            number == 42,
+                        )),
+                    }
+                }
+            };
+            Entry {
+                runs,
+                installed: [vec![], vec![]],
+            }
+        })
+        .into();
+        write_two_plane_session(dir, &session);
+
+        let stdout = assert_success(cli(
+            dir,
+            &["replay-two-plane", TWO_PLANE_SESSION_NAME, "--history"],
+        ));
+        let reports: Vec<_> = stdout.split("\n\nКонтрольный пуск ").skip(1).collect();
+        assert_eq!(reports.len(), 3, "{stdout}");
+        assert!(adjacent_control_rows(reports[0]).is_empty(), "{stdout}");
+        let first_pair = adjacent_control_rows(reports[1]);
+        let second_pair = adjacent_control_rows(reports[2]);
+        assert_eq!(first_pair.len(), 2, "{}", reports[1]);
+        assert_eq!(second_pair.len(), 2, "{}", reports[2]);
+        let common = adjacent_control_interval(250.0, 60.0);
+        let overlapping = adjacent_control_interval(215.0, 50.0);
+        assert_adjacent_control_amplitude(
+            first_pair[0],
+            "пуск 1 → 2 · опора 1 · ",
+            "снижение различимо",
+            [adjacent_control_interval(600.0, 40.0), common],
+        );
+        assert_adjacent_control_amplitude(
+            first_pair[1],
+            "пуск 1 → 2 · опора 2 · ",
+            "интервалы перекрываются",
+            [common, overlapping],
+        );
+        assert_adjacent_control_amplitude(
+            second_pair[0],
+            "пуск 2 → 3 · опора 1 · ",
+            "снижение различимо",
+            [common, [120.0; 2]],
+        );
+        let second_support = "пуск 2 → 3 · опора 2 · ";
+        match acquisition {
+            Acquisition::Together => {
+                assert_adjacent_control_amplitude(
+                    second_pair[1],
+                    second_support,
+                    "снижение различимо",
+                    [overlapping, [80.0; 2]],
+                )
+            }
+            Acquisition::MoveSensor(_) => {
+                assert_eq!(second_pair[1], format!("{second_support}{ADJACENT_RPM_MISMATCH}"))
+            }
         }
     }
 }

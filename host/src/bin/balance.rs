@@ -23,6 +23,7 @@ use vibro_analysis::balance::influence::{
 use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::session::{
     Acquisition,
+    ControlIndex,
     Mode,
     OnePlaneCalibration,
     OnePlaneSession,
@@ -37,6 +38,7 @@ use vibro_receiver::balancing::session::{
     installed_weights,
 };
 use vibro_receiver::balancing::uncertainty::{
+    AdjacentControlComparison,
     AmplitudeComparison,
     ResidualComparison,
     TrialResponse,
@@ -141,7 +143,7 @@ enum Command {
         /// Имя сеанса из панели балансировки.
         #[arg(value_name = "ИМЯ")]
         name:    String,
-        /// Показать все сохранённые контрольные пуски в порядке истории.
+        /// Показать сохранённые контрольные пуски в порядке истории и сравнить соседние пуски.
         #[arg(long)]
         history: bool,
     },
@@ -150,7 +152,7 @@ enum Command {
         /// Имя сеанса из панели балансировки.
         #[arg(value_name = "ИМЯ")]
         name:    String,
-        /// Показать все сохранённые контрольные пуски в порядке истории.
+        /// Показать сохранённые контрольные пуски и сравнить соседние по каждой опоре.
         #[arg(long)]
         history: bool,
     },
@@ -536,14 +538,45 @@ fn replay_one_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Resul
     if show_history && controls.is_empty() {
         println!("В истории нет сохранённых контрольных пусков");
     }
-    for (label, run, measurement, installed) in controls {
+    for (index, (label, run, measurement, installed)) in controls.iter().enumerate() {
         if show_history {
             println!();
             println!("{label} · {} · {measurement}", run.source_label(setup.channel));
+            if index > 0 {
+                let (_, _, before, _) = &controls[index - 1];
+                print_adjacent_control_comparisons(
+                    ControlIndex(index),
+                    std::array::from_ref(before),
+                    std::array::from_ref(measurement),
+                );
+            }
         }
-        print_one_plane_control(&calibration, &measurement, installed.as_deref()).with_context(|| label)?;
+        print_one_plane_control(&calibration, measurement, installed.as_deref())
+            .with_context(|| label.clone())?;
     }
     Ok(())
+}
+
+fn print_adjacent_control_comparisons<const N: usize>(
+    index: ControlIndex,
+    previous: &[RunMeasurement; N],
+    current: &[RunMeasurement; N],
+) {
+    let pair = format!("Сравнение 1× · пуск {} → {}", index.0, index.0 + 1);
+    for (support, (before, after)) in previous.iter().zip(current).enumerate() {
+        let support = if N > 1 {
+            format!("опора {} · ", support + 1)
+        } else {
+            String::new()
+        };
+        let comparison = AdjacentControlComparison::between(before, after);
+        let rpm = comparison.rpm_report();
+        if let Some(amplitude) = comparison.amplitude() {
+            println!("{pair} · {support}{amplitude} · {rpm}");
+        } else {
+            println!("{pair} · {support}пуски несопоставимы · {rpm}");
+        }
+    }
 }
 
 fn print_one_plane_calibration(calibration: &OnePlaneCalibration) {
@@ -726,10 +759,14 @@ fn replay_two_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Resul
     if show_history && controls.is_empty() {
         println!("В истории нет сохранённых контрольных пусков");
     }
-    for (label, run, control, installed) in controls {
+    for (index, (label, run, control, installed)) in controls.iter().enumerate() {
         if show_history {
             println!();
-            print_saved_two_plane_run(&label, run, setup.acquisition, control.runs);
+            print_saved_two_plane_run(label, run, setup.acquisition, control.runs);
+            if index > 0 {
+                let (_, _, before, _) = &controls[index - 1];
+                print_adjacent_control_comparisons(ControlIndex(index), &before.runs, &control.runs);
+            }
             measurements.control = Some(control.runs);
             if let Some(warning) = measurements.rpm_warning() {
                 eprintln!("ВНИМАНИЕ · {label} · {warning}");
@@ -739,12 +776,12 @@ fn replay_two_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Resul
             &measurements,
             weights,
             influence,
-            &control,
+            control,
             installed
                 .as_ref()
                 .map(|loads| loads.each_ref().map(Vec::as_slice)),
         )
-        .with_context(|| label)?;
+        .with_context(|| label.clone())?;
     }
     Ok(())
 }
