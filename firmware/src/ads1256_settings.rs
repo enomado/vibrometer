@@ -9,9 +9,11 @@ pub(crate) const REG_DRATE: u8 = 0x03;
 pub(crate) trait ConfigurationIo {
     type Error;
 
+    async fn reset(&mut self) -> Result<(), Self::Error>;
+    async fn wait_before_configure(&mut self) -> Result<(), Self::Error>;
     fn check_register(&mut self, reg: u8, value: u8, mask: u8, write: bool) -> Result<(), Self::Error>;
     async fn self_calibrate(&mut self, rate: SampleRateHz) -> Result<(), Self::Error>;
-    fn discard_pending(&mut self) -> Result<(), Self::Error>;
+    fn discard_pending(&mut self) -> Result<bool, Self::Error>;
 }
 
 pub(crate) fn encode_pga(gain: u8) -> Option<u8> {
@@ -54,7 +56,12 @@ impl Ads1256Settings {
         pga:  1,
     };
 
-    pub(crate) async fn apply<I: ConfigurationIo>(self, io: &mut I) -> Result<(), I::Error> {
+    pub(crate) async fn apply<I: ConfigurationIo>(self, io: &mut I, reset: bool) -> Result<bool, I::Error> {
+        if reset {
+            io.reset().await?;
+        } else {
+            io.wait_before_configure().await?;
+        }
         let registers = [
             // ID и DRDY в STATUS доступны только для чтения.
             (REG_STATUS, 0x00, 0x0e),
@@ -92,6 +99,8 @@ impl Reconfiguration {
             Command::SetDataRate(v) if drate_from_sps(v.0).is_none() => return Self::Unsupported,
             Command::SetPga(pga) => Ads1256Settings { pga, ..last },
             Command::SetDataRate(rate) => Ads1256Settings { rate, ..last },
+            Command::RetryCapture => last,
+            Command::SubscribeCaptureStatus => return Self::Unsupported,
         };
         if active && requested == last {
             Self::Unchanged

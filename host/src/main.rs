@@ -23,6 +23,8 @@ use vibro_analysis::signal::spline::{
     spline_to_pll,
 };
 use vibro_protocol::{
+    CaptureFault,
+    CapturePhase,
     Command,
     Sample,
 };
@@ -488,7 +490,7 @@ impl eframe::App for VibroApp {
         // --- Top panel: connection status ---
         egui::Panel::top("top_panel").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let sh = self.shared.lock().unwrap();
+                let mut sh = self.shared.lock().unwrap();
                 match &sh.status {
                     ConnStatus::Listening => {
                         ui.colored_label(egui::Color32::YELLOW, "⏳ Listening on :7100");
@@ -516,6 +518,28 @@ impl eframe::App for VibroApp {
                     "rate: {}Hz | samples: {} | kp: {} | seq: {} | {}",
                     sh.sample_rate, sh.total_samples, sh.keyphasor_count, sh.last_seq, stream_status
                 ));
+                if let Some(status) = sh.capture_status {
+                    let fault_label = |fault| match fault {
+                        CaptureFault::Spi => "ошибка SPI",
+                        CaptureFault::DrdyTimeout => "таймаут DRDY",
+                        CaptureFault::RegisterMismatch => "регистры не совпали",
+                    };
+                    let (color, label) = match status.phase {
+                        CapturePhase::Configuring => (egui::Color32::YELLOW, "Настройка АЦП".to_owned()),
+                        CapturePhase::Running => (egui::Color32::GREEN, "АЦП работает".to_owned()),
+                        CapturePhase::Recovering(fault) => (egui::Color32::YELLOW, format!("Восстановление АЦП · {}", fault_label(fault))),
+                        CapturePhase::Stopped(fault) => (egui::Color32::RED, format!("АЦП остановлен · {}", fault_label(fault))),
+                    };
+                    let losses = status.losses;
+                    ui.colored_label(color, label).on_hover_text(format!(
+                        "Переполнение очередей · сэмплы {}, метки {}\nОшибки RDATA {} · отсчёты без тика {}\nТаймауты DRDY {} · попытки RESET {}",
+                        losses.sample_queue, losses.keyphasor_queue, losses.sample_spi,
+                        losses.sample_untimed, losses.drdy_timeouts, status.reset_attempts,
+                    ));
+                    if matches!(status.phase, CapturePhase::Stopped(_)) && ui.button("Повторить захват").clicked() {
+                        sh.enqueue_command(Command::RetryCapture);
+                    }
+                }
                 if ui.button("Балансировка").clicked() {
                     self.balance.open = true;
                 }

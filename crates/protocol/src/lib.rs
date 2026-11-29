@@ -55,6 +55,40 @@ pub struct KpEvent {
     pub tick: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureFault {
+    Spi,
+    DrdyTimeout,
+    RegisterMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapturePhase {
+    Configuring,
+    Running,
+    Recovering(CaptureFault),
+    Stopped(CaptureFault),
+}
+
+/// Накопительные счётчики от старта МК. Число конверсий во время
+/// отсутствия фронтов неизвестно. Для таких интервалов считаем таймауты.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureLosses {
+    pub sample_queue:    u64,
+    pub keyphasor_queue: u64,
+    pub sample_spi:      u64,
+    pub sample_untimed:  u64,
+    pub drdy_timeouts:   u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureStatus {
+    pub phase:          CapturePhase,
+    pub since_tick:     u64,
+    pub reset_attempts: u32,
+    pub losses:         CaptureLosses,
+}
+
 /// Пакет для сериализации (firmware → wire).
 /// Использует &[Sample] — zero-copy на стороне отправки.
 #[derive(Debug, Clone, Serialize)]
@@ -117,6 +151,7 @@ pub enum Frame<'a> {
     DataPacked(PackedPacket<'a>),
     /// Keyphasor-фронт с точным аппаратным timestamp.
     Keyphasor(KpEvent),
+    CaptureStatus(CaptureStatus),
 }
 
 /// Owned-версия Frame для десериализации на receiver.
@@ -126,6 +161,7 @@ pub enum FrameOwned {
     Data(PacketOwned),
     DataPacked(PackedPacketOwned),
     Keyphasor(KpEvent),
+    CaptureStatus(CaptureStatus),
 }
 
 #[cfg(feature = "alloc")]
@@ -143,6 +179,10 @@ pub enum Command {
     /// Установить частоту дискретизации АЦП (SPS).
     /// Допустимые значения: 30000, 15000, 7500, 3750, 2000, 1000, 500, 100, 60, 50, 30, 25, 15, 10, 5.
     SetDataRate(SampleRateHz),
+    /// Посылать CaptureStatus на этом TCP-соединении.
+    SubscribeCaptureStatus,
+    /// Снова запустить остановленный захват с последними подтверждёнными настройками.
+    RetryCapture,
 }
 
 /// Формат на проводе: [4 байта BE длина payload] + [postcard payload]

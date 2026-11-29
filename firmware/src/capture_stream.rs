@@ -1,6 +1,5 @@
 use vibro_protocol::packing::pack_sample_ch0;
 use vibro_protocol::{
-    Command,
     MAX_PACKED_BATCH_SIZE,
     PACKED_CH0_SAMPLE_SIZE,
     PackedPacket,
@@ -10,10 +9,7 @@ use vibro_types::{
     PacketSeq,
 };
 
-use crate::ads1256_settings::{
-    Ads1256Settings,
-    Reconfiguration,
-};
+use crate::ads1256_settings::Ads1256Settings;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct CaptureEpoch(u32);
@@ -44,38 +40,16 @@ impl CaptureConfig {
             config: self,
         }
     }
-}
 
-pub(crate) struct CaptureState {
-    last_confirmed: CaptureConfig,
-    active:         bool,
-}
+    pub(crate) fn settings(self) -> Ads1256Settings {
+        self.settings
+    }
 
-impl CaptureState {
-    pub(crate) fn new(config: CaptureConfig) -> Self {
+    pub(crate) fn next(self, settings: Ads1256Settings) -> Self {
         Self {
-            last_confirmed: config,
-            active:         true,
+            settings,
+            epoch: CaptureEpoch(self.epoch.0.wrapping_add(1)),
         }
-    }
-
-    pub(crate) fn plan(&self, cmd: Command) -> Reconfiguration {
-        Reconfiguration::for_command(cmd, self.last_confirmed.settings, self.active)
-    }
-
-    pub(crate) fn complete<E>(
-        &mut self,
-        requested: Ads1256Settings,
-        verified: Result<(), E>,
-    ) -> Result<CaptureConfig, E> {
-        self.active = verified.is_ok();
-        verified?;
-        let epoch = CaptureEpoch(self.last_confirmed.epoch.0.wrapping_add(1));
-        self.last_confirmed = CaptureConfig {
-            settings: requested,
-            epoch,
-        };
-        Ok(self.last_confirmed)
     }
 }
 

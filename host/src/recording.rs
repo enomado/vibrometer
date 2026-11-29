@@ -10,6 +10,8 @@ use std::time::{
 };
 
 use vibro_protocol::{
+    CapturePhase,
+    CaptureStatus,
     Command,
     Sample,
 };
@@ -133,6 +135,7 @@ pub(crate) struct Shared {
     pub(crate) sample_rate:         SampleRateHz,
     /// Статус TCP
     pub(crate) status:              ConnStatus,
+    pub(crate) capture_status:      Option<CaptureStatus>,
     /// Идёт ли запись
     pub(crate) recording:           bool,
     /// Режим записи: непрерывно или фиксированное число оборотов.
@@ -179,8 +182,6 @@ pub(crate) struct Shared {
     pending_rate_since:             Option<Instant>,
     /// Все keyphasor-тики за сессию (абсолютные systimer ticks).
     pub(crate) kp_ticks:            Vec<u64>,
-    /// total_samples на момент предыдущего KP (для подсчёта семплов между пульсами).
-    pub(crate) kp_last_total:       u64,
     /// Текущий PGA (из последнего пакета firmware). Для нормализации: raw / pga.
     pub(crate) pga:                 u8,
     /// Желаемый PGA — UI задаёт при старте, TCP-поток отправляет при коннекте.
@@ -264,6 +265,7 @@ impl Shared {
             live_buf:            VecDeque::with_capacity(LIVE_BUF_SIZE),
             sample_rate:         SampleRateHz::ZERO,
             status:              ConnStatus::Listening,
+            capture_status:      None,
             recording:           false,
             record_mode:         RecordMode::Continuous,
             record_revs:         1,
@@ -285,7 +287,6 @@ impl Shared {
             pending_rate:        None,
             pending_rate_since:  None,
             kp_ticks:            Vec::new(),
-            kp_last_total:       0,
             pga:                 1,
             desired_pga:         1,
             desired_rate:        SampleRateHz::ZERO,
@@ -312,7 +313,10 @@ impl Shared {
                 }
             }
             Command::SetDataRate(rate) => {
-                if self.sample_rate == rate || self.pending_rate == Some(rate) {
+                let stopped = self
+                    .capture_status
+                    .is_some_and(|status| matches!(status.phase, CapturePhase::Stopped(_)));
+                if (!stopped && self.sample_rate == rate) || self.pending_rate == Some(rate) {
                     return;
                 }
                 if let Some(existing) = self
@@ -325,6 +329,16 @@ impl Shared {
                     self.cmd_queue.push(Command::SetDataRate(rate));
                 }
             }
+            Command::RetryCapture => {
+                if !self
+                    .cmd_queue
+                    .iter()
+                    .any(|cmd| matches!(cmd, Command::RetryCapture))
+                {
+                    self.cmd_queue.push(cmd);
+                }
+            }
+            Command::SubscribeCaptureStatus => self.cmd_queue.push(cmd),
         }
     }
 
@@ -335,7 +349,20 @@ impl Shared {
                 self.pending_rate = Some(rate);
                 self.pending_rate_since = Some(Instant::now());
             }
+            Command::RetryCapture | Command::SubscribeCaptureStatus => {}
         }
+    }
+
+    pub(crate) fn note_capture_status(&mut self, status: CaptureStatus) {
+        if matches!(
+            status.phase,
+            CapturePhase::Recovering(_) | CapturePhase::Stopped(_)
+        ) || self.capture_status.is_some_and(|prev| {
+            status.phase == CapturePhase::Running && status.reset_attempts != prev.reset_attempts
+        }) {
+            self.clear_pending_commands();
+        }
+        self.capture_status = Some(status);
     }
 
     pub(crate) fn note_stream_packet(&mut self, packet_rate: SampleRateHz) {
@@ -362,6 +389,12 @@ impl Shared {
     /// повторяем запрос вместо бесконечного "Applying...".
     pub(crate) fn retry_stuck_rate_change(&mut self, packet_rate: SampleRateHz, now: Instant) {
         const RATE_RETRY_AFTER: Duration = Duration::from_millis(750);
+
+        // Путь для старой прошивки. Новая сама ограничивает число попыток
+        // восстановления и сообщает об остановке в CaptureStatus.
+        if self.capture_status.is_some() {
+            return;
+        }
 
         let Some(pending_rate) = self.pending_rate else {
             return;

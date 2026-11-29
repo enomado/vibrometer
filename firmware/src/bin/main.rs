@@ -152,16 +152,11 @@ async fn main(spawner: Spawner) -> ! {
         "ADS1256 pins: IO4=SCLK IO6=DIN IO5=DOUT IO7=CS IO10=DRDY PDWN=3V3 | keyphasor: IO1=TCRT5000 D0"
     );
 
-    let mut adc = Ads1256::new(spi, cs, drdy);
-    esp_println::println!("ADS1256: init diff AIN0-AIN1...");
-    adc.init().await.expect("ADS1256 init failed");
-
-    // Передать периферию в ISR — захват по DRDY↓ interrupt.
+    let adc = Ads1256::new(spi, cs, drdy);
     let (sample_tx, sample_rx, kp_tx, kp_rx) = init_queues();
 
     let mut io = Io::new(peripherals.IO_MUX);
     isr_capture::start(adc, sample_tx, keyphasor, kp_tx, &mut io);
-    esp_println::println!("ADS1256: ISR capture started");
 
     // --- Запуск задач ---
     spawner.spawn(adc_command_task().unwrap());

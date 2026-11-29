@@ -12,15 +12,13 @@ use esp_hal::gpio::{
 };
 use esp_hal::spi::Error as SpiError;
 use esp_hal::spi::master::SpiDma;
+use vibro_protocol::CaptureFault;
 use vibro_types::{
     AdcCount,
     SampleRateHz,
 };
 
-use crate::ads1256_settings::{
-    Ads1256Settings,
-    ConfigurationIo,
-};
+use crate::ads1256_settings::ConfigurationIo;
 
 const CMD_RDATA: u8 = 0x01;
 const CMD_SDATAC: u8 = 0x0f;
@@ -47,6 +45,16 @@ pub enum Ads1256Error {
 impl From<SpiError> for Ads1256Error {
     fn from(err: SpiError) -> Self {
         Self::Spi(err)
+    }
+}
+
+impl Ads1256Error {
+    pub(crate) fn fault(&self) -> CaptureFault {
+        match self {
+            Self::Spi(_) => CaptureFault::Spi,
+            Self::DrdyTimeout(_) => CaptureFault::DrdyTimeout,
+            Self::RegisterMismatch { .. } => CaptureFault::RegisterMismatch,
+        }
     }
 }
 
@@ -92,27 +100,6 @@ impl<'a> Ads1256<'a> {
         Ok(())
     }
 
-    pub async fn init(&mut self) -> Result<(), Ads1256Error> {
-        Timer::after_millis(5).await;
-        self.wait_drdy_low(READY_TIMEOUT, "power-up").await?;
-        self.command(CMD_RESET)?;
-        Timer::after_millis(5).await;
-        self.wait_drdy_low(READY_TIMEOUT, "RESET").await?;
-        // RESET включает RDATAC. Забираем готовые 24 бита перед SDATAC.
-        self.transaction(|spi| {
-            spi.read(&mut [0; 3])?;
-            spi.write(&[CMD_SDATAC])
-        })?;
-        delay_us(10);
-        Ads1256Settings::STARTUP.apply(self).await
-    }
-
-    pub(crate) async fn configure(&mut self, settings: Ads1256Settings) -> Result<(), Ads1256Error> {
-        // После неудачной команды АЦП мог остаться занят калибровкой.
-        self.wait_drdy_low(READY_TIMEOUT, "before WREG").await?;
-        settings.apply(self).await
-    }
-
     pub(crate) fn read_data(&mut self) -> Result<AdcCount, Ads1256Error> {
         let raw = self.transaction(|spi| {
             spi.write(&[CMD_RDATA])?;
@@ -144,6 +131,21 @@ impl<'a> Ads1256<'a> {
 
 impl ConfigurationIo for Ads1256<'_> {
     type Error = Ads1256Error;
+
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        // В командном режиме посылаем RESET даже при HIGH. Иначе застрявший
+        // DRDY исключил бы саму попытку восстановления. SDATAC допустима при LOW.
+        self.command(CMD_RESET)?;
+        Timer::after_millis(5).await;
+        self.wait_drdy_low(READY_TIMEOUT, "RESET").await?;
+        self.command(CMD_SDATAC)?;
+        delay_us(10);
+        Ok(())
+    }
+
+    async fn wait_before_configure(&mut self) -> Result<(), Self::Error> {
+        self.wait_drdy_low(READY_TIMEOUT, "before WREG").await
+    }
 
     fn check_register(&mut self, reg: u8, value: u8, mask: u8, write: bool) -> Result<(), Self::Error> {
         // Чтение MISO могло попасть под помеху Wi-Fi. После SELFCAL только
@@ -195,11 +197,12 @@ impl ConfigurationIo for Ads1256<'_> {
         self.wait_drdy_low(timeout, "SELFCAL completion").await
     }
 
-    fn discard_pending(&mut self) -> Result<(), Self::Error> {
+    fn discard_pending(&mut self) -> Result<bool, Self::Error> {
         // При LOW накопленный результат уже не имеет тика фронта ISR.
         if self.drdy.is_low() {
             self.read_data()?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }

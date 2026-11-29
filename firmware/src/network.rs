@@ -7,6 +7,7 @@ use embassy_net::{
 };
 use embassy_time::{
     Duration,
+    Instant,
     Timer,
 };
 use esp_println::println;
@@ -16,6 +17,7 @@ use esp_radio::wifi::{
 };
 use heapless::spsc::Consumer;
 use vibro_protocol::{
+    Command,
     Frame,
     HEADER_SIZE,
     KpEvent,
@@ -59,7 +61,7 @@ pub async fn net_task(mut runner: Runner<'static, Interface>) {
 }
 
 /// Забрать доступные команды перед отправкой следующей порции сэмплов.
-async fn recv_commands(socket: &mut TcpSocket<'_>, commands: &mut CommandRx) {
+async fn recv_commands(socket: &mut TcpSocket<'_>, commands: &mut CommandRx, status_subscribed: &mut bool) {
     // Единственный отправитель CMD_QUEUE. При занятом слоте команды ждут
     // в CommandRx/сокете, пока сеть продолжает отправлять накопленные данные.
     while !CMD_QUEUE.is_full() {
@@ -84,6 +86,7 @@ async fn recv_commands(socket: &mut TcpSocket<'_>, commands: &mut CommandRx) {
             break;
         };
         match frame {
+            Ok(Command::SubscribeCaptureStatus) => *status_subscribed = true,
             Ok(cmd) => {
                 println!("cmd recv: {:?}", cmd);
                 CMD_QUEUE
@@ -152,12 +155,29 @@ pub async fn stream_loop(
         let mut commands = CommandRx::new();
         let mut body_buf = [0u8; 4096];
         let mut packed_samples = [0; MAX_PACKED_BATCH_SIZE];
+        let mut status_subscribed = false;
+        let mut last_status = None;
 
         'connected: loop {
             if !socket.may_send() {
                 break 'connected;
             }
-            recv_commands(&mut socket, &mut commands).await;
+            recv_commands(&mut socket, &mut commands, &mut status_subscribed).await;
+
+            if status_subscribed && let Some(status) = crate::isr_capture::capture_status() {
+                let now = Instant::now();
+                if last_status.is_none_or(|(phase, sent_at)| {
+                    phase != status.phase || now - sent_at >= Duration::from_millis(250)
+                }) {
+                    if let Err(e) =
+                        send_frame(&mut socket, &Frame::CaptureStatus(status), &mut body_buf).await
+                    {
+                        println!("tcp: write error {:?}", e);
+                        break 'connected;
+                    }
+                    last_status = Some((status.phase, now));
+                }
+            }
 
             // Keyphasor-события — отправляем первыми (они привязаны ко времени).
             while let Some(kp) = kp_rx.dequeue() {

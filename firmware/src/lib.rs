@@ -4,6 +4,7 @@
 pub mod ads1256;
 mod ads1256_settings;
 pub mod ble;
+mod capture_control;
 mod capture_stream;
 mod command_rx;
 pub mod isr_capture;

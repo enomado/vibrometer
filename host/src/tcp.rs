@@ -21,9 +21,9 @@ use vibro_protocol::{
     PACKED_CH0_SAMPLE_SIZE,
     Sample,
 };
-use vibro_receiver::recording_file::SYSTIMER_HZ;
 use vibro_types::{
     AdcCount,
+    PacketSeq,
     SampleRateHz,
 };
 
@@ -51,6 +51,7 @@ struct SessionDiag {
     packets:         u64,
     samples:         u64,
     keyphasors:      u64,
+    expected_seq:    Option<u32>,
     seq_gaps:        u64,
 }
 
@@ -63,21 +64,27 @@ impl SessionDiag {
             packets:         0,
             samples:         0,
             keyphasors:      0,
+            expected_seq:    None,
             seq_gaps:        0,
         }
     }
 
-    fn note_packet(&mut self, sample_count: usize) {
+    fn note_packet(&mut self, seq: PacketSeq, sample_count: usize) {
+        let seq = seq.as_u32();
+        if let Some(expected) = self.expected_seq
+            && seq != expected
+        {
+            let gap = seq.wrapping_sub(expected);
+            self.seq_gaps += u64::from(gap);
+            println!("WARNING: seq gap! expected={expected} got={seq} (lost {gap} packets)");
+        }
+        self.expected_seq = Some(seq.wrapping_add(1));
         self.packets += 1;
         self.samples += sample_count as u64;
     }
 
     fn note_keyphasor(&mut self) {
         self.keyphasors += 1;
-    }
-
-    fn note_seq_gap(&mut self, gap: u32) {
-        self.seq_gaps += gap as u64;
     }
 
     fn maybe_print(&mut self, peer: &str) {
@@ -151,7 +158,7 @@ fn decode_i24_be(bytes: &[u8]) -> i32 {
     }
 }
 
-fn unpack_samples_ch0(mut tick: u64, packed: &[u8]) -> impl Iterator<Item = Sample> {
+fn unpack_samples_ch0(mut tick: u64, packed: &[u8]) -> impl ExactSizeIterator<Item = Sample> {
     packed.chunks_exact(PACKED_CH0_SAMPLE_SIZE).map(move |chunk| {
         let dt = u16::from_be_bytes([chunk[4], chunk[5]]);
         tick = tick.wrapping_add(u64::from(dt));
@@ -164,16 +171,130 @@ fn unpack_samples_ch0(mut tick: u64, packed: &[u8]) -> impl Iterator<Item = Samp
     })
 }
 
+fn receive_samples(
+    sh: &mut Shared,
+    rate: SampleRateHz,
+    pga: u8,
+    seq: PacketSeq,
+    samples: impl ExactSizeIterator<Item = Sample>,
+) {
+    if sh.sample_rate != rate && sh.sample_rate != SampleRateHz::ZERO {
+        sh.live_buf.clear();
+    }
+    sh.sample_rate = rate;
+    sh.pga = pga;
+    sh.note_stream_packet(rate);
+    sh.retry_stuck_rate_change(rate, Instant::now());
+    sh.last_seq = seq;
+    sh.last_packet_at = Some(Instant::now());
+    sh.total_samples += samples.len() as u64;
+
+    for sample in samples {
+        if sh.live_buf.len() >= LIVE_BUF_SIZE {
+            sh.live_buf.pop_front();
+        }
+        sh.live_buf.push_back(sample);
+        process_recording_sample(sh, sample);
+    }
+
+    if sh.recording
+        && sh
+            .auto_rec_last_kp_at
+            .is_some_and(|t| t.elapsed() > AUTO_REC_IDLE_TIMEOUT)
+    {
+        finish_recording(sh);
+    }
+}
+
+fn receive_session(
+    stream: &mut TcpStream,
+    shared: &Mutex<Shared>,
+    ctx: &egui::Context,
+    peer: &str,
+) -> anyhow::Result<()> {
+    // Без FIN обрыв Wi-Fi иначе обнаружится только после TCP retransmit timeout.
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+    stream.set_nodelay(true)?;
+
+    let (pga, rate) = {
+        let mut sh = shared.lock().unwrap();
+        sh.status = ConnStatus::Connected(peer.to_owned());
+        sh.capture_status = None;
+        (sh.desired_pga, sh.desired_rate)
+    };
+    ctx.request_repaint();
+
+    send_command(stream, Command::SubscribeCaptureStatus)?;
+    send_command(stream, Command::SetPga(pga))?;
+    if rate != SampleRateHz::ZERO {
+        send_command(stream, Command::SetDataRate(rate))?;
+    }
+    println!("tcp: sent initial config pga={pga} rate={rate:?}");
+
+    let mut recv_buf = Vec::with_capacity(MAX_PAYLOAD);
+    let mut diag = SessionDiag::new(Instant::now());
+    loop {
+        let frame = read_frame(stream, &mut recv_buf)?;
+        let cmds = {
+            let mut sh = shared.lock().unwrap();
+            match frame {
+                FrameOwned::Data(pkt) => {
+                    diag.note_packet(pkt.seq, pkt.samples.len());
+                    receive_samples(
+                        &mut sh,
+                        pkt.sample_rate,
+                        pkt.pga,
+                        pkt.seq,
+                        pkt.samples.into_iter(),
+                    );
+                }
+                FrameOwned::DataPacked(pkt) => {
+                    anyhow::ensure!(
+                        pkt.samples.len() % PACKED_CH0_SAMPLE_SIZE == 0,
+                        "invalid packed payload len={}",
+                        pkt.samples.len()
+                    );
+                    let samples = unpack_samples_ch0(pkt.base_tick, &pkt.samples);
+                    diag.note_packet(pkt.seq, samples.len());
+                    receive_samples(&mut sh, pkt.sample_rate, pkt.pga, pkt.seq, samples);
+                }
+                FrameOwned::Keyphasor(kp) => {
+                    diag.note_keyphasor();
+                    sh.keyphasor_count += 1;
+                    sh.last_keyphasor_at = Some(Instant::now());
+                    sh.kp_ticks.push(kp.tick);
+                    if sh.recording {
+                        sh.rec_kp_ticks.push(kp.tick);
+                    }
+                    process_keyphasor(&mut sh);
+                }
+                FrameOwned::CaptureStatus(status) => sh.note_capture_status(status),
+            }
+            // Статус АЦП приходит и при пустых очередях данных и keyphasor.
+            std::mem::take(&mut sh.cmd_queue)
+        };
+
+        // На сокете в обе стороны работает один поток, без mutex на I/O.
+        for cmd in cmds {
+            shared.lock().unwrap().mark_command_sent(cmd);
+            send_command(stream, cmd)?;
+            println!("cmd sent: {cmd:?}");
+        }
+
+        diag.maybe_print(peer);
+        diag.maybe_repaint(ctx);
+    }
+}
+
 pub(crate) fn tcp_listener_thread(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
     let addr = "0.0.0.0:7100";
     let listener = TcpListener::bind(addr).unwrap();
     println!("listening on {addr}");
 
     loop {
-        {
-            shared.lock().unwrap().status = ConnStatus::Listening;
-            ctx.request_repaint();
-        }
+        shared.lock().unwrap().status = ConnStatus::Listening;
+        ctx.request_repaint();
 
         let (mut stream, peer) = match listener.accept() {
             Ok(v) => v,
@@ -184,248 +305,15 @@ pub(crate) fn tcp_listener_thread(shared: Arc<Mutex<Shared>>, ctx: egui::Context
             }
         };
 
-        let peer_str = peer.to_string();
-        println!("connected: {peer_str}");
-
-        // Таймаут на чтение: если firmware умерла без TCP FIN (WiFi пропал, power cycle),
-        // read_exact повиснет на минуты (TCP retransmit timeout).
-        // 5 секунд — при 2 кГц пакеты идут каждые ~50 мс, запас огромный.
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        stream.set_nodelay(true).unwrap();
-
-        {
-            shared.lock().unwrap().status = ConnStatus::Connected(peer_str.clone());
+        let peer = peer.to_string();
+        println!("connected: {peer}");
+        if let Err(e) = receive_session(&mut stream, &shared, &ctx, &peer) {
+            println!("disconnect ({peer}): {e}");
+            let mut sh = shared.lock().unwrap();
+            sh.clear_pending_commands();
+            sh.capture_status = None;
+            sh.status = ConnStatus::Disconnected(format!("{peer}: {e}"));
             ctx.request_repaint();
-        }
-
-        // При коннекте отправляем желаемые настройки ADC — синхронизация UI → firmware.
-        {
-            let sh = shared.lock().unwrap();
-            let pga = sh.desired_pga;
-            let rate = sh.desired_rate;
-            drop(sh);
-
-            if let Err(e) = send_command(&mut stream, Command::SetPga(pga)) {
-                println!("initial SetPga send error: {e}");
-                shared.lock().unwrap().status = ConnStatus::Disconnected(format!("{peer_str}: {e}"));
-                ctx.request_repaint();
-                continue;
-            }
-            if rate != SampleRateHz::ZERO {
-                if let Err(e) = send_command(&mut stream, Command::SetDataRate(rate)) {
-                    println!("initial SetDataRate send error: {e}");
-                    shared.lock().unwrap().status = ConnStatus::Disconnected(format!("{peer_str}: {e}"));
-                    ctx.request_repaint();
-                    continue;
-                }
-            }
-            println!("tcp: sent initial config pga={pga} rate={rate:?}");
-        }
-
-        // Переиспользуемый буфер для чтения payload — без аллокации каждый пакет.
-        let mut recv_buf = Vec::with_capacity(MAX_PAYLOAD);
-        let mut expected_seq: Option<u32> = None;
-        let mut diag = SessionDiag::new(Instant::now());
-
-        loop {
-            // Чтение фрейма без удержания mutex — IO не блокирует UI.
-            let frame = match read_frame(&mut stream, &mut recv_buf) {
-                Ok(v) => v,
-                Err(e) => {
-                    println!("disconnect ({peer_str}): {e}");
-                    let mut sh = shared.lock().unwrap();
-                    sh.clear_pending_commands();
-                    sh.status = ConnStatus::Disconnected(format!("{peer_str}: {e}"));
-                    ctx.request_repaint();
-                    break;
-                }
-            };
-
-            match frame {
-                FrameOwned::Data(pkt) => {
-                    // Детект пропущенных пакетов по seq.
-                    let seq = pkt.seq.as_u32();
-                    if let Some(exp) = expected_seq {
-                        if seq != exp {
-                            let gap = seq.wrapping_sub(exp);
-                            diag.note_seq_gap(gap);
-                            println!("WARNING: seq gap! expected={exp} got={seq} (lost {gap} packets)");
-                        }
-                    }
-                    expected_seq = Some(seq.wrapping_add(1));
-                    diag.note_packet(pkt.samples.len());
-
-                    let mut sh = shared.lock().unwrap();
-
-                    // Смена sample_rate → старые сэмплы в live_buf невалидны.
-                    if sh.sample_rate != pkt.sample_rate && sh.sample_rate != SampleRateHz::ZERO {
-                        sh.live_buf.clear();
-                    }
-                    sh.sample_rate = pkt.sample_rate;
-                    sh.pga = pkt.pga;
-                    sh.note_stream_packet(pkt.sample_rate);
-                    sh.retry_stuck_rate_change(pkt.sample_rate, Instant::now());
-                    sh.last_seq = pkt.seq;
-                    sh.last_packet_at = Some(Instant::now());
-
-                    for sample in &pkt.samples {
-                        if sh.live_buf.len() >= LIVE_BUF_SIZE {
-                            sh.live_buf.pop_front();
-                        }
-                        sh.live_buf.push_back(*sample);
-
-                        process_recording_sample(&mut sh, *sample);
-                    }
-
-                    sh.total_samples += pkt.samples.len() as u64;
-
-                    // Авто-остановка: если запись идёт в авто-режиме и KP не было >2с.
-                    if sh.recording
-                        && sh.auto_rec_last_kp_at.is_some()
-                        && sh.auto_rec_last_kp_at.unwrap().elapsed() > AUTO_REC_IDLE_TIMEOUT
-                    {
-                        finish_recording(&mut sh);
-                    }
-
-                    let cmds: Vec<Command> = sh.cmd_queue.drain(..).collect();
-                    drop(sh);
-
-                    let mut cmd_send_failed = false;
-                    for cmd in cmds {
-                        // mark_command_sent ПЕРЕД send_command: иначе race — firmware успевает
-                        // ответить пакетом с новым rate до того как pending_rate выставлен,
-                        // note_stream_packet не сбрасывает его, и UI зависает в "Applying...".
-                        shared.lock().unwrap().mark_command_sent(cmd);
-                        if let Err(e) = send_command(&mut stream, cmd) {
-                            println!("cmd send error: {e}");
-                            let mut sh = shared.lock().unwrap();
-                            sh.clear_pending_commands();
-                            sh.status = ConnStatus::Disconnected(format!("{peer_str}: {e}"));
-                            ctx.request_repaint();
-                            cmd_send_failed = true;
-                            break;
-                        }
-                        println!("cmd sent: {cmd:?}");
-                    }
-                    if cmd_send_failed {
-                        break;
-                    }
-                }
-
-                FrameOwned::DataPacked(pkt) => {
-                    let seq = pkt.seq.as_u32();
-                    if let Some(exp) = expected_seq {
-                        if seq != exp {
-                            let gap = seq.wrapping_sub(exp);
-                            diag.note_seq_gap(gap);
-                            println!("WARNING: seq gap! expected={exp} got={seq} (lost {gap} packets)");
-                        }
-                    }
-                    expected_seq = Some(seq.wrapping_add(1));
-
-                    if pkt.samples.len() % PACKED_CH0_SAMPLE_SIZE != 0 {
-                        println!(
-                            "disconnect ({peer_str}): packed payload len={} is not multiple of {}",
-                            pkt.samples.len(),
-                            PACKED_CH0_SAMPLE_SIZE
-                        );
-                        let mut sh = shared.lock().unwrap();
-                        sh.clear_pending_commands();
-                        sh.status = ConnStatus::Disconnected(format!(
-                            "{peer_str}: invalid packed payload len={}",
-                            pkt.samples.len()
-                        ));
-                        ctx.request_repaint();
-                        break;
-                    }
-
-                    let sample_count = pkt.samples.len() / PACKED_CH0_SAMPLE_SIZE;
-                    diag.note_packet(sample_count);
-
-                    let mut sh = shared.lock().unwrap();
-
-                    if sh.sample_rate != pkt.sample_rate && sh.sample_rate != SampleRateHz::ZERO {
-                        sh.live_buf.clear();
-                    }
-                    sh.sample_rate = pkt.sample_rate;
-                    sh.pga = pkt.pga;
-                    sh.note_stream_packet(pkt.sample_rate);
-                    sh.retry_stuck_rate_change(pkt.sample_rate, Instant::now());
-                    sh.last_seq = pkt.seq;
-                    sh.last_packet_at = Some(Instant::now());
-
-                    for sample in unpack_samples_ch0(pkt.base_tick, &pkt.samples) {
-                        if sh.live_buf.len() >= LIVE_BUF_SIZE {
-                            sh.live_buf.pop_front();
-                        }
-                        sh.live_buf.push_back(sample);
-                        process_recording_sample(&mut sh, sample);
-                    }
-
-                    sh.total_samples += sample_count as u64;
-
-                    if sh.recording
-                        && sh.auto_rec_last_kp_at.is_some()
-                        && sh.auto_rec_last_kp_at.unwrap().elapsed() > AUTO_REC_IDLE_TIMEOUT
-                    {
-                        finish_recording(&mut sh);
-                    }
-
-                    let cmds: Vec<Command> = sh.cmd_queue.drain(..).collect();
-                    drop(sh);
-
-                    let mut cmd_send_failed = false;
-                    for cmd in cmds {
-                        shared.lock().unwrap().mark_command_sent(cmd);
-                        if let Err(e) = send_command(&mut stream, cmd) {
-                            println!("cmd send error: {e}");
-                            let mut sh = shared.lock().unwrap();
-                            sh.clear_pending_commands();
-                            sh.status = ConnStatus::Disconnected(format!("{peer_str}: {e}"));
-                            ctx.request_repaint();
-                            cmd_send_failed = true;
-                            break;
-                        }
-                        println!("cmd sent: {cmd:?}");
-                    }
-                    if cmd_send_failed {
-                        break;
-                    }
-                }
-
-                FrameOwned::Keyphasor(kp) => {
-                    diag.note_keyphasor();
-                    let mut sh = shared.lock().unwrap();
-                    sh.keyphasor_count += 1;
-                    sh.last_keyphasor_at = Some(Instant::now());
-
-                    // Семплов между этим и предыдущим KP.
-                    let samples_between = sh.total_samples - sh.kp_last_total;
-                    sh.kp_last_total = sh.total_samples;
-
-                    // RPM из двух последних kp_ticks.
-                    if let Some(&prev) = sh.kp_ticks.last() {
-                        let dt = (kp.tick - prev) as f64 / SYSTIMER_HZ;
-                        let _rpm = 60.0 / dt;
-                    } else {
-                        let _samples_between = samples_between;
-                    }
-
-                    sh.kp_ticks.push(kp.tick);
-                    if sh.recording {
-                        sh.rec_kp_ticks.push(kp.tick);
-                    }
-                    process_keyphasor(&mut sh);
-                }
-            }
-
-            diag.maybe_print(&peer_str);
-            diag.maybe_repaint(&ctx);
         }
     }
 }
@@ -436,11 +324,15 @@ mod tests {
 
     use vibro_protocol::packing::pack_samples_ch0;
     use vibro_protocol::{
+        CaptureFault,
+        CaptureLosses,
+        CapturePhase,
+        CaptureStatus,
         Frame,
+        KpEvent,
         MAX_PACKED_BATCH_SIZE,
         PackedPacket,
     };
-    use vibro_types::PacketSeq;
 
     use super::*;
 
@@ -534,5 +426,92 @@ mod tests {
                 0x7F, 0xFF, 0xFF, 1, 0x1F, 0x40, // Второй сэмпл, dt = 8000
             ]
         );
+    }
+
+    #[test]
+    fn sends_retry_on_the_same_socket_while_adc_is_stopped() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut firmware = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        firmware.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let shared = Mutex::new(Shared::new());
+        let status = CaptureStatus {
+            phase:          CapturePhase::Stopped(CaptureFault::DrdyTimeout),
+            since_tick:     1_000_000,
+            reset_attempts: 2,
+            losses:         CaptureLosses {
+                sample_queue: 3,
+                keyphasor_queue: 1,
+                drdy_timeouts: 3,
+                ..CaptureLosses::default()
+            },
+        };
+
+        std::thread::scope(|scope| {
+            let session =
+                scope.spawn(|| receive_session(&mut stream, &shared, &egui::Context::default(), "test"));
+            fn read_command(firmware: &mut TcpStream) -> Command {
+                let mut len = [0; HEADER_SIZE];
+                firmware.read_exact(&mut len).unwrap();
+                let mut body = vec![0; u32::from_be_bytes(len) as usize];
+                firmware.read_exact(&mut body).unwrap();
+                postcard::from_bytes(&body).unwrap()
+            }
+            assert!(matches!(
+                read_command(&mut firmware),
+                Command::SubscribeCaptureStatus
+            ));
+            assert!(matches!(read_command(&mut firmware), Command::SetPga(1)));
+
+            let send = |firmware: &mut TcpStream, frame: Frame<'_>| {
+                let mut bytes = [0; 128];
+                let len = postcard::to_slice(&frame, &mut bytes[HEADER_SIZE..])
+                    .unwrap()
+                    .len();
+                bytes[..HEADER_SIZE].copy_from_slice(&(len as u32).to_be_bytes());
+                firmware.write_all(&bytes[..HEADER_SIZE + len]).unwrap();
+            };
+            {
+                let mut sh = shared.lock().unwrap();
+                sh.mark_command_sent(Command::SetDataRate(SampleRateHz(2000)));
+                sh.enqueue_command(Command::RetryCapture);
+            }
+            // До команды нет ни сэмплов, ни меток оборота. Очередь отправляет статусный кадр.
+            send(&mut firmware, Frame::CaptureStatus(status));
+            assert!(matches!(read_command(&mut firmware), Command::RetryCapture));
+            {
+                let sh = shared.lock().unwrap();
+                assert_eq!(sh.capture_status, Some(status));
+                assert!(sh.pending_rate.is_none());
+                assert!(sh.live_buf.is_empty());
+                assert_eq!(sh.keyphasor_count, 0);
+            }
+
+            let resumed = CaptureStatus {
+                phase: CapturePhase::Running,
+                since_tick: 2_032_000,
+                reset_attempts: 3,
+                ..status
+            };
+            send(&mut firmware, Frame::Keyphasor(KpEvent { tick: 2_000_000 }));
+            send(&mut firmware, Frame::CaptureStatus(resumed));
+            send(
+                &mut firmware,
+                Frame::DataPacked(PackedPacket {
+                    seq:         PacketSeq(1),
+                    sample_rate: SampleRateHz(500),
+                    pga:         1,
+                    base_tick:   resumed.since_tick,
+                    samples:     &[0, 0, 17, 0, 0, 0],
+                }),
+            );
+            drop(firmware);
+            assert!(session.join().unwrap().is_err()); // EOF после всех кадров.
+            let sh = shared.lock().unwrap();
+            assert_eq!(sh.capture_status, Some(resumed));
+            assert_eq!(sh.kp_ticks, [2_000_000]);
+            assert_eq!(sh.live_buf[0].tick, 2_032_000);
+            assert_eq!(sh.live_buf[0].ch0, AdcCount(17));
+        });
     }
 }

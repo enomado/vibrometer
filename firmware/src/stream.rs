@@ -1,5 +1,7 @@
-use core::sync::atomic::Ordering;
-
+use embassy_futures::select::{
+    Either,
+    select,
+};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{
@@ -23,13 +25,10 @@ use vibro_types::{
     SampleRateHz,
 };
 
-use crate::ads1256_settings::{
-    Ads1256Settings,
-    Reconfiguration,
-};
+use crate::ads1256_settings::Ads1256Settings;
+use crate::capture_control::CaptureWork;
 use crate::capture_stream::{
     CaptureConfig,
-    CaptureState,
     CapturedSample,
 };
 
@@ -135,49 +134,37 @@ pub async fn adc_loop_stub(
 /// Диагностика ISR: печатает ISR calls/sec и drop count каждую секунду.
 #[embassy_executor::task]
 pub async fn isr_stats_task() {
+    let mut prev_losses = vibro_protocol::CaptureLosses::default();
     loop {
         Timer::after(Duration::from_secs(1)).await;
-        let count = crate::isr_capture::ISR_COUNT.load(Ordering::Relaxed);
-        crate::isr_capture::ISR_COUNT.store(0, Ordering::Relaxed);
-        let drops = crate::isr_capture::ISR_DROP_COUNT.load(Ordering::Relaxed);
-        crate::isr_capture::ISR_DROP_COUNT.store(0, Ordering::Relaxed);
-        let kp_count = crate::isr_capture::KP_COUNT.load(Ordering::Relaxed);
-        crate::isr_capture::KP_COUNT.store(0, Ordering::Relaxed);
-        let kp_drops = crate::isr_capture::KP_DROP_COUNT.load(Ordering::Relaxed);
-        crate::isr_capture::KP_DROP_COUNT.store(0, Ordering::Relaxed);
+        let (count, kp_count, status) = crate::isr_capture::take_isr_stats();
         esp_println::println!(
             "ISR: {}/s  drops: {}  KP: {}/s  kp_drops: {}",
             count,
-            drops,
+            status.losses.sample_queue - prev_losses.sample_queue,
             kp_count,
-            kp_drops
+            status.losses.keyphasor_queue - prev_losses.keyphasor_queue,
         );
+        prev_losses = status.losses;
     }
 }
 
-/// Задача обработки команд (SetPga, SetDataRate).
-/// Берёт следующую команду из очереди, забирает периферию из ISR, выполняет команду, возвращает.
-/// Сам захват семплов — в ISR (isr_capture), эта задача только для reconfig.
+/// Настройка, сторожевой таймер DRDY и восстановление ADS1256 вне ISR.
 #[embassy_executor::task]
 pub async fn adc_command_task() {
-    let mut configs = CaptureState::new(CaptureConfig::STARTUP);
+    let mut next = Some((crate::isr_capture::take_startup_adc(), CaptureWork::STARTUP));
     loop {
-        let cmd = CMD_QUEUE.receive().await;
-        let requested = match configs.plan(cmd) {
-            Reconfiguration::Unsupported => {
-                esp_println::println!("ADS1256: unsupported command {:?}", cmd);
-                continue;
+        if let Some((mut capture, work)) = next {
+            let verified = work.verify(&mut capture.adc).await;
+            if let Err(err) = &verified {
+                esp_println::println!("ADS1256: capture paused: {:?}", err);
             }
-            Reconfiguration::Unchanged => continue,
-            Reconfiguration::Apply(settings) => settings,
-        };
-
-        let mut capture = crate::isr_capture::take_adc();
-        let verified = capture.adc.configure(requested).await;
-        let config = configs.complete(requested, verified);
-        if let Err(err) = &config {
-            esp_println::println!("ADS1256: capture paused after {:?}: {:?}", cmd, err);
+            crate::isr_capture::give_back(capture, work, verified);
         }
-        crate::isr_capture::give_back(capture, config.ok());
+        let cmd = match select(CMD_QUEUE.receive(), Timer::after_millis(10)).await {
+            Either::First(cmd) => Some(cmd),
+            Either::Second(()) => None,
+        };
+        next = crate::isr_capture::next_work(cmd);
     }
 }
