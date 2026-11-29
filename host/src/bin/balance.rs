@@ -15,13 +15,25 @@ use clap::{
     Parser,
     Subcommand,
 };
-use vibro_analysis::balance::influence::TrialWeight;
+use vibro_analysis::balance::influence::{
+    InfluenceCoefficient,
+    TrialWeight,
+};
 use vibro_analysis::math::complex::VibroVector;
+use vibro_receiver::balancing::session::{
+    Mode,
+    OnePlaneCalibration,
+    OnePlaneSession,
+    RunRef,
+    SessionFile,
+    SessionName,
+    check_distinct,
+    installed_weights,
+};
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     ResidualComparison,
     TrialResponse,
-    control_residual_spread,
     control_residual_spreads,
 };
 use vibro_receiver::balancing::{
@@ -117,6 +129,12 @@ enum Command {
     /// Две плоскости по трём пускам. Для каждого пуска укажите N (опоры на ch0/ch1)
     /// или N,M (записи опор 1 и 2 одним каналом при неизменном грузе и метке).
     TwoPlane(TwoPlaneArgs),
+    /// Повторить расчёт по закреплённым окнам и выбранному контрольному пуску сохранённого сеанса.
+    ReplayOnePlane {
+        /// Имя сеанса из панели балансировки.
+        #[arg(value_name = "ИМЯ")]
+        name: String,
+    },
 }
 
 #[derive(Args)]
@@ -320,6 +338,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::TwoPlane(args)) => two_plane(&cli.dir, args),
+        Some(Command::ReplayOnePlane { name }) => replay_one_plane(&cli.dir, &name),
         None => one_plane(&cli.dir, cli.one_plane),
     }
 }
@@ -395,7 +414,81 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         .control
         .map(|num| measure(dir, num, channel, rpm_match, " · контрольный пуск", 1))
         .transpose()?;
+    let installed = (!args.installed.is_empty()).then_some(args.installed.as_slice());
+    print_one_plane_result(
+        OnePlaneCalibration {
+            initial,
+            with_trial,
+            trial,
+            balance: result,
+        },
+        control.map(|run| (run, installed)),
+    )
+}
 
+fn replay_one_plane(dir: &Path, name: &str) -> anyhow::Result<()> {
+    let file = SessionFile::Named(SessionName::parse(name)?);
+    let OnePlaneSession {
+        setup,
+        influence,
+        history,
+    } = file.read(dir, Mode::OnePlane)?;
+    check_distinct(setup.runs().chain(history.runs()))?;
+    let selected = history.selected_entry()?;
+    let influence = InfluenceCoefficient::from_components(influence)?;
+    let measure = |run: &RunRef| run.measure_parquet(dir, setup.channel);
+    let calibration = setup.calibrate(Some(influence), measure)?;
+
+    let (control_run, control_label, installed) = match selected {
+        Some((index, entry)) => {
+            let label = format!("Контрольный пуск {}", index.0 + 1);
+            let [loads] = &entry.installed;
+            let installed = installed_weights(loads)
+                .context("Установленный груз")
+                .with_context(|| label.clone())?;
+            (Some(&entry.runs), label, Some(installed))
+        }
+        None => (setup.control.as_ref(), String::from("Контрольный пуск"), None),
+    };
+    let control = control_run
+        .map(|run| measure(run).with_context(|| control_label.clone()))
+        .transpose()?;
+    println!("Одноплоскостной сеанс · {name}");
+    println!("Коэффициент влияния сверён по закреплённым окнам");
+    println!(
+        "Начальный пуск · {} · {}",
+        setup.initial.source_label(setup.channel),
+        calibration.initial
+    );
+    println!(
+        "Пробный пуск · {} · {}",
+        setup.with_trial.source_label(setup.channel),
+        calibration.with_trial
+    );
+    print_trial_response(
+        format_args!("Пробный пуск · опора 1"),
+        &calibration.initial,
+        &calibration.with_trial,
+    );
+    if let Some((run, measurement)) = control_run.zip(control.as_ref()) {
+        println!(
+            "{control_label} · {} · {measurement}",
+            run.source_label(setup.channel)
+        );
+    }
+    print_one_plane_result(calibration, control.map(|run| (run, installed.as_deref())))
+}
+
+fn print_one_plane_result(
+    calibration: OnePlaneCalibration,
+    control: Option<(RunMeasurement, Option<&[TrialWeight]>)>,
+) -> anyhow::Result<()> {
+    let OnePlaneCalibration {
+        initial,
+        with_trial,
+        trial,
+        balance: result,
+    } = calibration;
     println!(
         "Отклик на пробный груз: {:.0} % начальной вибрации — {}",
         result.trial_ratio * 100.0,
@@ -412,7 +505,7 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         result.correction
     );
     println!("{}", result.uncertainty);
-    if let Some(control) = control {
+    if let Some((control, installed)) = control {
         let change = relative_rpm_change(initial.rpm, control.rpm);
         if change.abs() > MAX_BALANCE_RPM_CHANGE {
             println!(
@@ -431,13 +524,11 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
             "начальная амплитуда ≈ 0".into()
         };
         println!("Измеренный остаток 1× · {amplitude:.2} LSB при PGA 1 · {ratio}");
-        if !args.installed.is_empty() {
+        if let Some(installed) = installed {
             let expected = result
-                .influence
-                .predict_residual(initial.vector, args.installed.iter().copied())
+                .predict_control(&initial, &with_trial, &control, trial, installed)
                 .context("Прогноз контрольного пуска")?;
-            let spread = control_residual_spread(&initial, &with_trial, &control, trial, &args.installed);
-            print_control_prediction(format_args!(""), expected, control.vector, spread);
+            print_control_prediction(format_args!(""), expected.vector, control.vector, expected.spread);
         }
         let comparison = AmplitudeComparison::between(&initial, &control);
         println!("Изменение 1× · {comparison}");

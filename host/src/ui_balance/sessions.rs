@@ -2,104 +2,42 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::{
-    Context as _,
-    ensure,
-};
 use eframe::egui;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use vibro_receiver::balancing::session::{
+    Mode,
+    SessionFile,
+    SessionName,
+};
 
-#[derive(Clone, Copy)]
-pub(super) enum Mode {
-    OnePlane,
-    TwoPlanes,
-}
-
-impl Mode {
-    fn stem(self) -> &'static str {
-        match self {
-            Self::OnePlane => "balance-session",
-            Self::TwoPlanes => "balance-2planes-session",
-        }
-    }
-
-    fn files(self, dir: &Path) -> std::io::Result<Vec<SessionFile>> {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+fn files(mode: Mode, dir: &Path) -> std::io::Result<Vec<SessionFile>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let legacy = SessionFile::Legacy.filename(mode);
+    let prefix = format!("{}--", mode.stem());
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(filename) = filename.to_str() else {
+            continue;
         };
-        let legacy = SessionFile::Legacy.filename(self);
-        let prefix = format!("{}--", self.stem());
-        let mut files = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let filename = entry.file_name();
-            let Some(filename) = filename.to_str() else {
-                continue;
-            };
-            if filename == legacy && entry.path().is_file() {
-                files.push(SessionFile::Legacy);
-            } else if let Some(name) = filename
-                .strip_prefix(&prefix)
-                .and_then(|name| name.strip_suffix(".json"))
-                && let Ok(name) = SessionName::parse(name)
-                && entry.file_type()?.is_file()
-            {
-                files.push(SessionFile::Named(name));
-            }
-        }
-        files.sort();
-        Ok(files)
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct SessionName(String);
-
-impl SessionName {
-    fn parse(name: &str) -> anyhow::Result<Self> {
-        ensure!(!name.is_empty(), "Введите имя сеанса");
-        ensure!(name.len() <= 180, "Имя сеанса слишком длинное");
-        ensure!(
-            name == name.trim()
-                && !name
-                    .chars()
-                    .any(|ch| ch.is_control() || r#"\/:*?"<>|"#.contains(ch)),
-            "Имя сеанса содержит недопустимый символ"
-        );
-        Ok(Self(name.into()))
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SessionFile {
-    Named(SessionName),
-    Legacy,
-}
-
-impl SessionFile {
-    fn filename(&self, mode: Mode) -> String {
-        let stem = mode.stem();
-        match self {
-            Self::Named(name) => format!("{stem}--{}.json", name.0),
-            Self::Legacy => format!("{stem}.json"),
+        if filename == legacy && entry.path().is_file() {
+            files.push(SessionFile::Legacy);
+        } else if let Some(name) = filename
+            .strip_prefix(&prefix)
+            .and_then(|name| name.strip_suffix(".json"))
+            && let Ok(name) = SessionName::parse(name)
+            && entry.file_type()?.is_file()
+        {
+            files.push(SessionFile::Named(name));
         }
     }
-
-    fn label(&self, mode: Mode) -> String {
-        match self {
-            Self::Named(name) => name.0.clone(),
-            Self::Legacy => format!("Прежний JSON ({})", self.filename(mode)),
-        }
-    }
-
-    pub(super) fn read<T: DeserializeOwned>(&self, dir: &Path, mode: Mode) -> anyhow::Result<T> {
-        let path = dir.join(self.filename(mode));
-        let json = fs::read(&path).with_context(|| format!("не удалось открыть {}", path.display()))?;
-        serde_json::from_slice(&json).context("не удалось прочитать JSON сеанса")
-    }
+    files.sort();
+    Ok(files)
 }
 
 pub(super) enum Action {
@@ -142,7 +80,7 @@ impl Picker {
         }
         ui.menu_button("Открыть сеанс", |ui| {
             let mut selected = None;
-            match mode.files(dir) {
+            match files(mode, dir) {
                 Ok(files) if files.is_empty() => {
                     ui.label("Нет сохранённых сеансов");
                 }
@@ -218,7 +156,7 @@ impl Picker {
         result.map_err(|error| format!("{failure}: {error:#}"))?;
         let message = format!("{success} · {}", file.label(mode));
         self.name = match &file {
-            SessionFile::Named(name) => name.0.clone(),
+            SessionFile::Named(name) => name.as_str().into(),
             SessionFile::Legacy => String::new(),
         };
         self.active = Some(file);

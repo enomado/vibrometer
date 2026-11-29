@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::Path;
 use std::process::{
     Command,
@@ -23,6 +24,7 @@ use two_plane_rig::{
     TwoPlaneRig,
     iq_perturbation,
 };
+use vibro_receiver::balancing::session::ControlIndex;
 use vibro_receiver::balancing::{
     measure_run,
     measure_run_pair,
@@ -40,6 +42,8 @@ use vibro_types::SampleRateHz;
 mod capture_rig;
 #[path = "support/balancing_rig.rs"]
 mod rig;
+#[path = "support/one_plane_session_rig.rs"]
+mod session_rig;
 #[path = "support/steady_rig.rs"]
 mod steady_rig;
 #[path = "support/two_plane_rig.rs"]
@@ -190,6 +194,75 @@ fn assert_control_prediction(
         );
     }
     assert_eq!(shown_verdict, verdict, "{output}");
+}
+
+#[test]
+fn replay_one_plane_session_uses_saved_windows_and_selected_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut session = session_rig::write_fixture(dir);
+    let json_path = dir.join(session_rig::FILE);
+    let original = fs::read(&json_path).unwrap();
+    let replay = || cli(dir, &["replay-one-plane", session_rig::NAME]);
+    let stdout = assert_success(replay());
+    for text in [
+        "Коэффициент влияния сверён",
+        "Начальный пуск · 010.parquet · 0.300–0.560 с · ch1",
+        "Пробный пуск · 011.parquet · 0.320–0.540 с · ch1",
+        "Контрольный пуск 1 · 012.parquet · 0.340–0.560 с · ch1",
+        "Корректирующий груз: 4.00 г @ 20.0",
+        &format!("Докоррекция · {:.2} г @ 20.0°", session_rig::TRIM),
+    ] {
+        assert!(stdout.contains(text), "{stdout}");
+    }
+    assert!(!stdout.contains("013.parquet"), "{stdout}");
+    assert_control_prediction(
+        &stdout,
+        "",
+        [session_rig::EXPECTED_AMPLITUDE, session_rig::EXPECTED_PHASE],
+        [12.0, 0.0],
+        "выше разброса",
+    );
+    assert_eq!(fs::read(&json_path).unwrap(), original);
+
+    session.history.selected = Some(ControlIndex(1));
+    session_rig::write_session(dir, &session);
+    let stdout = assert_success(replay());
+    assert!(stdout.contains("Контрольный пуск 2 · 013.parquet · 0.360–0.580 с · ch1"));
+    let expected = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Ожидаемый 1× · "))
+        .unwrap();
+    let amplitude = expected
+        .split_once(" LSB при PGA 1")
+        .unwrap()
+        .0
+        .parse::<f64>()
+        .unwrap();
+    assert!((amplitude - 600.0).abs() < 0.1, "{stdout}");
+    assert!(stdout.contains("Докоррекция · 4.00 г @ 20.0°"), "{stdout}");
+
+    session.setup.control = Some(session.history.entries[0].runs.clone());
+    session.history = Default::default();
+    session_rig::write_session(dir, &session);
+    let stdout = assert_success(replay());
+    assert!(stdout.contains("Контрольный пуск · 012.parquet"));
+    assert!(stdout.contains(&format!("Докоррекция · {:.2} г @ 20.0°", session_rig::TRIM)));
+    assert!(!stdout.contains("Ожидаемый 1×"), "{stdout}");
+}
+
+#[test]
+fn replay_one_plane_session_refuses_replaced_calibration() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    session_rig::write_fixture(dir);
+    session_rig::replace_trial(dir);
+    let output = cli(dir, &["replay-one-plane", session_rig::NAME]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(error.contains("коэффициент влияния расходится"), "{error}");
+    assert!(error.contains("011.parquet · 0.320–0.540 с"), "{error}");
 }
 
 #[test]

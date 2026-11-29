@@ -17,6 +17,18 @@ use vibro_analysis::balance::influence::{
     TrialWeight,
 };
 use vibro_analysis::math::complex::VibroVector;
+use vibro_receiver::balancing::session::{
+    Installed,
+    Load,
+    Mode,
+    RunRef,
+    SavedHistory,
+    SessionFile,
+    SessionName,
+    check_distinct,
+    installed_weights,
+    same_influence,
+};
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     TrialResponse,
@@ -24,6 +36,7 @@ use vibro_receiver::balancing::uncertainty::{
     residual_prediction_spreads,
 };
 use vibro_receiver::balancing::{
+    ResidualPrediction,
     TwoPlaneBalance,
     TwoPlaneControl,
     TwoPlaneMeasurements,
@@ -36,37 +49,28 @@ use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::controls::{
     History,
-    Installed,
     InstalledFields,
     PREDICTION_HINT,
-    ResidualPrediction,
-    SavedHistory,
     amplitude_comparison_text,
-    check_distinct,
-    installed_weights,
     new_session,
     residual_text,
+    show_prediction_preview,
     show_residual_comparison,
 };
 use super::sessions::{
     Action,
-    Mode,
     Picker,
-    SessionFile,
-    SessionName,
 };
 use super::{
     COPY_RESULT_LABEL,
     LOAD_ANGLE_CONVENTION,
-    Load,
+    PanelRun,
     RunAction,
     RunChannels,
-    RunRef,
     RunRows,
     RunSlot,
     RunSource,
     run_row,
-    same_influence,
     show_iq_warning,
     show_rpm_warning,
     show_saturation_warning,
@@ -839,7 +843,7 @@ impl Report {
         match predicted {
             Ok(predictions) => {
                 for (i, (prediction, initial)) in predictions.zip(self.measurements.initial).enumerate() {
-                    prediction.show_preview(ui, Some(i + 1), initial.vector.amplitude);
+                    show_prediction_preview(prediction, ui, Some(i + 1), initial.vector.amplitude);
                 }
             }
             Err(error) => {

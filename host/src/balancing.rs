@@ -47,10 +47,12 @@ use crate::run_estimate::{
     measure_recording,
 };
 
+pub mod session;
 pub mod uncertainty;
 
 use self::uncertainty::{
     CorrectionUncertainty,
+    control_residual_spread,
     propagate,
 };
 
@@ -113,6 +115,12 @@ pub struct OnePlaneBalance {
     pub rpm_change:    f64,
 }
 
+#[derive(Clone, Copy)]
+pub struct ResidualPrediction {
+    pub vector: VibroVector,
+    pub spread: f64,
+}
+
 /// Груз в одной плоскости по начальному и пробному пускам.
 ///
 /// `trial.angle_rad` — угол пробного груза от метки против вращения.
@@ -147,6 +155,21 @@ pub fn balance_with_influence(
 }
 
 impl OnePlaneBalance {
+    pub fn predict_control(
+        &self,
+        initial: &RunMeasurement,
+        with_trial: &RunMeasurement,
+        control: &RunMeasurement,
+        trial: TrialWeight,
+        installed: &[TrialWeight],
+    ) -> Result<ResidualPrediction, BalanceError> {
+        let vector = self
+            .influence
+            .predict_residual(initial.vector, installed.iter().copied())?;
+        let spread = control_residual_spread(initial, with_trial, control, trial, installed);
+        Ok(ResidualPrediction { vector, spread })
+    }
+
     pub fn trim(
         &self,
         initial: &RunMeasurement,

@@ -1,14 +1,14 @@
-use anyhow::{
-    Context as _,
-    ensure,
-};
+use anyhow::Context as _;
 use eframe::egui;
-use serde::{
-    Deserialize,
-    Serialize,
-};
-use vibro_analysis::balance::influence::TrialWeight;
 use vibro_analysis::math::complex::VibroVector;
+use vibro_receiver::balancing::ResidualPrediction;
+use vibro_receiver::balancing::session::{
+    ControlIndex,
+    Entry,
+    Installed,
+    Load,
+    SavedHistory,
+};
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     AmplitudeInterval,
@@ -18,52 +18,9 @@ use vibro_receiver::balancing::uncertainty::{
 use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::{
-    Load,
     LoadFields,
-    RunRef,
     trial_fields,
 };
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(transparent)]
-struct ControlIndex(usize);
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Entry<R, L> {
-    runs:      R,
-    installed: L,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct SavedHistory<R, L> {
-    entries:  Vec<Entry<R, L>>,
-    selected: Option<ControlIndex>,
-}
-
-impl<R, L> Default for SavedHistory<R, L> {
-    fn default() -> Self {
-        Self {
-            entries:  Vec::new(),
-            selected: None,
-        }
-    }
-}
-
-impl<R, L> SavedHistory<R, L> {
-    pub(super) fn runs(&self) -> impl Iterator<Item = &R> {
-        self.entries.iter().map(|entry| &entry.runs)
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
-pub(super) type Installed<const N: usize> = [Vec<Load>; N];
-
-pub(super) fn installed_weights(loads: &[Load]) -> anyhow::Result<Vec<TrialWeight>> {
-    loads.iter().map(|load| load.weight()).collect()
-}
 
 pub(super) const PREDICTION_HINT: &str = "Для прогноза укажите установленные грузы и нажмите «Рассчитать».";
 
@@ -123,13 +80,7 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
         saved: SavedHistory<R, Installed<N>>,
         mut evaluate: impl FnMut(&R, &Installed<N>) -> anyhow::Result<T>,
     ) -> anyhow::Result<Self> {
-        ensure!(
-            saved
-                .selected
-                .map(|idx| idx.0 < saved.entries.len())
-                .unwrap_or_else(|| saved.is_empty()),
-            "неверный номер выбранного контрольного пуска"
-        );
+        saved.selected_entry()?;
         let mut entries = Vec::with_capacity(saved.entries.len());
         for (index, entry) in saved.entries.into_iter().enumerate() {
             let result = (|| {
@@ -321,19 +272,6 @@ impl<const N: usize> InstalledFields<N> {
     }
 }
 
-pub(super) fn check_distinct<'a>(runs: impl IntoIterator<Item = &'a RunRef>) -> anyhow::Result<()> {
-    let mut seen = Vec::new();
-    for run in runs {
-        ensure!(
-            !seen.contains(&run),
-            "окно записи {} назначено несколько раз",
-            run.filename
-        );
-        seen.push(run);
-    }
-    Ok(())
-}
-
 pub(super) fn residual_text(amplitude: f64, initial_amplitude: f64) -> String {
     let ratio = (initial_amplitude > 1e-10).then(|| amplitude / initial_amplitude);
     let ratio = ratio.map_or_else(String::new, |ratio| {
@@ -356,35 +294,32 @@ pub(super) fn amplitude_comparison_text(support: Option<usize>, comparison: &Amp
     format!("Изменение 1× · {support}{comparison}")
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ResidualPrediction {
-    pub vector: VibroVector,
-    pub spread: f64,
-}
-
-impl ResidualPrediction {
-    pub(super) fn show_preview(self, ui: &mut egui::Ui, support: Option<usize>, initial_amplitude: f64) {
-        let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
-        let amplitude = self.vector.amplitude;
-        let phase = disk_phase_half_width(amplitude, self.spread).map_or_else(
-            || "фаза неопределённа".into(),
-            |width| {
-                format!(
-                    "фаза {:.1}° ±{:.1}°",
-                    self.vector.phase_deg(),
-                    width.to_degrees().as_f64()
-                )
-            },
+pub(super) fn show_prediction_preview(
+    prediction: ResidualPrediction,
+    ui: &mut egui::Ui,
+    support: Option<usize>,
+    initial_amplitude: f64,
+) {
+    let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
+    let amplitude = prediction.vector.amplitude;
+    let phase = disk_phase_half_width(amplitude, prediction.spread).map_or_else(
+        || "фаза неопределённа".into(),
+        |width| {
+            format!(
+                "фаза {:.1}° ±{:.1}°",
+                prediction.vector.phase_deg(),
+                width.to_degrees().as_f64()
+            )
+        },
+    );
+    let vector = residual_text(amplitude, initial_amplitude);
+    ui.label(format!("Прогноз 1× · {support}{vector} · {phase}"))
+        .on_hover_text(
+            "Погрешность фазы по разбросу IQ. Если диск разброса достигает нуля, фаза неопределённа.",
         );
-        let vector = residual_text(amplitude, initial_amplitude);
-        ui.label(format!("Прогноз 1× · {support}{vector} · {phase}"))
-            .on_hover_text(
-                "Погрешность фазы по разбросу IQ. Если диск разброса достигает нуля, фаза неопределённа.",
-            );
-        let interval = AmplitudeInterval::around(amplitude, self.spread);
-        ui.label(format!("Интервал амплитуды · {support}{interval} LSB при PGA 1"))
-            .on_hover_text("Оценка по разбросу IQ отдельных оборотов начального и пробных пусков.");
-    }
+    let interval = AmplitudeInterval::around(amplitude, prediction.spread);
+    ui.label(format!("Интервал амплитуды · {support}{interval} LSB при PGA 1"))
+        .on_hover_text("Оценка по разбросу IQ отдельных оборотов начального и пробных пусков.");
 }
 
 pub(super) fn show_residual_comparison(

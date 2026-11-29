@@ -1,82 +1,71 @@
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{
     Path,
     PathBuf,
 };
 use std::sync::Mutex;
 
-use anyhow::{
-    Context as _,
-    ensure,
-};
+use anyhow::Context as _;
 use eframe::egui;
-use serde::{
-    Deserialize,
-    Serialize,
-};
 use vibro_analysis::balance::influence::{
     Correction,
     InfluenceCoefficient,
     TrialWeight,
 };
+use vibro_receiver::balancing::session::{
+    Installed,
+    Load,
+    Mode,
+    OnePlaneCalibration,
+    OnePlaneSession,
+    OnePlaneSetup,
+    RunRef,
+    SessionFile,
+    SessionName,
+    check_distinct,
+    installed_weights,
+};
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     CorrectionUncertainty,
     TrialResponse,
-    control_residual_spread,
     residual_prediction_spreads,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
     OnePlaneBalance,
-    balance_1plane,
-    balance_with_influence,
+    ResidualPrediction,
     measure_run,
     measure_run_pair,
     relative_rpm_change,
-    whole_recording,
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
     Recording,
     Selection,
-    try_load_recording,
 };
 use vibro_receiver::run_estimate::{
-    RunError,
     RunLimits,
     RunMeasurement,
     SteadyWindow,
     find_steady_windows,
 };
-use vibro_types::{
-    AngleDeg,
-    MassGrams,
-    Rpm,
-};
+use vibro_types::Rpm;
 
 use self::controls::{
     History,
-    Installed,
     InstalledFields,
     PREDICTION_HINT,
-    ResidualPrediction,
-    SavedHistory,
     amplitude_comparison_text,
-    check_distinct,
-    installed_weights,
     new_session,
     residual_text,
     residual_vector_text,
+    show_prediction_preview,
     show_residual_comparison,
 };
 use self::sessions::{
     Action,
-    Mode,
     Picker,
-    SessionFile,
-    SessionName,
 };
 use crate::recording::Shared;
 use crate::strip::RunPreview;
@@ -92,13 +81,6 @@ mod two_planes;
 const COPY_RESULT_LABEL: &str = "Копировать результат";
 const LOAD_ANGLE_CONVENTION: &str = "Углы грузов отсчитываются от метки оборота против вращения.";
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct RunRef {
-    filename: String,
-    // Снимок выделения в момент назначения. Правка выделения в Parquet не меняет сеанс.
-    window:   Selection,
-}
-
 pub(crate) struct ChartRun {
     pub filename: String,
     pub preview:  RunPreview,
@@ -110,40 +92,16 @@ pub(crate) enum RunAction {
     SearchFailed(String),
 }
 
-impl RunRef {
-    fn capture(rec: &Recording, selection: Option<&Selection>) -> Option<Self> {
-        if rec.samples.is_empty() || rec.filename.is_empty() {
-            return None;
-        }
-        Some(Self {
-            filename: rec.filename.clone(),
-            window:   selection.cloned().unwrap_or_else(|| whole_recording(rec)),
-        })
-    }
+trait PanelRun {
+    fn recording(&self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<Recording>;
+    fn measure(&self, dir: &Path, shared: &Mutex<Shared>, channel: Channel)
+    -> anyhow::Result<RunMeasurement>;
+    fn measure_pair(&self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<[RunMeasurement; 2]>;
+    fn match_initial_rpm(&self, source: &RunSource<'_>, reference: Rpm) -> anyhow::Result<RpmMatches>;
+    fn chart_links(&self, ui: &mut egui::Ui, channels: RunChannels, run_action: &mut Option<RunAction>);
+}
 
-    fn check_file(&self, dir: &Path) -> anyhow::Result<()> {
-        let filename = Path::new(&self.filename);
-        ensure!(
-            filename
-                .file_name()
-                .is_some_and(|name| name == self.filename.as_str())
-                && filename.extension().is_some_and(|ext| ext == "parquet"),
-            "недопустимое имя записи {:?}",
-            self.filename
-        );
-        let path = dir.join(filename);
-        let meta = fs::metadata(&path).with_context(|| format!("запись {} недоступна", path.display()))?;
-        ensure!(meta.is_file(), "{} не является файлом записи", path.display());
-        ensure!(
-            self.window.t_from.is_finite()
-                && self.window.t_to.is_finite()
-                && self.window.t_from <= self.window.t_to,
-            "недопустимое окно записи {}",
-            self.filename
-        );
-        Ok(())
-    }
-
+impl PanelRun for RunRef {
     fn measure(
         &self,
         dir: &Path,
@@ -152,16 +110,6 @@ impl RunRef {
     ) -> anyhow::Result<RunMeasurement> {
         let rec = self.recording(dir, shared)?;
         self.measurement_context(measure_run(&rec, &self.window, channel))
-    }
-
-    fn measure_parquet(&self, dir: &Path, channel: Channel) -> anyhow::Result<RunMeasurement> {
-        let rec = self.recording_parquet(dir)?;
-        self.measurement_context(measure_run(&rec, &self.window, channel))
-    }
-
-    fn recording_parquet(&self, dir: &Path) -> anyhow::Result<Recording> {
-        self.check_file(dir)?;
-        Ok(try_load_recording(&dir.join(&self.filename), None)?)
     }
 
     fn measure_pair(&self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<[RunMeasurement; 2]> {
@@ -180,20 +128,6 @@ impl RunRef {
         })
     }
 
-    fn measurement_context<T>(&self, result: Result<T, RunError>) -> anyhow::Result<T> {
-        let refused = matches!(&result, Err(RunError::Capture { .. }));
-        result.with_context(|| {
-            if refused {
-                format!(
-                    "запись {} (после смены выделения назначьте пуск заново)",
-                    self.filename
-                )
-            } else {
-                format!("запись {}", self.filename)
-            }
-        })
-    }
-
     fn recording(&self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<Recording> {
         self.check_file(dir)?;
         // Снять копию под мьютексом. PLL и IQ не должны удерживать очередь приёма TCP.
@@ -205,6 +139,29 @@ impl RunRef {
             .find(|rec| rec.filename == self.filename)
             .cloned()
             .with_context(|| format!("запись {} не загружена в приёмник", self.filename))
+    }
+
+    fn chart_links(&self, ui: &mut egui::Ui, channels: RunChannels, run_action: &mut Option<RunAction>) {
+        let links: &[_] = match channels {
+            RunChannels::Single(channel) => &[("На графике", channel)],
+            RunChannels::Pair => {
+                &[
+                    ("На графике · ch0", Channel::Ch0),
+                    ("На графике · ch1", Channel::Ch1),
+                ]
+            }
+        };
+        for &(label, channel) in links {
+            if ui.link(label).clicked() {
+                *run_action = Some(RunAction::OpenOnChart(ChartRun {
+                    filename: self.filename.clone(),
+                    preview:  RunPreview {
+                        window: self.window.clone(),
+                        channel,
+                    },
+                }));
+            }
+        }
     }
 }
 
@@ -342,62 +299,6 @@ struct ResidualPreview {
     load: LoadFields,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct Load {
-    mass_g:    MassGrams,
-    angle_deg: AngleDeg,
-}
-
-impl Load {
-    fn parse(mass: &str, angle: &str) -> anyhow::Result<Self> {
-        let mass = mass
-            .trim()
-            .replace(',', ".")
-            .parse()
-            .context("Введите массу груза в граммах")?;
-        let angle = angle
-            .trim()
-            .replace(',', ".")
-            .parse()
-            .context("Введите угол груза в градусах")?;
-        Ok(Self {
-            mass_g:    MassGrams::new(mass),
-            angle_deg: AngleDeg::new(angle),
-        })
-    }
-
-    fn weight(self) -> anyhow::Result<TrialWeight> {
-        let mass = self.mass_g.as_f64();
-        ensure!(
-            mass.is_finite() && mass > 0.0,
-            "масса груза должна быть конечной и больше нуля"
-        );
-        ensure!(
-            self.angle_deg.as_f64().is_finite(),
-            "угол груза должен быть конечным"
-        );
-        Ok(TrialWeight::new(self.mass_g, self.angle_deg.to_radians()))
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Setup {
-    initial:    RunRef,
-    with_trial: RunRef,
-    control:    Option<RunRef>,
-    channel:    Channel,
-    trial:      Load,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Session {
-    setup:     Setup,
-    // [Re α, Im α] в LSB при PGA 1 на грамм.
-    influence: [f64; 2],
-    #[serde(default, skip_serializing_if = "SavedHistory::is_empty")]
-    history:   SavedHistory<RunRef, Installed<1>>,
-}
-
 struct ControlResult {
     run:         RunMeasurement,
     expected:    Option<ResidualPrediction>,
@@ -406,7 +307,7 @@ struct ControlResult {
 }
 
 struct Report {
-    setup:      Setup,
+    setup:      OnePlaneSetup,
     initial:    RunMeasurement,
     with_trial: RunMeasurement,
     trial:      TrialWeight,
@@ -414,45 +315,27 @@ struct Report {
     balance:    OnePlaneBalance,
 }
 
-impl Setup {
-    fn runs(&self) -> impl Iterator<Item = &RunRef> {
-        [&self.initial, &self.with_trial]
-            .into_iter()
-            .chain(self.control.as_ref())
-    }
-
+impl Report {
     fn calibrate(
-        &self,
+        setup: &OnePlaneSetup,
         source: &RunSource<'_>,
         saved: Option<InfluenceCoefficient>,
-    ) -> anyhow::Result<Report> {
-        let trial = self.trial.weight()?;
-        let measure = |run: &RunRef| {
+    ) -> anyhow::Result<Self> {
+        let OnePlaneCalibration {
+            initial,
+            with_trial,
+            trial,
+            balance,
+        } = setup.calibrate(saved, |run| {
             // Запись в памяти могла остаться от файла, который заменили под тем же именем.
             if saved.is_some() {
-                run.measure_parquet(source.dir, self.channel)
+                run.measure_parquet(source.dir, setup.channel)
             } else {
-                run.measure(source.dir, source.shared, self.channel)
+                run.measure(source.dir, source.shared, setup.channel)
             }
-        };
-        let initial = measure(&self.initial).context("Начальный пуск")?;
-        let with_trial = measure(&self.with_trial).context("Пробный пуск")?;
-        let balance = match saved {
-            Some(influence) => {
-                let recalculated = InfluenceCoefficient::from_trial(initial.vector, with_trial.vector, trial)
-                    .context("Не удалось пересчитать сохранённый коэффициент влияния")?;
-                ensure!(
-                    same_influence(influence.components(), recalculated.components()),
-                    "Сохранённый коэффициент влияния расходится с расчётом по закреплённым окнам ({}; {})",
-                    self.initial.label(),
-                    self.with_trial.label(),
-                );
-                balance_with_influence(&initial, &with_trial, trial, influence)?
-            }
-            None => balance_1plane(&initial, &with_trial, trial)?,
-        };
-        Ok(Report {
-            setup: self.clone(),
+        })?;
+        Ok(Self {
+            setup: setup.clone(),
             initial,
             with_trial,
             trial,
@@ -460,13 +343,6 @@ impl Setup {
             balance,
         })
     }
-}
-
-fn same_influence([re, im]: [f64; 2], [calc_re, calc_im]: [f64; 2]) -> bool {
-    // Допуск на округление JSON и вычислений. Общий масштаб сохраняет чувствительность к фазе.
-    let scale = re.abs().max(im.abs()).max(calc_re.abs()).max(calc_im.abs());
-    [re, im] == [calc_re, calc_im]
-        || (re / scale - calc_re / scale).hypot(im / scale - calc_im / scale) <= 1e-9
 }
 
 pub(crate) struct BalancePanel {
@@ -512,7 +388,7 @@ impl BalancePanel {
         }
     }
 
-    fn setup(&self) -> anyhow::Result<Setup> {
+    fn setup(&self) -> anyhow::Result<OnePlaneSetup> {
         let initial = self
             .initial
             .assigned
@@ -523,7 +399,7 @@ impl BalancePanel {
             .assigned
             .clone()
             .context("Назначьте пробный пуск")?;
-        Ok(Setup {
+        Ok(OnePlaneSetup {
             initial,
             with_trial,
             control: None,
@@ -540,9 +416,8 @@ impl BalancePanel {
             dir: &self.dir,
             shared,
         };
-        let mut report = setup
-            .calibrate(&source, self.influence)
-            .inspect_err(|_| self.report = None)?;
+        let mut report =
+            Report::calibrate(&setup, &source, self.influence).inspect_err(|_| self.report = None)?;
         report.measure_draft(&source, installed)?;
         self.influence = Some(report.balance.influence);
         self.report = Some(report);
@@ -574,7 +449,7 @@ impl BalancePanel {
         for run in setup.runs().chain(self.history.runs()) {
             run.check_file(&self.dir)?;
         }
-        let session = Session {
+        let session = OnePlaneSession {
             setup,
             influence: report.balance.influence.components(),
             history: self.history.snapshot(),
@@ -583,7 +458,7 @@ impl BalancePanel {
     }
 
     fn load(&mut self, file: &SessionFile, shared: &Mutex<Shared>) -> anyhow::Result<()> {
-        let Session {
+        let OnePlaneSession {
             setup,
             influence,
             history,
@@ -598,7 +473,7 @@ impl BalancePanel {
             dir: &self.dir,
             shared,
         };
-        let mut calibration = setup.calibrate(&source, Some(influence))?;
+        let mut calibration = Report::calibrate(&setup, &source, Some(influence))?;
         let report = if history.is_empty() {
             None
         } else {
@@ -839,46 +714,6 @@ fn show_status(ui: &mut egui::Ui, status: &Option<Result<String, String>>) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         None => {}
-    }
-}
-
-impl RunRef {
-    fn label(&self) -> String {
-        format!(
-            "{} · {:.3}–{:.3} с",
-            self.filename, self.window.t_from, self.window.t_to
-        )
-    }
-
-    fn source_label(&self, channel: Channel) -> String {
-        let channel = match channel {
-            Channel::Ch0 => "ch0",
-            Channel::Ch1 => "ch1",
-        };
-        format!("{} · {channel}", self.label())
-    }
-
-    fn chart_links(&self, ui: &mut egui::Ui, channels: RunChannels, run_action: &mut Option<RunAction>) {
-        let links: &[_] = match channels {
-            RunChannels::Single(channel) => &[("На графике", channel)],
-            RunChannels::Pair => {
-                &[
-                    ("На графике · ch0", Channel::Ch0),
-                    ("На графике · ch1", Channel::Ch1),
-                ]
-            }
-        };
-        for &(label, channel) in links {
-            if ui.link(label).clicked() {
-                *run_action = Some(RunAction::OpenOnChart(ChartRun {
-                    filename: self.filename.clone(),
-                    preview:  RunPreview {
-                        window: self.window.clone(),
-                        channel,
-                    },
-                }));
-            }
-        }
     }
 }
 
@@ -1135,14 +970,9 @@ impl Report {
         let expected = installed
             .map(|[loads]| -> anyhow::Result<_> {
                 let installed = installed_weights(loads)?;
-                let vector = self
-                    .balance
-                    .influence
-                    .predict_residual(self.initial.vector, installed.iter().copied())
-                    .context("Прогноз контрольного пуска")?;
-                let spread =
-                    control_residual_spread(&self.initial, &self.with_trial, &run, self.trial, &installed);
-                Ok(ResidualPrediction { vector, spread })
+                self.balance
+                    .predict_control(&self.initial, &self.with_trial, &run, self.trial, &installed)
+                    .context("Прогноз контрольного пуска")
             })
             .transpose()?;
         Ok(ControlResult {
@@ -1260,7 +1090,7 @@ impl Report {
                     "Начальный 1× · {}",
                     residual_vector_text(initial, initial.amplitude)
                 ));
-                prediction.show_preview(ui, None, initial.amplitude);
+                show_prediction_preview(prediction, ui, None, initial.amplitude);
             }
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
@@ -1296,6 +1126,10 @@ impl ControlResult {
 mod rig;
 
 #[cfg(test)]
+#[path = "../tests/support/one_plane_session_rig.rs"]
+mod session_rig;
+
+#[cfg(test)]
 #[path = "../tests/support/capture_rig.rs"]
 mod capture_rig;
 
@@ -1313,12 +1147,20 @@ mod two_plane_rig;
 #[cfg(test)]
 mod tests {
     use std::f64::consts::TAU;
+    use std::fs;
     use std::sync::Arc;
 
     use eframe::App as _;
     use vibro_analysis::balance::influence::TrialQuality;
     use vibro_analysis::math::complex::VibroVector;
-    use vibro_receiver::balancing::TwoPlaneMeasurements;
+    use vibro_receiver::balancing::session::{
+        OnePlaneSession as Session,
+        OnePlaneSetup as Setup,
+    };
+    use vibro_receiver::balancing::{
+        TwoPlaneMeasurements,
+        whole_recording,
+    };
     use vibro_receiver::recording_file::{
         load_recording,
         write_parquet,
@@ -1329,6 +1171,7 @@ mod tests {
         measure_recording,
         measure_recording_with_revolutions,
     };
+    use vibro_types::AngleDeg;
 
     use super::capture_rig::{
         BASE,
@@ -3474,6 +3317,41 @@ mod tests {
         let x = initial.amplitude * initial.phase.cos() + re;
         let y = initial.amplitude * initial.phase.sin() + im;
         VibroVector::new(x.hypot(y), y.atan2(x))
+    }
+
+    #[test]
+    fn replay_one_plane_session_matches_panel() {
+        use super::session_rig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        session_rig::write_fixture(dir);
+        let mut shared = Shared::new();
+        for name in ["010.parquet", "011.parquet", "012.parquet", "013.parquet"] {
+            let rec = load_recording(&dir.join(name), None);
+            assert_eq!(rec.selection.as_ref().unwrap().t_from, 0.04);
+            shared.recordings.push(rec);
+        }
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        let (run, selected) = ui.app.balance.history.selected().unwrap();
+        assert_eq!(run.filename, "012.parquet");
+        assert_eq!(run.window.t_from, 0.34);
+        let expected = selected.expected.unwrap().vector;
+        assert!((expected.amplitude - session_rig::EXPECTED_AMPLITUDE).abs() < 0.1);
+        assert!((expected.phase_deg().rem_euclid(360.0) - session_rig::EXPECTED_PHASE).abs() < 0.1);
+        assert_correction(selected.trim, session_rig::TRIM, 20.0);
+
+        session_rig::replace_trial(dir);
+        let mut fresh = Harness::new(dir, ui.app.shared.clone());
+        fresh.click("Балансировка", 0);
+        fresh.open_session(session_rig::NAME);
+        assert!(
+            matches!(&fresh.app.balance.status, Some(Err(error)) if error.contains("коэффициент влияния расходится")),
+            "{:?}",
+            fresh.app.balance.status,
+        );
     }
 
     #[test]
