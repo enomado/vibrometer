@@ -1772,6 +1772,7 @@ fn balance_cli_applies_window_rules_to_one_plane_control() {
     );
     let (rpm_field, _) = measured.split_once(" об/мин").unwrap();
     let (_, rpm) = rpm_field.rsplit_once(" · ").unwrap();
+    let (rpm, _) = rpm.split_once(" (").unwrap();
     assert!((rpm.parse::<f64>().unwrap() - 1500.0).abs() <= 15.0, "{stdout}");
     assert!(
         !stdout.contains("обороты контрольного пуска отличаются"),
@@ -1833,6 +1834,7 @@ fn balance_cli_matches_shorter_trial_plateau_unless_selection_is_saved() {
     );
     let (rpm_field, _) = measured.split_once(" об/мин").unwrap();
     let (_, rpm) = rpm_field.rsplit_once(" · ").unwrap();
+    let (rpm, _) = rpm.split_once(" (").unwrap();
     assert!((rpm.parse::<f64>().unwrap() - 1500.0).abs() <= 15.0, "{stdout}");
     assert!(!stdout.contains("обороты пусков различаются"), "{stdout}");
 
@@ -1887,7 +1889,7 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
         .collect::<Vec<_>>();
     assert_eq!(measures.len(), 2, "{stdout}");
     for line in &measures {
-        assert!(line.contains("3000.0 об/мин"), "{line}");
+        assert!(line.contains("3000.0 (3000.0–3000.0) об/мин"), "{line}");
     }
     let (_, spread) = measures[1].split_once(" · разброс IQ ").unwrap();
     let spread: f64 = spread.strip_suffix(" LSB при PGA 1").unwrap().parse().unwrap();

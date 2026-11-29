@@ -41,6 +41,7 @@ use capture_rig::{
     recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
     recording_with_epoch_interval_stats,
+    recording_with_epoch_keyphasor_counts,
     recording_with_gain_change,
     window_between,
 };
@@ -224,16 +225,17 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
         format!("[{BASE}, {})", BASE + REV),
         format!("[{}, {})", BASE + REV + 8001, END + 1),
         format!(
-            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 480 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 8000 тиков (0.000500000 с)",
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 480 · принято меток оборота 0 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 8000 тиков (0.000500000 с)",
             BOUNDARY - 8000
         ),
         format!(
-            "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · интервалы между сэмплами не измерены",
+            "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
             BOUNDARY - 4000
         ),
         format!(
-            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)"
+            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · принято меток оборота 0 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)"
         ),
+        "Принято меток оборота вне границ сэмплов эпох · 0".to_string(),
         "Потери, учтённые журналом в границах записи".to_string(),
         "В скобках указаны счётчики интервалов, пересекающих границы записи. Их вклад неизвестен."
             .to_string(),
@@ -278,6 +280,37 @@ fn capture_epoch_interval_stats_uses_measured_steps_within_each_epoch() {
     );
     let out = read_capture_summary(dir.path());
     assert_epoch_interval_rows(out.lines().map(str::trim));
+}
+
+#[test]
+fn capture_epoch_keyphasor_counts_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    let rec = recording_with_epoch_keyphasor_counts();
+    write_parquet(&path, &rec);
+    let out = read_capture_summary(dir.path());
+    let epochs: Vec<_> = out
+        .lines()
+        .map(str::trim)
+        .filter(|row| row.starts_with("Эпоха "))
+        .collect();
+    assert_eq!(epochs.len(), 2, "{out}");
+    for (i, row) in epochs.iter().enumerate() {
+        assert!(row.starts_with(&format!("Эпоха {} ·", i + 1)), "{row}");
+        assert!(row.contains("· принято меток оборота 2 ·"), "{row}");
+    }
+    assert!(
+        out.contains("Принято меток оборота вне границ сэмплов эпох · 2"),
+        "{out}"
+    );
+
+    write_parquet(&path, &legacy_recording(&rec));
+    let out = read_capture_summary(dir.path());
+    assert!(
+        out.contains("Число меток оборота по эпохам и между ними неизвестно"),
+        "{out}"
+    );
+    assert!(!out.contains("принято меток оборота"), "{out}");
 }
 
 #[test]
@@ -337,6 +370,7 @@ fn verified_ranges_reports_missing_journal_on_legacy_parquet() {
             "Принято сэмплов · 480",
             "Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно",
             "Число пропущенных кадров данных неизвестно",
+            "Число меток оборота по эпохам и между ними неизвестно",
             "Длительность подтверждённых участков неизвестна · в записи нет журнала захвата",
             "Число сэмплов в подтверждённых участках и вне их неизвестно",
         ]

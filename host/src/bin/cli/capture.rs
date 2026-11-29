@@ -9,6 +9,7 @@ use vibro_receiver::capture_summary::{
     JOURNAL_TIMELINE_TITLE,
     LOSS_BOUNDARY_NOTE,
     SAMPLE_GAPS_TITLE,
+    UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
@@ -28,6 +29,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             "  Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно"
         )?;
         writeln!(out, "  {UNKNOWN_FRAME_GAPS}")?;
+        writeln!(out, "  {UNKNOWN_EPOCH_KEYPHASOR_COUNTS}")?;
         return write_unknown_ranges(out, "в записи нет журнала захвата");
     };
     let summary = CaptureSummary::new(capture, &rec.samples);
@@ -38,19 +40,21 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             writeln!(out, "    [{}, {})", span.start, span.end)?;
         }
     }
+    let marks = summary.epoch_keyphasor_counts(&rec.kp_ticks);
     match summary.periods_with_interval_stats() {
         Ok(periods) => {
             for (period, intervals) in periods {
-                writeln!(out, "  {}", period.label_with_interval_stats(intervals))?;
+                writeln!(out, "  {}", period.label_with_interval_stats(intervals, &marks))?;
             }
         }
         Err(issue) => {
             for period in summary.periods() {
-                writeln!(out, "  {period}")?;
+                writeln!(out, "  {}", period.label_with_keyphasor_count(&marks))?;
             }
             writeln!(out, "  Интервалы между сэмплами по эпохам неизвестны · {issue}")?;
         }
     }
+    writeln!(out, "  {}", marks.between_label())?;
     if let Some(losses) = summary.losses() {
         writeln!(out, "  Потери, учтённые журналом в границах записи")?;
         if losses.iter().any(|loss| loss.crossing_bounds != 0) {

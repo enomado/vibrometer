@@ -829,8 +829,8 @@ fn run_row(
                 slot.rpm_matches = None;
                 match current.match_initial_rpm(&rows.source, reference) {
                     Ok(search) => {
-                        let best =
-                            SteadyWindow::longest(&search.windows).expect("поиск вернул хотя бы одно окно");
+                        let best = SteadyWindow::best_rpm_match(&search.windows, reference)
+                            .expect("поиск вернул хотя бы одно окно");
                         chosen = Some(best.bounds.clone());
                         slot.rpm_matches = Some(search);
                     }
@@ -960,17 +960,8 @@ fn show_rpm_warning(ui: &mut egui::Ui, role: &str, reference: Option<Rpm>, run: 
             run.rpm.as_f64(),
             reference.as_f64()
         )
-    } else if [run.rpm_min, run.rpm_max]
-        .into_iter()
-        .any(|rpm| relative_rpm_change(reference, rpm).abs() > MAX_BALANCE_RPM_CHANGE)
-    {
-        format!(
-            "{role} · часть оборотов вне допуска ±{:.1} % от {:.1} об/мин · диапазон {:.1}–{:.1} об/мин",
-            MAX_BALANCE_RPM_CHANGE * 100.0,
-            reference.as_f64(),
-            run.rpm_min.as_f64(),
-            run.rpm_max.as_f64()
-        )
+    } else if let Some(warning) = run.rpm_range_warning(reference) {
+        format!("{role} · {warning}")
     } else {
         return;
     };

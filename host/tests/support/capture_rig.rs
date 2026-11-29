@@ -106,6 +106,23 @@ pub(super) fn recording_with_capture_pauses() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий используется в тестах панели и CLI.
+pub(super) fn recording_with_epoch_keyphasor_counts() -> Recording {
+    let mut rec = recording_with_capture_pauses();
+    let before_pause = BOUNDARY - 40_000;
+    rec.kp_ticks = vec![
+        BASE - 1,
+        BASE,
+        before_pause,
+        BOUNDARY - 32_000,
+        BOUNDARY - 1,
+        BOUNDARY,
+        END,
+        END + 1,
+    ];
+    rec
+}
+
 pub(super) fn assert_capture_pause_duration_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     let pause = BOUNDARY - 32_000;
     let tail = END - 8_000;
@@ -224,19 +241,19 @@ pub(super) fn recording_with_epoch_interval_stats() -> Recording {
 pub(super) fn assert_epoch_interval_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     let expected = [
         format!(
-            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 101 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 101 · принято меток оборота 0 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
             BASE + 872_097
         ),
         format!(
-            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · принято сэмплов 3 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
+            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · принято сэмплов 3 · принято меток оборота 0 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
             BOUNDARY + 31_994
         ),
         format!(
-            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · принято сэмплов 0 · интервалы между сэмплами не измерены",
+            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · принято сэмплов 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
             BOUNDARY + REV
         ),
         format!(
-            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · принято сэмплов 1 · интервалы между сэмплами не измерены"
+            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · принято сэмплов 1 · принято меток оборота 0 · интервалы между сэмплами не измерены"
         ),
     ];
     let periods: Vec<_> = rows.filter(|row| row.starts_with("Эпоха ")).collect();

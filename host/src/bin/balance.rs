@@ -268,7 +268,8 @@ fn read_run<const N: usize>(
         let limits = limits.with_reference_rpm(search.reference);
         if search.list_windows {
             find_steady_windows(&rec, limits).map(|windows| {
-                let used = SteadyWindow::longest(&windows).expect("поиск вернул хотя бы одно окно");
+                let used = SteadyWindow::best_rpm_match(&windows, search.reference)
+                    .expect("поиск вернул хотя бы одно окно");
                 print_matched_windows(num, &windows, used, &channels);
                 (
                     channels.map(|channel| *used.measurement(channel)),
@@ -282,7 +283,16 @@ fn read_run<const N: usize>(
         let window = rec.selection.clone().unwrap_or_else(|| whole_recording(&rec));
         measure_recording(&rec, Some(&window), limits, channels).map(|(runs, _)| (runs, window))
     };
-    measured.with_context(|| format!("запись {num:03}.parquet"))
+    let (runs, window) = measured.with_context(|| format!("запись {num:03}.parquet"))?;
+    if let (None, Some(search), Some(run)) = (&rec.selection, rpm_match, runs.first())
+        && let Some(warning) = run.rpm_range_warning(search.reference)
+    {
+        println!(
+            "ВНИМАНИЕ · {num:03} · окно {:.3}–{:.3} с · {warning}",
+            window.t_from, window.t_to
+        );
+    }
+    Ok((runs, window))
 }
 
 fn print_matched_windows(num: u32, windows: &[SteadyWindow], used: &SteadyWindow, channels: &[Channel]) {

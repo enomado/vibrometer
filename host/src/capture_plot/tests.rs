@@ -47,6 +47,7 @@ use capture_rig::{
     recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
     recording_with_epoch_interval_stats,
+    recording_with_epoch_keyphasor_counts,
     recording_with_gain_change,
     window_between,
 };
@@ -590,16 +591,16 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         epochs,
         [
             format!(
-                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · принято сэмплов 478 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
+                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · принято сэмплов 478 · принято меток оборота 12 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
                 BASE - 5,
                 BOUNDARY - 8000
             ),
             format!(
-                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · интервалы между сэмплами не измерены",
+                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
                 BOUNDARY - 6000
             ),
             format!(
-                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
+                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · принято меток оборота 13 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
                 BOUNDARY - 1000
             ),
         ]
@@ -825,7 +826,7 @@ fn capture_plot_shows_recovery_timeline_in_tick_order() {
     assert_shown(
         &output,
         &format!(
-            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · принято сэмплов 0 · интервалы между сэмплами не измерены"
+            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · принято сэмплов 0 · принято меток оборота 0 · интервалы между сэмплами не измерены"
         ),
     );
     let view = app.view_data().unwrap();
@@ -1008,6 +1009,26 @@ fn capture_plot_epoch_interval_stats_matches_cli_rows() {
     let rec = parquet_round_trip(&recording_with_epoch_interval_stats());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
     assert_epoch_interval_rows(text_shapes(&output).map(|shape| shape.galley.text()));
+}
+
+#[test]
+fn capture_epoch_keyphasor_counts_panel() {
+    let rec = recording_with_epoch_keyphasor_counts();
+    let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+    let epochs: Vec<_> = text_shapes(&output)
+        .map(|shape| shape.galley.text())
+        .filter(|row| row.starts_with("Эпоха "))
+        .collect();
+    assert_eq!(epochs.len(), 2);
+    for (i, row) in epochs.iter().enumerate() {
+        assert!(row.starts_with(&format!("Эпоха {} ·", i + 1)), "{row}");
+        assert!(row.contains("· принято меток оборота 2 ·"), "{row}");
+    }
+    assert_shown(&output, "Периоды захвата · Принято меток оборота вне границ сэмплов эпох · 2");
+
+    let (_, output) = render(parquet_round_trip(&legacy_recording(&rec)), false, &[]);
+    assert_shown(&output, "Число меток оборота по эпохам и между ними неизвестно");
+    assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with("Эпоха ")));
 }
 
 #[test]

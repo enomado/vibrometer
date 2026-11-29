@@ -24,6 +24,7 @@ use crate::recording_file::{
     RecordingCapture,
     SYSTIMER_HZ,
     Selection,
+    keyphasor_ticks,
 };
 use crate::run_estimate::capture::{
     CaptureIssue,
@@ -74,6 +75,27 @@ impl<'a> CaptureSummary<'a> {
 
     pub fn periods(&self) -> Vec<Period<'a>> {
         periods(self.capture, self.samples)
+    }
+
+    pub fn epoch_keyphasor_counts(&self, ticks: &[u64]) -> EpochKeyphasorCounts {
+        let mut ticks = keyphasor_ticks(self.samples, ticks);
+        if !ticks.is_sorted() {
+            ticks.to_mut().sort_unstable();
+        }
+        let count = |span: Range<u64>| {
+            let from = ticks.partition_point(|tick| *tick < span.start);
+            ticks[from..].partition_point(|tick| *tick < span.end)
+        };
+        // Нормализованные диапазоны не пересекаются и включают тики
+        // первого и последнего принятых сэмплов непрерывной эпохи.
+        let within: HashMap<_, _> = period_spans(&self.capture.periods)
+            .map(|(period, span)| {
+                let span = span.start.max(self.recording_ticks.start)..span.end.min(self.recording_ticks.end);
+                (std::ptr::from_ref(&period.ticks), count(span))
+            })
+            .collect();
+        let between = count(self.recording_ticks.clone()) - within.values().sum::<usize>();
+        EpochKeyphasorCounts { within, between }
     }
 
     pub fn periods_with_interval_stats(
@@ -182,6 +204,18 @@ impl<'a> CaptureSummary<'a> {
 pub const VERIFIED_DURATION: &str = "Длительность подтверждённых участков";
 pub const UNKNOWN_VERIFIED_COUNTS: &str = "Число сэмплов в подтверждённых участках и вне их неизвестно";
 pub const VERIFIED_RANGES_TITLE: &str = "Непрерывные подтверждённые участки";
+pub const UNKNOWN_EPOCH_KEYPHASOR_COUNTS: &str = "Число меток оборота по эпохам и между ними неизвестно";
+
+pub struct EpochKeyphasorCounts {
+    within:  HashMap<*const RangeInclusive<u64>, usize>,
+    between: usize,
+}
+
+impl EpochKeyphasorCounts {
+    pub fn between_label(&self) -> String {
+        format!("Принято меток оборота вне границ сэмплов эпох · {}", self.between)
+    }
+}
 
 pub struct VerifiedRanges {
     pub rows:       Vec<VerifiedRangeRow>,
@@ -399,10 +433,24 @@ pub struct Period<'a> {
 }
 
 impl Period<'_> {
-    pub fn label_with_interval_stats(&self, intervals: Option<SampleIntervalStats>) -> String {
+    pub fn label_with_keyphasor_count(&self, marks: &EpochKeyphasorCounts) -> String {
+        let count = self
+            .sample_ticks
+            .and_then(|ticks| marks.within.get(&std::ptr::from_ref(ticks)))
+            .copied()
+            .unwrap_or_default();
+        format!("{self} · принято меток оборота {count}")
+    }
+
+    pub fn label_with_interval_stats(
+        &self,
+        intervals: Option<SampleIntervalStats>,
+        marks: &EpochKeyphasorCounts,
+    ) -> String {
+        let label = self.label_with_keyphasor_count(marks);
         match intervals {
-            Some(stats) => format!("{self} · {stats}"),
-            None => format!("{self} · интервалы между сэмплами не измерены"),
+            Some(stats) => format!("{label} · {stats}"),
+            None => format!("{label} · интервалы между сэмплами не измерены"),
         }
     }
 }

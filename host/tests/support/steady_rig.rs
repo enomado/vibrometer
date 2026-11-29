@@ -14,6 +14,7 @@ use vibro_types::{
 };
 
 use super::recording_file::{
+    ReceivedFrameGap,
     ReceivedPeriod,
     Recording,
     RecordingCapture,
@@ -28,6 +29,11 @@ const FAST_END: u64 = BASE + 11 * FAST_REV;
 const SLOW_START: u64 = BASE + 12 * FAST_REV;
 const END: u64 = SLOW_START + 7 * SLOW_REV;
 const SAMPLE_STEP: usize = 8000;
+const SPEED_EXCURSION: [(u64, u64, f64, f64); 3] = [
+    (55, FAST_REV, 1200.0, 0.6),
+    (8, 328_000, 1200.0, 0.6),
+    (55, FAST_REV, 1200.0, 0.6),
+];
 
 pub(super) fn recording_with_two_plateaus() -> Recording {
     recording_with_plateaus(&[
@@ -119,11 +125,25 @@ pub(super) fn recording_with_rpm_range() -> Recording {
 pub(super) fn recording_with_speed_excursion() -> Recording {
     // 3000 об/мин и короткий спад до ≈2927 об/мин. Средняя скорость
     // и CV всего окна остаются в пределах 1 %.
-    continuous_plateaus(&[
-        (55, FAST_REV, 1200.0, 0.6),
-        (8, 328_000, 1200.0, 0.6),
-        (55, FAST_REV, 1200.0, 0.6),
-    ])
+    continuous_plateaus(&SPEED_EXCURSION)
+}
+
+#[allow(dead_code)] // Сценарий для тестов общего оценщика.
+pub(super) fn recording_with_speed_excursion_and_short_plateau() -> Recording {
+    let mut plateaus = Vec::from(SPEED_EXCURSION);
+    plateaus.push((71, FAST_REV, 900.0, -0.4));
+    let mut rec = continuous_plateaus(&plateaus);
+    let plateau_start = SPEED_EXCURSION
+        .iter()
+        .map(|&(revolutions, ..)| revolutions as usize)
+        .sum::<usize>();
+    let after_tick = rec.kp_ticks[plateau_start];
+    rec.capture.as_mut().unwrap().frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick: after_tick - SAMPLE_STEP as u64,
+        after_tick,
+    }]);
+    rec
 }
 
 #[allow(dead_code)] // Сценарий для теста общего оценщика.

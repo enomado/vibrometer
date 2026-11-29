@@ -11,6 +11,7 @@ use vibro_receiver::capture_summary::{
     LOSS_BOUNDARY_NOTE,
     LossCount,
     SAMPLE_GAPS_TITLE,
+    UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
@@ -199,6 +200,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {VERIFIED_DURATION} неизвестна"
         ));
         ui.label(UNKNOWN_VERIFIED_COUNTS);
+        ui.label(UNKNOWN_EPOCH_KEYPHASOR_COUNTS);
         return None;
     };
 
@@ -240,11 +242,12 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                         }
                     }
 
-                    ui.label("Периоды захвата");
+                    let marks = summary.epoch_keyphasor_counts(&view.kp_ticks);
+                    ui.label(format!("Периоды захвата · {}", marks.between_label()));
                     match summary.periods_with_interval_stats() {
                         Ok(periods) => {
                             for (period, intervals) in periods {
-                                let label = period.label_with_interval_stats(intervals);
+                                let label = period.label_with_interval_stats(intervals, &marks);
                                 let Some(intervals) = intervals else {
                                     ui.label(label);
                                     continue;
@@ -270,7 +273,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                         }
                         Err(issue) => {
                             for period in summary.periods() {
-                                ui.label(period.to_string());
+                                ui.label(period.label_with_keyphasor_count(&marks));
                             }
                             ui.colored_label(
                                 ui.visuals().warn_fg_color,
