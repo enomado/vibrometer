@@ -66,6 +66,7 @@ use self::controls::{
     installed_weights,
     new_session,
     residual_text,
+    residual_vector_text,
     show_residual_comparison,
 };
 use self::sessions::{
@@ -317,6 +318,18 @@ struct RunSource<'a> {
     shared: &'a Mutex<Shared>,
 }
 
+#[derive(Default)]
+struct LoadFields {
+    mass:  String,
+    angle: String,
+}
+
+#[derive(Default)]
+struct ResidualPreview {
+    open: bool,
+    load: LoadFields,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Load {
     mass_g:    MassGrams,
@@ -445,6 +458,7 @@ pub(crate) struct BalancePanel {
     with_trial:      RunSlot,
     control:         RunSlot,
     installed:       InstalledFields<1>,
+    preview:         ResidualPreview,
     history:         History<RunRef, Installed<1>, ControlResult>,
     channel:         Channel,
     mass:            String,
@@ -466,6 +480,7 @@ impl BalancePanel {
             with_trial: RunSlot::default(),
             control: RunSlot::default(),
             installed: InstalledFields::default(),
+            preview: ResidualPreview::default(),
             history: History::default(),
             channel: Channel::Ch0,
             mass: String::new(),
@@ -573,6 +588,7 @@ impl BalancePanel {
         self.with_trial.assign(Some(setup.with_trial));
         self.control.assign(setup.control);
         self.installed = InstalledFields::default();
+        self.preview = ResidualPreview::default();
         self.history = history;
         self.channel = setup.channel;
         self.mass = setup.trial.mass_g.as_f64().to_string();
@@ -697,6 +713,7 @@ impl BalancePanel {
         ui.label(format!("{LOAD_ANGLE_CONVENTION} Сохраняйте радиус установки."));
         if calibration_changed {
             self.installed = InstalledFields::default();
+            self.preview = ResidualPreview::default();
             self.influence = None;
             self.report = None;
             self.status = None;
@@ -743,7 +760,7 @@ impl BalancePanel {
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
             let channel = report.setup.channel;
-            report.show(ui, &self.history);
+            report.show(ui, &self.history, &mut self.preview);
             self.history.show(
                 ui,
                 |ui, run, control| {
@@ -1122,7 +1139,12 @@ impl Report {
         text
     }
 
-    fn show(&self, ui: &mut egui::Ui, history: &History<RunRef, Installed<1>, ControlResult>) {
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        history: &History<RunRef, Installed<1>, ControlResult>,
+        preview: &mut ResidualPreview,
+    ) {
         ui.separator();
         let selected = history
             .selected()
@@ -1142,9 +1164,13 @@ impl Report {
             if ui.button(COPY_RESULT_LABEL).clicked() {
                 ui.ctx().copy_text(self.operator_text(selected));
             }
+            ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });
         ui.label(balance.uncertainty.to_string());
         ui.small("Снимите пробный груз и установите корректирующий перед контрольным пуском.");
+        if preview.open {
+            self.show_residual_preview(ui, &mut preview.load);
+        }
         if let Some(control) = &self.control {
             ui.strong("Черновик контрольного пуска");
             control.show_residual(ui, &self.initial);
@@ -1163,6 +1189,33 @@ impl Report {
             draw_balance_polar(ui, &calibration, control, controls);
         });
         history.show_amplitudes(ui, [self.initial], |control| [control.run]);
+    }
+
+    fn show_residual_preview(&self, ui: &mut egui::Ui, load: &mut LoadFields) {
+        trial_fields(ui, "Доступный груз", &mut load.mass, &mut load.angle);
+        ui.small("При оборотах начального пуска и радиусе установки пробного груза.");
+        if load.mass.trim().is_empty() || load.angle.trim().is_empty() {
+            return;
+        }
+        let initial = self.initial.vector;
+        let predicted = Load::parse(&load.mass, &load.angle)
+            .and_then(Load::weight)
+            .and_then(|weight| Ok(self.balance.influence.predict_residual(initial, [weight])?));
+        match predicted {
+            Ok(vector) => {
+                ui.label(format!(
+                    "Начальный 1× · {}",
+                    residual_vector_text(initial, initial.amplitude)
+                ));
+                ui.label(format!(
+                    "Прогноз 1× · {}",
+                    residual_vector_text(vector, initial.amplitude)
+                ));
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+            }
+        }
     }
 }
 
@@ -2671,6 +2724,85 @@ mod tests {
         let output = ui.frame(Vec::new());
         assert_amplitude_comparison(&output, prefix, "рост различим", [initial, growth], warning);
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[1000.0]);
+    }
+
+    #[test]
+    fn balance_panel_predicts_candidate_weight_before_a_control_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let rig = Rig {
+            gain:       150.0,
+            sensor_deg: 70.0,
+            lag_deg:    35.0,
+        };
+        let unbalance = Mass {
+            grams:     4.0,
+            angle_deg: 200.0,
+        };
+        let trial = Mass {
+            grams:     3.0,
+            angle_deg: 60.0,
+        };
+        let mut shared = Shared::new();
+        for (name, masses) in [
+            ("010.parquet", &[unbalance][..]),
+            ("011.parquet", &[unbalance, trial][..]),
+        ] {
+            let path = dir.join(name);
+            let recording = phase_aligned_recording(8, name, 5, |psi| [rig.displacement(masses, psi), 0.0]);
+            write_parquet(&path, &recording);
+            shared.recordings.push(load_recording(&path, None));
+        }
+
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.view_run(0, None);
+        ui.click("Назначить", 0);
+        ui.view_run(1, None);
+        ui.click("Назначить", 1);
+        ui.fill("Масса", "3");
+        ui.fill("Угол", "60");
+        ui.click("Рассчитать", 0);
+        let report = ui.app.balance.report.as_ref().unwrap();
+        assert_correction(report.balance.correction, 4.0, 20.0);
+        assert!(report.control.is_none());
+
+        ui.click("Прогноз остатка 1×", 0);
+        ui.fill("Масса", "3,5");
+        for (field, angle_deg) in [("Угол", 20.0), ("20", 40.0)] {
+            ui.fill(field, &angle_deg.to_string());
+            let output = ui.frame(Vec::new());
+            let masses = [
+                unbalance,
+                Mass {
+                    grams: 3.5,
+                    angle_deg,
+                },
+            ];
+            let x = rig.displacement(&masses, 0.0);
+            let y = rig.displacement(&masses, TAU / 4.0);
+            let amplitude = x.hypot(y);
+            assert_shown_amplitudes(&output, "Начальный 1× · ", &[600.0]);
+            assert_shown_amplitudes(&output, "Прогноз 1× · ", &[amplitude]);
+            let row = text_shapes(&output)
+                .find_map(|shape| shape.galley.text().strip_prefix("Прогноз 1× · "))
+                .unwrap();
+            let (_, phase) = row.split_once(" · фаза ").unwrap();
+            let phase: f64 = phase.strip_suffix('°').unwrap().parse().unwrap();
+            assert!((phase - y.atan2(x).to_degrees()).abs() < 0.1, "{row}");
+            assert!(
+                row.contains(&format!("({:.2} % начальной)", amplitude / 6.0)),
+                "{row}"
+            );
+        }
+        ui.fill("3,5", "0");
+        let output = ui.frame(Vec::new());
+        assert_shown_amplitudes(&output, "Прогноз 1× · ", &[]);
+        assert!(text_shapes(&output).any(|shape| {
+            shape.galley.text() == "масса груза должна быть конечной и больше нуля"
+        }));
+        assert!(ui.app.balance.control.assigned.is_none());
+        assert!(ui.app.balance.history.is_empty());
     }
 
     #[test]

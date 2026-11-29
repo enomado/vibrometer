@@ -14,7 +14,10 @@ use vibro_protocol::{
     CaptureState,
     Sample,
 };
-use vibro_types::SampleRateHz;
+use vibro_types::{
+    Hertz,
+    SampleRateHz,
+};
 
 use crate::recording_file::{
     ReceivedFrameGap,
@@ -348,9 +351,14 @@ pub fn sample_chunks(samples: &[Sample], rate: SampleRateHz) -> impl Iterator<It
 pub(super) struct CaptureSegment<'a> {
     pub samples: &'a [Sample],
     pub pga:     u8,
+    sample_rate: SampleRateHz,
 }
 
 impl CaptureSegment<'_> {
+    fn ticks(&self) -> RangeInclusive<u64> {
+        self.samples[0].tick..=self.samples.last().unwrap().tick
+    }
+
     pub(super) fn intersects(&self, from: f64, to: f64) -> bool {
         intersects(self.samples[0].tick, self.samples.last().unwrap().tick, from, to)
     }
@@ -407,11 +415,29 @@ pub(super) fn verified_segments<'a>(
                 segments.push(CaptureSegment {
                     samples,
                     pga: period.pga,
+                    sample_rate: period.sample_rate,
                 });
             }
         }
     }
     Ok(segments)
+}
+
+pub struct VerifiedCaptureRange {
+    pub ticks:        RangeInclusive<u64>,
+    pub sample_count: usize,
+    pub sample_rate:  SampleRateHz,
+    pub pga:          u8,
+}
+
+impl VerifiedCaptureRange {
+    pub fn actual_sample_rate(&self) -> Option<Hertz> {
+        let elapsed_ticks = self.ticks.end() - self.ticks.start();
+        // Тики сэмплов строго возрастают, поэтому при нулевой длительности
+        // в участке один отсчёт и нет ни одного измеренного интервала.
+        (elapsed_ticks != 0)
+            .then(|| Hertz::new((self.sample_count - 1) as f64 * SYSTIMER_HZ / elapsed_ticks as f64))
+    }
 }
 
 /// Тики первого и последнего сэмплов каждого участка поиска стационарных окон.
@@ -420,8 +446,26 @@ pub fn verified_capture_ranges(
     capture: &RecordingCapture,
 ) -> Result<Vec<RangeInclusive<u64>>, CaptureIssue> {
     Ok(verified_segments(samples, capture)?
+        .iter()
+        .map(CaptureSegment::ticks)
+        .collect())
+}
+
+/// Границы по крайним сэмплам и настройки каждого участка поиска стационарных окон.
+pub fn verified_capture_ranges_with_settings(
+    samples: &[Sample],
+    capture: &RecordingCapture,
+) -> Result<Vec<VerifiedCaptureRange>, CaptureIssue> {
+    Ok(verified_segments(samples, capture)?
         .into_iter()
-        .map(|segment| segment.samples[0].tick..=segment.samples.last().unwrap().tick)
+        .map(|segment| {
+            VerifiedCaptureRange {
+                ticks:        segment.ticks(),
+                sample_count: segment.samples.len(),
+                sample_rate:  segment.sample_rate,
+                pga:          segment.pga,
+            }
+        })
         .collect())
 }
 

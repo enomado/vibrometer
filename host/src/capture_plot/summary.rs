@@ -20,9 +20,10 @@ use vibro_receiver::recording_file::{
 };
 use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
+    VerifiedCaptureRange,
     journal_cuts,
     journal_spans,
-    verified_capture_ranges,
+    verified_capture_ranges_with_settings,
 };
 use vibro_types::SampleRateHz;
 
@@ -250,7 +251,7 @@ fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<&[ReceivedFrameGap]>) {
 
 fn show_verified_ranges(
     ui: &mut egui::Ui,
-    ranges: &[RangeInclusive<u64>],
+    ranges: &[VerifiedCaptureRange],
     start_tick: u64,
     current: Option<&Selection>,
 ) -> Option<Selection> {
@@ -264,14 +265,18 @@ fn show_verified_ranges(
                 .show_rows(ui, row_height, ranges.len(), |ui, rows| {
                     let mut selection = None;
                     for range in &ranges[rows] {
-                        let (first, last) = (*range.start(), *range.end());
+                        let (first, last) = (*range.ticks.start(), *range.ticks.end());
                         let window = Selection {
                             t_from: seconds(first, start_tick),
                             t_to:   seconds(last, start_tick),
                         };
+                        let actual = range.actual_sample_rate().map_or_else(
+                            || "фактическая частота неизвестна".into(),
+                            |rate| format!("фактически {rate} Гц"),
+                        );
                         let label = format!(
-                            "{:.6}–{:.6} с · тики сэмплов {first}–{last}",
-                            window.t_from, window.t_to,
+                            "{:.6}–{:.6} с · тики сэмплов {first}–{last} · PGA ×{} · номинал {} Гц · {actual}",
+                            window.t_from, window.t_to, range.pga, range.sample_rate,
                         );
                         let row = egui::Button::selectable(current == Some(&window), label)
                             .wrap_mode(egui::TextWrapMode::Extend);
@@ -314,14 +319,14 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
-            let selection = match verified_capture_ranges(&view.samples, capture) {
+            let selection = match verified_capture_ranges_with_settings(&view.samples, capture) {
                 Ok(ranges) => {
-                    let duration_ticks = ranges.iter().map(|range| range.end() - range.start()).sum();
-                    ui.label(format!("{DURATION} · {:.6} с", seconds(duration_ticks, 0)));
-                    let inside: usize = ranges
+                    let duration_ticks = ranges
                         .iter()
-                        .map(|range| count_samples_in_ordered_range(&view.samples, range))
+                        .map(|range| range.ticks.end() - range.ticks.start())
                         .sum();
+                    ui.label(format!("{DURATION} · {:.6} с", seconds(duration_ticks, 0)));
+                    let inside: usize = ranges.iter().map(|range| range.sample_count).sum();
                     let outside = view.samples.len() - inside;
                     ui.label(format!(
                         "Сэмплы в подтверждённых участках · {inside} · вне участков · {outside}"

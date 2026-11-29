@@ -589,12 +589,30 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
     );
 
     assert_shown(&output, "Непрерывные подтверждённые участки · 3");
-    for (bounds, first, last) in [
-        ("0.000500–0.019500", BASE + 8000, first_missing - 8000),
-        ("0.021000–0.239500", first_missing + 16000, BOUNDARY - 8000),
-        ("0.240000–0.479000", BOUNDARY, END - 16000),
+    for (bounds, first, last, settings) in [
+        (
+            "0.000500–0.019500",
+            BASE + 8000,
+            first_missing - 8000,
+            "PGA ×2 · номинал 2000 Гц · фактически 2000.000 Гц",
+        ),
+        (
+            "0.021000–0.239500",
+            first_missing + 16000,
+            BOUNDARY - 8000,
+            "PGA ×2 · номинал 2000 Гц · фактически 2000.000 Гц",
+        ),
+        (
+            "0.240000–0.479000",
+            BOUNDARY,
+            END - 16000,
+            "PGA ×8 · номинал 1000 Гц · фактически 1000.000 Гц",
+        ),
     ] {
-        assert_shown(&output, &format!("{bounds} с · тики сэмплов {first}–{last}"));
+        assert_shown(
+            &output,
+            &format!("{bounds} с · тики сэмплов {first}–{last} · {settings}"),
+        );
     }
 
     let expected = window_between(*middle.start(), *middle.end());
@@ -614,6 +632,74 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
             middle.end()
         ),
     );
+}
+
+#[test]
+fn capture_plot_shows_actual_sample_rate_by_confirmed_range() {
+    let mut rec = recording_with_gain_change();
+    let second = BASE + 64_000;
+    let singleton = BASE + 176_000;
+    let first_step = 8_016;
+    let second_step = 15_968;
+    rec.samples.truncate(10);
+    let ticks = (0..4)
+        .map(|i| BASE + i * first_step)
+        .chain((0..5).map(|i| second + i * second_step))
+        .chain([singleton]);
+    for (sample, tick) in rec.samples.iter_mut().zip(ticks) {
+        sample.tick = tick;
+    }
+    rec.kp_ticks.clear();
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=BASE + 3 * first_step;
+    capture.periods[1].ticks = second..=singleton;
+    capture.journal_coverage = Some(BASE..singleton + 1);
+    capture.events = capture
+        .periods
+        .iter()
+        .map(|period| {
+            CaptureEvent::Transition {
+                tick:  *period.ticks.start(),
+                state: CaptureState::Armed {
+                    epoch:       period.epoch.unwrap(),
+                    sample_rate: period.sample_rate,
+                    pga:         period.pga,
+                },
+            }
+        })
+        .collect();
+
+    let (_, output) = render(
+        parquet_round_trip(&rec),
+        false,
+        &[SUMMARY_TITLE, VERIFIED_RANGES_TITLE],
+    );
+    assert_shown(&output, "Непрерывные подтверждённые участки · 3");
+    for (bounds, first, last, settings) in [
+        (
+            "0.000000–0.001503",
+            BASE,
+            BASE + 3 * first_step,
+            "PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц",
+        ),
+        (
+            "0.004000–0.007992",
+            second,
+            second + 4 * second_step,
+            "PGA ×8 · номинал 1000 Гц · фактически 1002.004 Гц",
+        ),
+        (
+            "0.011000–0.011000",
+            singleton,
+            singleton,
+            "PGA ×8 · номинал 1000 Гц · фактическая частота неизвестна",
+        ),
+    ] {
+        assert_shown(
+            &output,
+            &format!("{bounds} с · тики сэмплов {first}–{last} · {settings}"),
+        );
+    }
 }
 
 #[test]

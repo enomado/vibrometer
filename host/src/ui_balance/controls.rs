@@ -14,6 +14,7 @@ use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::{
     Load,
+    LoadFields,
     RunRef,
     trial_fields,
 };
@@ -237,12 +238,6 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
     }
 }
 
-#[derive(Default)]
-struct LoadFields {
-    mass:  String,
-    angle: String,
-}
-
 pub(super) struct InstalledFields<const N: usize>([Vec<LoadFields>; N]);
 
 impl<const N: usize> Default for InstalledFields<N> {
@@ -331,6 +326,15 @@ pub(super) fn residual_text(amplitude: f64, initial_amplitude: f64) -> String {
     format!("{amplitude:.2} LSB при PGA 1{ratio}")
 }
 
+pub(super) fn residual_vector_text(vector: VibroVector, initial_amplitude: f64) -> String {
+    let amplitude = residual_text(vector.amplitude, initial_amplitude);
+    if vector.amplitude > 1e-10 {
+        format!("{amplitude} · фаза {:.1}°", vector.phase_deg())
+    } else {
+        amplitude
+    }
+}
+
 pub(super) fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeComparison) -> String {
     let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
     format!("Изменение 1× · {support}{comparison}")
@@ -352,14 +356,7 @@ pub(super) fn show_residual_comparison(
     let initial_amplitude = initial.vector.amplitude;
     let measured = control.vector;
     let text = |amplitude| residual_text(amplitude, initial_amplitude);
-    let vector_text = |vector: VibroVector| {
-        let value = text(vector.amplitude);
-        if vector.amplitude > 1e-10 {
-            format!("{value} · фаза {:.1}°", vector.phase_deg())
-        } else {
-            value
-        }
-    };
+    let vector_text = |vector| residual_vector_text(vector, initial_amplitude);
     let support_label = support.map_or_else(String::new, |support| format!("опора {support} · "));
     ui.label(format!("Остаток · {support_label}{}", vector_text(measured)));
     if let Some(expected) = expected {
