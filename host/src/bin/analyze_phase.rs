@@ -1,4 +1,5 @@
 //! CLI для анализа фазы и амплитуды 1× из Parquet-записей виброметра.
+use std::fmt;
 use std::path::{
     Path,
     PathBuf,
@@ -6,6 +7,8 @@ use std::path::{
 
 use clap::Parser;
 use vibro_receiver::order_tracking::Channel;
+#[cfg(test)]
+use vibro_receiver::recording_file;
 use vibro_receiver::recording_file::{
     Selection,
     try_load_recording,
@@ -15,9 +18,16 @@ use vibro_receiver::run_estimate::{
     MIN_REVOLUTIONS,
     RunLimits,
     RunMeasurement,
+    SteadyWindow,
+    find_steady_windows,
     measure_recording,
 };
 use vibro_types::SampleRateHz;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/support/steady_rig.rs"]
+mod steady_rig;
 
 // --------------------------------------------------------------------------- //
 // CLI
@@ -42,12 +52,72 @@ struct Cli {
     /// Минимальное число оборотов в стационарном участке
     #[arg(long, default_value_t = MIN_REVOLUTIONS)]
     min_revs: usize,
+
+    /// Показать окна по всей записи и отметить кандидата автовыбора. Сохранённое выделение не учитывается.
+    #[arg(long)]
+    list_windows: bool,
 }
 
-fn analyze(path: &Path, limits: RunLimits) -> anyhow::Result<(RunMeasurement, Selection)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    Measured,
+    Alternative,
+    AutoCandidate,
+}
+
+struct AnalysisRow {
+    run:    RunMeasurement,
+    bounds: Selection,
+    kind:   WindowKind,
+}
+
+impl fmt::Display for AnalysisRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} · полные обороты {:.3}–{:.3} с · {}",
+            self.run,
+            self.bounds.t_from,
+            self.bounds.t_to,
+            self.run.capture_report()
+        )?;
+        if self.kind != WindowKind::Measured {
+            write!(f, " · разброс IQ {:.2} LSB", self.run.iq_std)?;
+        }
+        if self.kind == WindowKind::AutoCandidate {
+            write!(f, " · кандидат автовыбора")?;
+        }
+        Ok(())
+    }
+}
+
+fn analyze(path: &Path, limits: RunLimits, list_windows: bool) -> anyhow::Result<Vec<AnalysisRow>> {
     let rec = try_load_recording(path, Some(SampleRateHz(7500)))?;
+    if list_windows {
+        let windows = find_steady_windows(&rec, limits)?;
+        let candidate = SteadyWindow::longest(&windows).expect("поиск вернул хотя бы одно окно");
+        return Ok(windows
+            .iter()
+            .map(|window| {
+                AnalysisRow {
+                    run:    *window.measurement(Channel::Ch0),
+                    bounds: window.bounds.clone(),
+                    kind:   if std::ptr::eq(window, candidate) {
+                        WindowKind::AutoCandidate
+                    } else {
+                        WindowKind::Alternative
+                    },
+                }
+            })
+            .collect());
+    }
+
     let ([run], bounds) = measure_recording(&rec, rec.selection.as_ref(), limits, [Channel::Ch0])?;
-    Ok((run, bounds))
+    Ok(vec![AnalysisRow {
+        run,
+        bounds,
+        kind: WindowKind::Measured,
+    }])
 }
 
 // --------------------------------------------------------------------------- //
@@ -113,17 +183,14 @@ fn main() {
         let key = format!("{:03}.parquet", num);
         let comment = comments.get(&key).map(|s| s.as_str()).unwrap_or("—");
 
-        match analyze(&path, limits) {
-            Ok((run, bounds)) => {
+        match analyze(&path, limits, cli.list_windows) {
+            Ok(rows) => {
                 measured = true;
-                println!(
-                    "{num:>3}  {comment:<16}  {run} · полные обороты {:.3}–{:.3} с · {}",
-                    bounds.t_from,
-                    bounds.t_to,
-                    run.capture_report()
-                );
-                if let Some(warning) = run.iq_warning() {
-                    println!("{num:>3}  {warning}");
+                for row in rows {
+                    println!("{num:>3}  {comment:<16}  {row}");
+                    if let Some(warning) = row.run.iq_warning() {
+                        println!("{num:>3}  {warning}");
+                    }
                 }
             }
             Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),
@@ -153,11 +220,80 @@ mod tests {
     use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
     use vibro_protocol::Sample;
+    use vibro_receiver::recording_file::write_parquet;
+    use vibro_types::AdcCount;
 
     use super::{
+        Cli,
+        Parser,
         RunLimits,
+        WindowKind,
         analyze,
+        steady_rig,
     };
+
+    #[test]
+    fn lists_both_verified_windows_and_marks_the_automatic_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001.parquet");
+        let mut rec = steady_rig::recording_with_two_plateaus();
+        let [fast, slow] = steady_rig::plateau_windows();
+        // Чередуем амплитуду на быстром плато, чтобы проверить ненулевой разброс IQ.
+        for sample in &mut rec.samples {
+            let rev = rec.kp_ticks.partition_point(|&tick| tick <= sample.tick);
+            if rev <= 11 {
+                let scale = if rev % 2 == 0 { 1.1 } else { 0.9 };
+                sample.ch0 = AdcCount((f64::from(sample.ch0.as_i32()) * scale).round() as i32);
+            }
+        }
+        write_parquet(&path, &rec);
+        let limits = RunLimits::default();
+        let cli = Cli::try_parse_from(["analyze-phase", "--list-windows"]).unwrap();
+        let windows = analyze(&path, limits, cli.list_windows).unwrap();
+        let [first, second] = windows.as_slice() else {
+            panic!("ожидались два стационарных окна, найдено {}", windows.len());
+        };
+        assert_eq!(first.bounds, fast);
+        assert_eq!(second.bounds, slow);
+        let first_text = first.to_string();
+        let second_text = second.to_string();
+        assert!(first_text.contains("3000.0 об/мин · 10 обор."), "{first_text}");
+        assert!(
+            first_text.contains("полные обороты 0.020–0.220 с"),
+            "{first_text}"
+        );
+        assert!(first_text.contains("кандидат автовыбора"), "{first_text}");
+        assert!((first.run.vector.amplitude - 1200.0).abs() < 1.0, "{first_text}");
+        assert!((first.run.iq_std - 126.5).abs() < 1.0, "{first_text}");
+        assert!(first_text.contains(&format!("разброс IQ {:.2} LSB", first.run.iq_std)));
+        assert!(second_text.contains("1500.0 об/мин · 6 обор."), "{second_text}");
+        assert!(
+            second_text.contains("полные обороты 0.280–0.520 с"),
+            "{second_text}"
+        );
+        assert!(second_text.contains("разброс IQ"), "{second_text}");
+        assert!(!second_text.contains("кандидат автовыбора"), "{second_text}");
+        assert!((second.run.vector.amplitude - 700.0).abs() < 0.1, "{second_text}");
+        assert!(second.run.iq_std < 0.1, "{second_text}");
+
+        let automatic = analyze(&path, limits, false).unwrap();
+        assert_eq!(automatic[0].bounds, first.bounds);
+        assert_eq!(automatic[0].run.vector, first.run.vector);
+        assert_eq!(automatic[0].run.iq_std, first.run.iq_std);
+
+        rec.selection = Some(slow);
+        write_parquet(&path, &rec);
+        let selected = analyze(&path, limits, false).unwrap();
+        assert_eq!(selected[0].bounds, second.bounds);
+        let windows_with_selection = analyze(&path, limits, true).unwrap();
+        assert_eq!(
+            windows_with_selection
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [first_text, second_text]
+        );
+    }
 
     #[test]
     fn synthetic_legacy_parquet_phase() {
@@ -222,7 +358,10 @@ mod tests {
             writer.write(&batch).unwrap();
             writer.close().unwrap();
 
-            let (result, bounds) = analyze(&path, RunLimits::default()).unwrap();
+            let limits = RunLimits::default();
+            let measured = analyze(&path, limits, false).unwrap();
+            let result = measured[0].run;
+            let bounds = &measured[0].bounds;
             assert_eq!(result.revolutions, 15);
             assert!((result.rpm.as_f64() - 3000.0).abs() < 0.01, "rpm={}", result.rpm);
             assert!((result.vector.amplitude - 1200.0).abs() < 0.1, "{result}");
@@ -230,6 +369,13 @@ mod tests {
             assert!(result.phase_std.unwrap().to_degrees().as_f64() < 0.05, "{result}");
             assert!((bounds.t_from - 0.02).abs() < 1e-8);
             assert!((bounds.t_to - 0.32).abs() < 1e-8);
+
+            let windows = analyze(&path, limits, true).unwrap();
+            assert_eq!(windows.len(), 1);
+            assert!(windows[0].kind == WindowKind::AutoCandidate);
+            assert_eq!(&windows[0].bounds, bounds);
+            assert_eq!(windows[0].run.vector, result.vector);
+            assert_eq!(windows[0].run.iq_std, result.iq_std);
         }
     }
 }
