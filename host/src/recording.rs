@@ -557,36 +557,45 @@ mod tests {
             let pll = run_pll(&loaded.kp_ticks, &PllParams::default_16mhz());
             let spline = spline_to_pll(&smoothing_spline(&loaded.kp_ticks, 100.0));
             for points in [&pll, &spline] {
-                let orders = order_track(
-                    &loaded.samples,
-                    points,
-                    base,
-                    SYSTIMER_HZ,
-                    loaded.pga,
-                    false,
-                    false,
-                );
-                assert_eq!(orders.len(), (revs - 1) as usize);
-                let orders = smooth_order_points(orders, 3);
-                for (i, point) in orders.iter().enumerate() {
-                    let middle = marker_offset + (i as f64 + 1.5) * period;
-                    assert!(
-                        (point.t_mid - middle).abs() < 1e-8,
-                        "t_mid={}, expected {middle}",
-                        point.t_mid
+                let check_window = |samples: &[Sample], first_rev: u64, end_rev, smooth_window| {
+                    let start_tick = samples[0].tick;
+                    let window_offset = (start_tick - base) as f64 / SYSTIMER_HZ;
+                    let orders = smooth_order_points(
+                        order_track(samples, points, start_tick, SYSTIMER_HZ, loaded.pga, false, false),
+                        smooth_window,
                     );
-                    assert!((point.rpm - 60.0 / period).abs() < 0.01);
-                    let vectors = [point.vv_ch0_1x, point.vv_ch0_2x, point.vv_ch1_1x, point.vv_ch1_2x];
-                    for (j, vector) in vectors.iter().enumerate() {
-                        assert!((vector.amplitude - amplitudes[j]).abs() < 0.1, "{vector}");
-                        let error = vector.phase - phases[j];
-                        assert!(error.sin().atan2(error.cos()).abs() < 0.001, "{vector}");
+                    assert_eq!(orders.len(), (end_rev - first_rev) as usize);
+                    for (i, point) in orders.iter().enumerate() {
+                        let middle =
+                            marker_offset + (first_rev as f64 + i as f64 + 0.5) * period - window_offset;
+                        assert!(
+                            (point.t_mid - middle).abs() < 1e-8,
+                            "t_mid={}, expected {middle}",
+                            point.t_mid
+                        );
+                        assert!((point.rpm - 60.0 / period).abs() < 0.01);
+                        let vectors = [point.vv_ch0_1x, point.vv_ch0_2x, point.vv_ch1_1x, point.vv_ch1_2x];
+                        for (j, vector) in vectors.iter().enumerate() {
+                            assert!((vector.amplitude - amplitudes[j]).abs() < 0.1, "{vector}");
+                            let error = vector.phase - phases[j];
+                            assert!(error.sin().atan2(error.cos()).abs() < 0.001, "{vector}");
+                        }
                     }
-                }
+                    orders
+                };
+                let orders = check_window(&loaded.samples, 1, revs, 3);
                 let selection = loaded.selection.as_ref().unwrap();
                 let mean = mean_1x_in_range(&orders, selection.t_from, selection.t_to).unwrap();
                 assert!((mean.amplitude - amplitudes[0]).abs() < 0.1);
                 assert!((mean.phase - phases[0]).abs() < 0.001);
+
+                if samples_per_rev == 20 {
+                    // История меток прежняя. При 100 Гц проверяем обрезку с каждой стороны
+                    // и окно, в котором нет ни одного полного оборота.
+                    check_window(&loaded.samples[38..], 2, revs, 1);
+                    check_window(&loaded.samples[..loaded.samples.len() - 7], 1, revs - 1, 1);
+                    check_window(&loaded.samples[38..67], 2, 2, 1);
+                }
             }
         }
     }

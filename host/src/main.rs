@@ -83,11 +83,11 @@ struct TachoStep {
 }
 
 /// Конвертировать абсолютные kp_ticks в позиции на timeline (секунды от начала данных).
-/// Фильтрует тики, попадающие в окно [start_tick, end_tick).
+/// Фильтрует тики, попадающие в окно сэмплов [start_tick, end_tick].
 fn kp_ticks_to_times(kp_ticks: &[u64], start_tick: u64, end_tick: u64) -> Vec<f64> {
     kp_ticks
         .iter()
-        .filter(|&&t| t >= start_tick && t < end_tick)
+        .filter(|&&t| t >= start_tick && t <= end_tick)
         .map(|&t| (t - start_tick) as f64 / SYSTIMER_HZ)
         .collect()
 }
@@ -155,7 +155,7 @@ fn tacho_steps(kp_ticks: &[u64], start_tick: u64, end_tick: u64) -> Vec<TachoSte
     let visible: Vec<u64> = kp_ticks
         .iter()
         .copied()
-        .filter(|&t| t >= start_tick && t < end_tick)
+        .filter(|&t| t >= start_tick && t <= end_tick)
         .collect();
 
     if visible.len() < 2 {
@@ -172,6 +172,17 @@ fn tacho_steps(kp_ticks: &[u64], start_tick: u64, end_tick: u64) -> Vec<TachoSte
         steps.push(TachoStep { t_start, t_end, rpm });
     }
     steps
+}
+
+/// Точки сглаженной RPM на временной шкале окна сэмплов.
+fn pll_rpm_in_window(pll: &[PllPoint], start_tick: u64, end_tick: u64) -> Vec<(f64, f64)> {
+    pll.iter()
+        .filter(|p| (start_tick..=end_tick).contains(&p.tick))
+        .map(|p| {
+            let t = (p.tick - start_tick) as f64 / SYSTIMER_HZ;
+            (t, p.rpm(SYSTIMER_HZ))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -959,24 +970,14 @@ impl eframe::App for VibroApp {
 
             // --- Подготовка данных для lanes ---
 
-            // Tacho: ступеньки RPM из точных kp_ticks.
-            let steps = tacho_steps(&vd.kp_ticks, vd.start_tick(), vd.end_tick());
-
-            // PLL/spline уже вычислены в pre-compute блоке.
-            // PLL RPM как (t, rpm) для line().
-            let pll_rpm_line: Vec<(f64, f64)> = pll_points
-                .iter()
-                .map(|p| {
-                    let t = (p.tick - vd.start_tick()) as f64 / SYSTIMER_HZ;
-                    (t, p.rpm(SYSTIMER_HZ))
-                })
-                .collect();
-            // Выровненные KP метки (секунды от start_tick).
-            let pll_aligned_kp = if !pll_points.is_empty() {
-                aligned_kp_times(&pll_points, vd.start_tick(), SYSTIMER_HZ)
-            } else {
-                Vec::new()
-            };
+            // PLL/spline рассчитаны по всей истории меток. На графике показываем окно сэмплов.
+            let start_tick = vd.start_tick();
+            let end_tick = vd.end_tick();
+            let sample_duration = end_tick.saturating_sub(start_tick) as f64 / SYSTIMER_HZ;
+            let steps = tacho_steps(&vd.kp_ticks, start_tick, end_tick);
+            let pll_rpm_line = pll_rpm_in_window(&pll_points, start_tick, end_tick);
+            let mut pll_aligned_kp = aligned_kp_times(&pll_points, start_tick, SYSTIMER_HZ);
+            pll_aligned_kp.retain(|t| (0.0..=sample_duration).contains(t));
 
             let (rpm_min, rpm_max) = {
                 // Y-range из всех источников RPM через квантили —
@@ -1005,11 +1006,11 @@ impl eframe::App for VibroApp {
             };
 
             // KP events — вертикальные линии (точные тики с аппаратного таймера).
-            let kp_times = kp_ticks_to_times(&vd.kp_ticks, vd.start_tick(), vd.end_tick());
+            let kp_times = kp_ticks_to_times(&vd.kp_ticks, start_tick, end_tick);
 
             // KP flag spans — прямоугольники из KEYPHASOR_LEVEL_FLAG (ширина метки).
             // Рисуем step_line внизу 10% Y-range.
-            let flag_spans = kp_flag_spans(samples, vd.start_tick());
+            let flag_spans = kp_flag_spans(samples, start_tick);
             // KP-индикация привязана к экранным координатам (нижние 10% lane),
             // а не к мировым Y — чтобы при Y-зуме штрихи не уезжали.
 
@@ -1025,9 +1026,8 @@ impl eframe::App for VibroApp {
                     out.push((t0, t1, 1u8));
                     prev_end = t1;
                 }
-                let t_total = (vd.end_tick().saturating_sub(vd.start_tick())) as f64 / SYSTIMER_HZ;
-                if prev_end < t_total {
-                    out.push((prev_end, t_total, 0u8));
+                if prev_end < sample_duration {
+                    out.push((prev_end, sample_duration, 0u8));
                 }
                 out
             };
@@ -1042,7 +1042,7 @@ impl eframe::App for VibroApp {
             // с KP-метками на оси X (обе системы координат используют одни тики).
             // Ранее использовался индекс i/sr, который уплывает если номинальный
             // sample_rate не совпадает с реальным периодом между DRDY↓.
-            let start_tick_f = vd.start_tick() as f64;
+            let start_tick_f = start_tick as f64;
             let wave_ch0: Vec<(f64, f64)> = samples
                 .iter()
                 .map(|s| {
@@ -1357,6 +1357,24 @@ mod tests {
     fn tacho_steps_empty_without_keyphasor() {
         let steps = tacho_steps(&[], 0, 1_000_000);
         assert!(steps.is_empty());
+    }
+
+    #[test]
+    fn sample_window_limits_rpm_plot_to_available_ticks() {
+        let base = u64::from(u32::MAX) + 1;
+        let period = 160_000;
+        let ticks: Vec<_> = (0..=6).map(|i| base + i * period).collect();
+        let pll = run_pll(&ticks, &PllParams::default_16mhz());
+        let (start_tick, end_tick) = (ticks[2], ticks[4]);
+
+        assert!(pll[0].tick < start_tick);
+        assert!(pll.last().unwrap().tick > end_tick);
+        assert_eq!(
+            pll_rpm_in_window(&pll, start_tick, end_tick),
+            [(0.0, 6000.0), (0.01, 6000.0), (0.02, 6000.0)]
+        );
+        assert_eq!(kp_ticks_to_times(&ticks, start_tick, end_tick), [0.0, 0.01, 0.02]);
+        assert_eq!(tacho_steps(&ticks, start_tick, end_tick).len(), 2);
     }
 
     #[test]

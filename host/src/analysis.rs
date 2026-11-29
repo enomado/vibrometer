@@ -184,7 +184,7 @@ pub(crate) struct OrderPoint {
     pub(crate) rpm:       f64,
 }
 
-/// IQ-демодуляция 1x/2x по оборотам.
+/// IQ-демодуляция 1x/2x по оборотам целиком внутри окна сэмплов.
 ///
 /// Для каждого оборота [pll[i].aligned_tick, pll[i+1].aligned_tick):
 ///   I = (1/N) · Σ x[n] · cos(θ[n])
@@ -206,15 +206,20 @@ pub(crate) fn order_track(
 
     let pga_f = pga as f64;
     let mut results = Vec::with_capacity(pll.len());
+    let first_sample_tick = samples[0].tick as f64;
+    let last_sample_tick = samples.last().unwrap().tick as f64;
 
-    // Бинарный поиск первого сэмпла, попадающего в первый оборот.
-    // Затем линейное продвижение курсора — O(N + M) вместо O(N × M).
-    let first_tick_from = pll[0].aligned_tick;
-    let mut si = samples.partition_point(|s| (s.tick as f64) < first_tick_from);
+    // Курсор сэмплов движется вперёд по мере обхода оборотов.
+    let mut si = 0;
 
     for w in pll.windows(2) {
         let tick_from = w[0].aligned_tick;
         let tick_to = w[1].aligned_tick;
+
+        // На неполном обороте суммы IQ теряют ортогональность гармоник.
+        if tick_from < first_sample_tick || tick_to > last_sample_tick {
+            continue;
+        }
 
         let mut i0_1x = 0.0f64;
         let mut q0_1x = 0.0f64;
@@ -226,8 +231,7 @@ pub(crate) fn order_track(
         let mut q1_2x = 0.0f64;
         let mut n = 0usize;
 
-        // Пропускаем сэмплы до начала этого оборота (на случай если
-        // aligned_tick'и перекрываются или есть зазоры).
+        // Пропускаем сэмплы до начала этого оборота.
         while si < samples.len() && (samples[si].tick as f64) < tick_from {
             si += 1;
         }
@@ -258,6 +262,7 @@ pub(crate) fn order_track(
             n += 1;
             j += 1;
         }
+        si = j;
 
         if n == 0 {
             continue;
