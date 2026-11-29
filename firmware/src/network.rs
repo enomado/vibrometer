@@ -1,6 +1,4 @@
 /// WiFi подключение и TCP стриминг сэмплов на receiver.
-use core::sync::atomic::Ordering;
-
 use embassy_futures::yield_now;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{
@@ -17,31 +15,22 @@ use esp_radio::wifi::{
     WifiController,
 };
 use heapless::spsc::Consumer;
-use vibro_protocol::packing::pack_samples_ch0;
 use vibro_protocol::{
     Frame,
     HEADER_SIZE,
     KpEvent,
-    MAX_BATCH_SIZE,
     MAX_PACKED_BATCH_SIZE,
-    PackedPacket,
-    Sample,
-};
-use vibro_types::{
-    PacketSeq,
-    SampleRateHz,
 };
 
+use crate::capture_stream::{
+    CapturePackets,
+    CapturedSample,
+};
 use crate::command_rx::{
     CommandFrameError,
     CommandRx,
 };
-use crate::stream::{
-    CMD_QUEUE,
-    CURRENT_PGA,
-    CURRENT_SAMPLE_RATE,
-    RECONFIG_IN_PROGRESS,
-};
+use crate::stream::CMD_QUEUE;
 
 include!(concat!(env!("OUT_DIR"), "/constants.rs"));
 
@@ -69,42 +58,38 @@ pub async fn net_task(mut runner: Runner<'static, Interface>) {
     runner.run().await;
 }
 
-/// Забрать из очереди до MAX_BATCH_SIZE сэмплов (lock-free).
-fn drain_samples(rx: &mut Consumer<'static, Sample>, buf: &mut heapless::Vec<Sample, MAX_BATCH_SIZE>) {
-    while !buf.is_full() {
-        if let Some(s) = rx.dequeue() {
-            buf.push(s).unwrap();
-        } else {
-            break;
-        }
-    }
-}
-
 /// Забрать доступные команды перед отправкой следующей порции сэмплов.
 async fn recv_commands(socket: &mut TcpSocket<'_>, commands: &mut CommandRx) {
-    while let Some(frame) = commands
-        .try_recv_command(async |free| {
-            // В сокете может лежать только часть кадра. Читаем доступный
-            // кусок, чтобы стриминг продолжался и без остатка команды.
-            if !socket.can_recv() {
-                return 0;
-            }
-            socket
-                .read_with(|chunk| {
-                    let n = chunk.len().min(free.len());
-                    free[..n].copy_from_slice(&chunk[..n]);
-                    (n, n)
-                })
-                .await
-                .unwrap_or(0)
-        })
-        .await
-    {
+    // Единственный отправитель CMD_QUEUE. При занятом слоте команды ждут
+    // в CommandRx/сокете, пока сеть продолжает отправлять накопленные данные.
+    while !CMD_QUEUE.is_full() {
+        let Some(frame) = commands
+            .try_recv_command(async |free| {
+                // В сокете может лежать только часть кадра. Читаем доступный
+                // кусок, чтобы стриминг продолжался и без остатка команды.
+                if !socket.can_recv() {
+                    return 0;
+                }
+                socket
+                    .read_with(|chunk| {
+                        let n = chunk.len().min(free.len());
+                        free[..n].copy_from_slice(&chunk[..n]);
+                        (n, n)
+                    })
+                    .await
+                    .unwrap_or(0)
+            })
+            .await
+        else {
+            break;
+        };
         match frame {
             Ok(cmd) => {
                 println!("cmd recv: {:?}", cmd);
-                CMD_QUEUE.send(cmd).await;
-                // Даём задаче АЦП выполнить команду перед отправкой данных.
+                CMD_QUEUE
+                    .try_send(cmd)
+                    .expect("единственный отправитель CMD_QUEUE проверил свободный слот");
+                // Даём задаче АЦП начать команду даже при непрерывном потоке.
                 yield_now().await;
             }
             Err(CommandFrameError::InvalidLength(len)) => println!("cmd recv: invalid payload_len={}", len),
@@ -140,7 +125,7 @@ async fn send_frame(
 #[embassy_executor::task]
 pub async fn stream_loop(
     stack: Stack<'static>,
-    mut sample_rx: Consumer<'static, Sample>,
+    mut sample_rx: Consumer<'static, CapturedSample>,
     mut kp_rx: Consumer<'static, KpEvent>,
 ) {
     let mut rx_buffer = [0; 512];
@@ -151,7 +136,7 @@ pub async fn stream_loop(
     println!("net: link up");
 
     let remote = (SERVER_IP, SERVER_PORT);
-    let mut seq: u32 = 0;
+    let mut packets = CapturePackets::new();
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
         socket.set_timeout(Some(Duration::from_secs(30)));
@@ -169,6 +154,9 @@ pub async fn stream_loop(
         let mut packed_samples = [0; MAX_PACKED_BATCH_SIZE];
 
         'connected: loop {
+            if !socket.may_send() {
+                break 'connected;
+            }
             recv_commands(&mut socket, &mut commands).await;
 
             // Keyphasor-события — отправляем первыми (они привязаны ко времени).
@@ -180,45 +168,13 @@ pub async fn stream_loop(
                 }
             }
 
-            // ADC-сэмплы.
-            let mut samples = heapless::Vec::<Sample, MAX_BATCH_SIZE>::new();
-            drain_samples(&mut sample_rx, &mut samples);
-
-            // Пока reconfig — выбрасываем сэмплы: они накопились до take_peripherals
-            // и содержат данные со старым rate/PGA. ISR возобновится после give_back,
-            // флаг будет снят, и следующие сэмплы уже будут с новыми настройками.
-            //
-            // ВАЖНО: обязательно yield (.await) перед continue — иначе embassy не может
-            // переключиться на adc_command_task, и получается дедлок: stream_loop крутится
-            // без .await, не давая выполниться задаче reconfig, которая должна снять флаг.
-            if RECONFIG_IN_PROGRESS.load(Ordering::Acquire) {
-                Timer::after(Duration::from_millis(1)).await;
-                continue;
-            }
-
-            if samples.is_empty() {
+            let Some(packet) = packets.next_packet(|| sample_rx.dequeue(), &mut packed_samples) else {
                 Timer::after(Duration::from_millis(10)).await;
                 continue;
-            }
-
-            // Все части уже снятого батча относятся к одним настройкам АЦП.
-            let sample_rate = SampleRateHz(CURRENT_SAMPLE_RATE.load(Ordering::Relaxed));
-            let pga = CURRENT_PGA.load(Ordering::Relaxed);
-            let mut remaining = samples.as_slice();
-            while let Some((base_tick, packed, rest)) = pack_samples_ch0(remaining, &mut packed_samples) {
-                seq = seq.wrapping_add(1);
-                let frame = Frame::DataPacked(PackedPacket {
-                    seq: PacketSeq(seq),
-                    sample_rate,
-                    pga,
-                    base_tick,
-                    samples: packed,
-                });
-                if let Err(e) = send_frame(&mut socket, &frame, &mut body_buf).await {
-                    println!("tcp: write error {:?}", e);
-                    break 'connected;
-                }
-                remaining = rest;
+            };
+            if let Err(e) = send_frame(&mut socket, &Frame::DataPacked(packet), &mut body_buf).await {
+                println!("tcp: write error {:?}", e);
+                break 'connected;
             }
         }
 

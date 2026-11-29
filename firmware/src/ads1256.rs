@@ -1,71 +1,65 @@
+//! Драйвер ADS1256. Короткие SPI-транзакции блокирующие, ожидание DRDY
+//! при настройке отдаёт управление executor между проверками.
+
+use embassy_time::{
+    Duration,
+    Instant,
+    Timer,
+};
 use esp_hal::gpio::{
     Input,
     Output,
 };
+use esp_hal::spi::Error as SpiError;
 use esp_hal::spi::master::SpiDma;
-/// Драйвер ADS1256 (24-бит sigma-delta ADC, SPI).
-///
-/// SPI master работает через DMA, а `DRDY` захватывается GPIO interrupt.
-/// Последовательность команд остаётся blocking: write/read завершаются до
-/// возврата, поэтому тайминги CS и t6 остаются явными и локальными.
-///
-/// Протокол ADS1256:
-/// - Команды: WREG, RREG, RDATA, RDATAC, SYNC, WAKEUP, MUX select
-/// - DRDY пин: low когда данные готовы
-/// - После переключения MUX нужен SYNC + WAKEUP + ожидание DRDY
-use esp_hal::timer::systimer::SystemTimer;
-
-use crate::ads1256_settings::{
-    drate_from_sps,
-    encode_pga,
+use vibro_types::{
+    AdcCount,
+    SampleRateHz,
 };
 
-// Регистры ADS1256
-const REG_STATUS: u8 = 0x00;
-const REG_MUX: u8 = 0x01;
-const REG_ADCON: u8 = 0x02;
-const REG_DRATE: u8 = 0x03;
+use crate::ads1256_settings::{
+    Ads1256Settings,
+    ConfigurationIo,
+};
 
-// Команды
-const CMD_RREG: u8 = 0x10; // Read register:  0x10 | reg, 0x00
-const CMD_WREG: u8 = 0x50; // Write register: 0x50 | reg, 0x00, data
-pub(crate) const CMD_RDATA: u8 = 0x01; // Read data once
-const CMD_SDATAC: u8 = 0x0F; // Stop read data continuously
-const CMD_SYNC: u8 = 0xFC; // Sync
-const CMD_WAKEUP: u8 = 0x00; // Wakeup (also: 0xFF)
-const CMD_SELFCAL: u8 = 0xF0;
-const CMD_RESET: u8 = 0xFE;
+const CMD_RDATA: u8 = 0x01;
+const CMD_SDATAC: u8 = 0x0f;
+const CMD_RREG: u8 = 0x10;
+const CMD_WREG: u8 = 0x50;
+const CMD_SELFCAL: u8 = 0xf0;
+const CMD_RESET: u8 = 0xfe;
 
-// MUX: psel[7:4] | nsel[3:0]
-const MUX_DIFF_CH0: u8 = 0x01;
-const MUX_DIFF_CH1: u8 = 0x23;
+// АЦП может завершать предыдущую операцию на минимальной частоте 5 SPS.
+const READY_TIMEOUT: Duration = Duration::from_millis(800);
 
-const STATUS_DEFAULT: u8 = 0x00;
-const ADCON_DEFAULT: u8 = 0x00;
-const DRATE_DEFAULT: u8 = 0x92;
+#[derive(Debug)]
+pub enum Ads1256Error {
+    Spi(SpiError),
+    DrdyTimeout(&'static str),
+    RegisterMismatch {
+        reg:      u8,
+        expected: u8,
+        actual:   u8,
+        mask:     u8,
+    },
+}
 
-/// Декодировать 24-бит two's complement из 3 байт MSB-first.
-pub(crate) fn decode_i24(buf: &[u8; 3]) -> i32 {
-    let raw = ((buf[0] as u32) << 16) | ((buf[1] as u32) << 8) | (buf[2] as u32);
-    if raw & 0x800000 != 0 {
-        (raw | 0xFF000000) as i32
-    } else {
-        raw as i32
+impl From<SpiError> for Ads1256Error {
+    fn from(err: SpiError) -> Self {
+        Self::Spi(err)
     }
 }
 
-/// Задержка через busy-wait. Для коротких пауз (t6 и т.п.) внутри SPI транзакции,
-/// где async Timer неприемлем — нельзя отдавать executor между CS↓ и CS↑.
-pub(crate) fn delay_us(us: u32) {
+fn delay_us(us: u64) {
     let start = esp_hal::time::Instant::now();
-    let target = esp_hal::time::Duration::from_micros(us as u64);
+    let target = esp_hal::time::Duration::from_micros(us);
     while start.elapsed() < target {}
 }
 
 pub struct Ads1256<'a> {
-    spi:  SpiDma<'a, esp_hal::Blocking>,
-    cs:   Output<'a>,
-    drdy: Input<'a>,
+    spi:             SpiDma<'a, esp_hal::Blocking>,
+    cs:              Output<'a>,
+    pub(crate) drdy: Input<'a>,
 }
 
 impl<'a> Ads1256<'a> {
@@ -73,349 +67,139 @@ impl<'a> Ads1256<'a> {
         Self { spi, cs, drdy }
     }
 
-    /// Гарантировать command mode после передачи SPI из ISR.
-    /// ISR использует RDATA (single read), но если последний read не завершился
-    /// полностью (SPI FIFO residual) — чип может быть в data output state.
-    /// SDATAC безопасен: если уже в command mode — no-op.
-    pub fn ensure_command_mode(&mut self) {
-        self.cs_low();
-        // Если чип отдаёт данные — забираем 3 байта (24-бит conversion).
-        let mut dummy = [0u8; 3];
-        self.spi_read(&mut dummy);
-        // Затем SDATAC — переводит в command mode.
-        self.spi_write(&[CMD_SDATAC]);
-        self.cs_high();
-        delay_us(10);
-    }
-
-    /// Разобрать на составные части (для передачи в ISR после init).
-    pub fn into_parts(self) -> (SpiDma<'a, esp_hal::Blocking>, Output<'a>, Input<'a>) {
-        (self.spi, self.cs, self.drdy)
-    }
-
-    fn cs_low(&mut self) {
+    fn transaction<T>(
+        &mut self,
+        transact: impl FnOnce(&mut SpiDma<'a, esp_hal::Blocking>) -> Result<T, SpiError>,
+    ) -> Result<T, Ads1256Error> {
         self.cs.set_low();
-    }
-
-    fn cs_high(&mut self) {
+        let result = transact(&mut self.spi);
         self.cs.set_high();
+        Ok(result?)
     }
 
-    /// Blocking DMA write: функция возвращается только после завершения transfer.
-    fn spi_write(&mut self, data: &[u8]) {
-        self.spi.write(data).unwrap();
+    fn command(&mut self, cmd: u8) -> Result<(), Ads1256Error> {
+        self.transaction(|spi| spi.write(&[cmd]))
     }
 
-    /// Blocking DMA read: функция возвращается только после завершения transfer.
-    fn spi_read(&mut self, buf: &mut [u8]) {
-        self.spi.read(buf).unwrap();
-    }
-
-    fn send_command(&mut self, cmd: u8) {
-        self.cs_low();
-        self.spi_write(&[cmd]);
-        self.cs_high();
-    }
-
-    fn wait_drdy_low(&mut self, timeout_ms: u32, context: &str) -> Option<u64> {
-        let initial_state = if self.drdy.is_high() { "HIGH" } else { "LOW" };
-        esp_println::println!(
-            "ADS1256: wait_drdy_low({}) start, DRDY={}",
-            context,
-            initial_state
-        );
-        let start = esp_hal::time::Instant::now();
-        let timeout = esp_hal::time::Duration::from_millis(timeout_ms as u64);
+    async fn wait_drdy_low(&mut self, timeout: Duration, phase: &'static str) -> Result<(), Ads1256Error> {
+        let deadline = Instant::now() + timeout;
         while self.drdy.is_high() {
-            if start.elapsed() > timeout {
-                esp_println::println!("ADS1256: DRDY timeout during {}", context);
-                return None;
+            if Instant::now() >= deadline {
+                return Err(Ads1256Error::DrdyTimeout(phase));
             }
+            Timer::after_micros(50).await;
         }
-        let elapsed_us = start.elapsed().as_micros();
-        esp_println::println!("ADS1256: DRDY went LOW in {}µs ({})", elapsed_us, context);
-        Some(SystemTimer::unit_value(esp_hal::timer::systimer::Unit::Unit0))
+        Ok(())
     }
 
-    fn recover_from_drdy_timeout(&mut self) -> bool {
-        esp_println::println!("ADS1256: DRDY timeout (poll), resetting...");
-
-        self.send_command(CMD_RESET);
-        delay_us(5000);
-
-        if self.wait_drdy_low(200, "RESET").is_none() {
-            esp_println::println!("ADS1256: reset did not bring DRDY low");
-            return false;
-        }
-
-        // После RESET чип в RDATAC mode. Если DRDY уже low, забираем
-        // текущие 24 бита и только потом переводим в SDATAC.
-        self.cs_low();
-        let mut dummy = [0u8; 3];
-        self.spi_read(&mut dummy);
-        self.spi_write(&[CMD_SDATAC]);
-        self.cs_high();
+    pub async fn init(&mut self) -> Result<(), Ads1256Error> {
+        Timer::after_millis(5).await;
+        self.wait_drdy_low(READY_TIMEOUT, "power-up").await?;
+        self.command(CMD_RESET)?;
+        Timer::after_millis(5).await;
+        self.wait_drdy_low(READY_TIMEOUT, "RESET").await?;
+        // RESET включает RDATAC. Забираем готовые 24 бита перед SDATAC.
+        self.transaction(|spi| {
+            spi.read(&mut [0; 3])?;
+            spi.write(&[CMD_SDATAC])
+        })?;
         delay_us(10);
-
-        self.write_reg(REG_STATUS, STATUS_DEFAULT);
-        self.write_reg(REG_ADCON, ADCON_DEFAULT);
-        self.write_reg(REG_DRATE, DRATE_DEFAULT);
-        self.write_reg(REG_MUX, MUX_DIFF_CH0);
-
-        self.recalibrate_sync();
-        if self.wait_drdy_low(200, "SELFCAL after RESET").is_none() {
-            esp_println::println!("ADS1256: SELFCAL after reset did not complete");
-            return false;
-        }
-
-        esp_println::println!("ADS1256: reset done");
-        true
+        Ads1256Settings::STARTUP.apply(self).await
     }
 
-    /// Ждём DRDY ↓ (данные готовы). Polling — не зависит от async GPIO.
-    /// Используется только при init/reconfig когда ISR выключен.
-    /// Возвращает SystemTimer tick момента DRDY↓.
-    fn wait_drdy_poll(&mut self) -> Option<u64> {
-        if let Some(tick) = self.wait_drdy_low(200, "poll") {
-            return Some(tick);
-        }
-
-        if !self.recover_from_drdy_timeout() {
-            return None;
-        }
-
-        self.wait_drdy_low(200, "post-reset poll")
+    pub(crate) async fn configure(&mut self, settings: Ads1256Settings) -> Result<(), Ads1256Error> {
+        // После неудачной команды АЦП мог остаться занят калибровкой.
+        self.wait_drdy_low(READY_TIMEOUT, "before WREG").await?;
+        settings.apply(self).await
     }
 
-    fn recalibrate_sync(&mut self) {
-        self.send_command(CMD_SELFCAL);
+    pub(crate) fn read_data(&mut self) -> Result<AdcCount, Ads1256Error> {
+        let raw = self.transaction(|spi| {
+            spi.write(&[CMD_RDATA])?;
+            delay_us(7); // t6
+            let mut bytes = [0; 3];
+            spi.read(&mut bytes)?;
+            Ok(bytes)
+        })?;
+        let sign = (raw[0] as i8 >> 7) as u8;
+        Ok(AdcCount(i32::from_be_bytes([sign, raw[0], raw[1], raw[2]])))
     }
 
-    fn recalibrate(&mut self) -> bool {
-        esp_println::println!(
-            "ADS1256: SELFCAL start, DRDY={}",
-            if self.drdy.is_high() { "HIGH" } else { "LOW" }
-        );
-        self.recalibrate_sync();
-        if self.wait_drdy_poll().is_none() {
-            esp_println::println!("ADS1256: SELFCAL failed");
-            return false;
-        }
-        esp_println::println!("ADS1256: SELFCAL done");
-        true
-    }
-
-    /// Записать один регистр.
-    fn write_reg(&mut self, reg: u8, value: u8) {
-        self.cs_low();
-        self.spi_write(&[CMD_WREG | reg, 0x00, value]);
-        self.cs_high();
+    fn write_register(&mut self, reg: u8, value: u8) -> Result<(), Ads1256Error> {
+        self.transaction(|spi| spi.write(&[CMD_WREG | reg, 0, value]))?;
         delay_us(10);
+        Ok(())
     }
 
-    /// Прочитать один регистр.
-    fn read_reg(&mut self, reg: u8) -> u8 {
-        self.cs_low();
-        self.spi_write(&[CMD_RREG | reg, 0x00]);
-        delay_us(10); // t6 задержка перед чтением
-        let mut data = [0u8; 1];
-        self.spi_read(&mut data);
-        self.cs_high();
-        data[0]
+    fn read_register(&mut self, reg: u8) -> Result<u8, Ads1256Error> {
+        self.transaction(|spi| {
+            spi.write(&[CMD_RREG | reg, 0])?;
+            delay_us(10); // t6
+            let mut bytes = [0];
+            spi.read(&mut bytes)?;
+            Ok(bytes[0])
+        })
     }
+}
 
-    /// Записать регистр и проверить readback с ретраями.
-    ///
-    /// SPI MISO (DOUT ADS1256) подвержен шуму от WiFi EMI при 1920kHz
-    /// (максимальная частота SCLK для 7.68MHz CLKIN). MOSI чист (ESP32
-    /// strong driver), поэтому WREG почти всегда успешен — но RREG readback
-    /// может вернуть мусор. Повторяем readback до совпадения.
-    /// Каждые 4 попытки перезаписываем регистр на случай если WREG тоже
-    /// попал под помеху.
-    fn write_verify_reg(&mut self, reg: u8, value: u8) -> bool {
-        const MAX_ATTEMPTS: u8 = 12;
-        self.write_reg(reg, value);
-        for attempt in 0..MAX_ATTEMPTS {
-            let actual = self.read_reg(reg);
-            if actual == value {
-                if attempt > 0 {
-                    esp_println::println!("ADS1256: reg 0x{:02x} verify ok on attempt {}", reg, attempt + 1);
-                }
-                return true;
+impl ConfigurationIo for Ads1256<'_> {
+    type Error = Ads1256Error;
+
+    fn check_register(&mut self, reg: u8, value: u8, mask: u8, write: bool) -> Result<(), Self::Error> {
+        // Чтение MISO могло попасть под помеху Wi-Fi. После SELFCAL только
+        // повторяем RREG: новая запись потребовала бы ещё одной калибровки.
+        let mut attempt = 0;
+        loop {
+            if write && attempt % 4 == 0 {
+                self.write_register(reg, value)?;
             }
-            esp_println::println!(
-                "ADS1256: reg 0x{:02x} verify mismatch (wrote=0x{:02x} read=0x{:02x}), retry {}",
-                reg,
-                value,
-                actual,
-                attempt + 1
-            );
-            if attempt % 4 == 3 {
-                // перезапись регистра на случай если и WREG был повреждён
-                self.write_reg(reg, value);
+            let actual = self.read_register(reg)?;
+            if actual & mask == value {
+                return Ok(());
+            }
+            attempt += 1;
+            if attempt == 12 {
+                return Err(Ads1256Error::RegisterMismatch {
+                    reg,
+                    expected: value,
+                    actual,
+                    mask,
+                });
             }
             delay_us(50);
         }
-        esp_println::println!(
-            "ADS1256 ERROR: reg 0x{:02x} write failed after {} attempts",
-            reg,
-            MAX_ATTEMPTS
-        );
-        false
     }
 
-    /// Прочитать ключевые регистры для отладки.
-    pub fn debug_registers(&mut self) -> (u8, u8, u8, u8) {
-        let status = self.read_reg(REG_STATUS);
-        let mux = self.read_reg(REG_MUX);
-        let adcon = self.read_reg(REG_ADCON);
-        let drate = self.read_reg(REG_DRATE);
-        (status, mux, adcon, drate)
-    }
-
-    /// Инициализация: сброс, настройка регистров, автокалибровка.
-    /// Полностью blocking (polling DRDY) — не зависит от async GPIO.
-    pub fn init(&mut self) -> bool {
-        self.cs_high();
-        delay_us(5000);
-        if self.wait_drdy_poll().is_none() {
-            return false;
-        }
-
-        self.send_command(CMD_RESET);
-        delay_us(5000);
-        if self.wait_drdy_poll().is_none() {
-            return false;
-        }
-
-        // После RESET чип в RDATAC mode. При DRDY↓ он ожидает что мастер
-        // заберёт 24 бита данных. SDATAC во время data output игнорируется.
-        // Поэтому: сначала dummy read (забрать данные), потом SDATAC.
-        self.cs_low();
-        let mut dummy = [0u8; 3];
-        self.spi_read(&mut dummy);
-        self.spi_write(&[CMD_SDATAC]);
-        self.cs_high();
-        delay_us(10);
-
-        self.write_reg(REG_STATUS, STATUS_DEFAULT);
-        self.write_reg(REG_ADCON, ADCON_DEFAULT);
-        self.write_reg(REG_DRATE, DRATE_DEFAULT);
-        self.write_reg(REG_MUX, MUX_DIFF_CH0);
-
-        self.recalibrate()
-    }
-
-    /// Инициализация для одного дифференциального канала.
-    pub fn init_single_channel(&mut self, mux: u8) -> bool {
-        if !self.init() {
-            return false;
-        }
-        self.write_reg(REG_MUX, mux);
-        if !self.recalibrate() {
-            return false;
-        }
-        // Drain settling: 3 сэмпла переходного процесса sinc³ фильтра.
-        for _ in 0..3 {
-            if self.read_single_channel().is_none() {
-                return false;
+    async fn self_calibrate(&mut self, rate: SampleRateHz) -> Result<(), Self::Error> {
+        let rate = u64::from(rate.0);
+        // Таблица 21 в SBAS288K: до 613,8 мс при 5 SPS. Четыре периода
+        // с нижним пределом 20 мс покрывают все поддерживаемые частоты.
+        let timeout = Duration::from_millis(4000u64.div_ceil(rate).max(20));
+        self.wait_drdy_low(timeout, "before SELFCAL").await?;
+        self.command(CMD_SELFCAL)?;
+        // DRDY сначала поднимается при старте SELFCAL, затем падает, когда
+        // готов установившийся отсчёт. Старый LOW не подтверждает калибровку.
+        let start = esp_hal::time::Instant::now();
+        loop {
+            if self.drdy.is_high() {
+                // При обычном обновлении данных HIGH короче 3 мкс (t17).
+                delay_us(10);
+                if self.drdy.is_high() {
+                    break;
+                }
+            }
+            if start.elapsed().as_micros() >= 100 {
+                return Err(Ads1256Error::DrdyTimeout("SELFCAL start"));
             }
         }
-        true
+        self.wait_drdy_low(timeout, "SELFCAL completion").await
     }
 
-    /// Переключить MUX на канал и дождаться готовности.
-    fn select_channel(&mut self, mux: u8) {
-        self.write_reg(REG_MUX, mux);
-        self.send_command(CMD_SYNC);
-        delay_us(4);
-        self.send_command(CMD_WAKEUP);
-        let _ = self.wait_drdy_poll();
-    }
-
-    /// DRDY↓ → CS↓ → RDATA → t6 → read 3 bytes → CS↑.
-    /// Возвращает (value, tick). tick — момент DRDY↓.
-    pub fn read_single_channel(&mut self) -> Option<(i32, u64)> {
-        let tick = self.wait_drdy_poll()?;
-        self.cs_low();
-        self.spi_write(&[CMD_RDATA]);
-        delay_us(7); // t6
-        let mut buf = [0u8; 3];
-        self.spi_read(&mut buf);
-        self.cs_high();
-        Some((decode_i24(&buf), tick))
-    }
-
-    pub fn set_pga(&mut self, pga: u8) -> bool {
-        let Some(pga_bits) = encode_pga(pga) else {
-            return false;
-        };
-        esp_println::println!("ADS1256: set PGA={}", pga);
-        if !self.write_verify_reg(REG_ADCON, pga_bits) {
-            return false;
+    fn discard_pending(&mut self) -> Result<(), Self::Error> {
+        // При LOW накопленный результат уже не имеет тика фронта ISR.
+        if self.drdy.is_low() {
+            self.read_data()?;
         }
-        if !self.recalibrate() {
-            return false;
-        }
-        esp_println::println!("ADS1256: draining 3 samples after PGA change...");
-        for i in 0..3u8 {
-            esp_println::println!(
-                "ADS1256: drain sample {}/3, DRDY={}",
-                i + 1,
-                if self.drdy.is_high() { "HIGH" } else { "LOW" }
-            );
-            if self.read_single_channel().is_none() {
-                esp_println::println!("ADS1256: drain after PGA change failed at sample {}/3", i + 1);
-                return false;
-            }
-            esp_println::println!("ADS1256: drain sample {}/3 done", i + 1);
-        }
-        esp_println::println!("ADS1256: set_pga({}) done", pga);
-        true
-    }
-
-    pub fn set_data_rate(&mut self, sps: u16) -> bool {
-        let Some(drate) = drate_from_sps(sps) else {
-            esp_println::println!("ADS1256: unknown SPS {}", sps);
-            return false;
-        };
-        esp_println::println!("ADS1256: set sample rate={} SPS", sps);
-        if !self.write_verify_reg(REG_DRATE, drate) {
-            return false;
-        }
-        if !self.recalibrate() {
-            return false;
-        }
-        esp_println::println!("ADS1256: draining 3 samples...");
-        for _ in 0..3 {
-            if self.read_single_channel().is_none() {
-                esp_println::println!("ADS1256: drain after data rate change failed");
-                return false;
-            }
-        }
-        esp_println::println!("ADS1256: set_data_rate done");
-        true
-    }
-
-    /// Прочитать оба дифференциальных канала (с переключением MUX).
-    pub fn read_both_channels(&mut self) -> (i32, i32) {
-        self.select_channel(MUX_DIFF_CH0);
-        let ch0 = self.read_data();
-
-        self.select_channel(MUX_DIFF_CH1);
-        let ch1 = self.read_data();
-
-        (ch0, ch1)
-    }
-
-    /// Прочитать 24-бит результат (RDATA, для read_both_channels).
-    fn read_data(&mut self) -> i32 {
-        self.cs_low();
-        self.spi_write(&[CMD_RDATA]);
-        delay_us(7);
-        let mut buf = [0u8; 3];
-        self.spi_read(&mut buf);
-        self.cs_high();
-        decode_i24(&buf)
+        Ok(())
     }
 }

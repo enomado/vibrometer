@@ -1,9 +1,4 @@
-use core::sync::atomic::{
-    AtomicBool,
-    AtomicU8,
-    AtomicU16,
-    Ordering,
-};
+use core::sync::atomic::Ordering;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -22,23 +17,25 @@ use static_cell::StaticCell;
 use vibro_protocol::{
     Command,
     KpEvent,
-    Sample,
 };
 use vibro_types::{
     AdcCount,
     SampleRateHz,
 };
 
-/// Задачи сбора данных:
-/// - ISR (isr_capture): DRDY↓ и keyphasor edges → Priority2 ISR → Sample/KpEvent в SPSC.
-///   Keyphasor tick захватывается прямо в ISR — точность на уровне ISR entry latency (~µs).
-/// - adc_command_task: обработка команд (SetPga, SetDataRate) — забирает периферию из ISR.
-use crate::ads1256::Ads1256;
-use crate::ads1256_settings::Reconfiguration;
+use crate::ads1256_settings::{
+    Ads1256Settings,
+    Reconfiguration,
+};
+use crate::capture_stream::{
+    CaptureConfig,
+    CaptureState,
+    CapturedSample,
+};
 
 /// Размер lock-free SPSC очереди сэмплов.
 /// 4096 сэмплов ≈ 546 мс при 7500 SPS, 2 сек при 2000 SPS.
-/// Большой буфер — WiFi/TCP stalls не теряют данные (~48KB RAM).
+/// Буфер выдерживает краткие задержки Wi-Fi/TCP (~96 КиБ RAM).
 pub const SAMPLE_QUE_SIZE: usize = 4096;
 
 /// Размер SPSC очереди keyphasor-событий.
@@ -46,32 +43,21 @@ pub const SAMPLE_QUE_SIZE: usize = 4096;
 /// 32 слота — запас на ~160 мс при максимальных оборотах.
 pub const KP_QUE_SIZE: usize = 32;
 
-/// Lock-free SPSC очередь: adc_loop (producer) → stream_loop (consumer).
-static SAMPLE_QUE: StaticCell<Queue<Sample, SAMPLE_QUE_SIZE>> = StaticCell::new();
+/// Lock-free SPSC очередь: DRDY ISR → stream_loop.
+static SAMPLE_QUE: StaticCell<Queue<CapturedSample, SAMPLE_QUE_SIZE>> = StaticCell::new();
 
-/// Lock-free SPSC очередь: keyphasor_task (producer) → stream_loop (consumer).
+/// Lock-free SPSC очередь: keyphasor ISR → stream_loop.
 static KP_QUE: StaticCell<Queue<KpEvent, KP_QUE_SIZE>> = StaticCell::new();
 
-/// FIFO команд от network → adc_command_task. При заполнении отправитель ждёт
-/// освобождения места, чтобы каждая команда дошла до АЦП в порядке приёма.
+/// FIFO от network к adc_command_task. При заполнении следующие команды
+/// остаются в TCP-буфере до освобождения слота.
 pub(crate) static CMD_QUEUE: Channel<CriticalSectionRawMutex, Command, 1> = Channel::new();
-pub static CURRENT_SAMPLE_RATE: AtomicU16 = AtomicU16::new(2000);
-pub static CURRENT_PGA: AtomicU8 = AtomicU8::new(1);
-
-/// Флаг: reconfig в процессе. Пока true — stream_loop выбрасывает сэмплы из SPSC
-/// не отправляя их: они могли накопиться со старым rate/PGA до take_peripherals.
-/// Устанавливается перед take_peripherals, сбрасывается после give_back.
-pub static RECONFIG_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-
-/// Текущий уровень keyphasor GPIO. Обновляется keyphasor_task,
-/// читается adc_loop для KEYPHASOR_LEVEL_FLAG (отладка).
-pub static KP_LEVEL: AtomicBool = AtomicBool::new(false);
 
 /// Инициализировать SPSC очереди и вернуть (sample_producer, sample_consumer, kp_producer, kp_consumer).
 /// Вызывать один раз из main перед spawn задач.
 pub fn init_queues() -> (
-    Producer<'static, Sample>,
-    Consumer<'static, Sample>,
+    Producer<'static, CapturedSample>,
+    Consumer<'static, CapturedSample>,
     Producer<'static, KpEvent>,
     Consumer<'static, KpEvent>,
 ) {
@@ -86,18 +72,19 @@ pub fn init_queues() -> (
 ///
 /// Моделирует:
 ///   ch0 = A1 * sin(2π * f_rot * t + φ0)    — 1x (дисбаланс), датчик X
-///   ch1 = A1 * sin(2π * f_rot * t + φ1)    — 1x (дисбаланс), датчик Y (сдвиг 90°)
 ///
 /// Параметры:
 ///   f_rot = 50 Гц (3000 RPM) — частота вращения
 ///   fs = 2000 Гц — частота дискретизации
 ///   A1 = 1_000_000 LSB (~12% от 24-бит диапазона) — амплитуда 1x
-///   φ0 = 0, φ1 = π/2 — X/Y пара для восстановления вибровектора без keyphasor
 ///   Keyphasor каждые fs/f_rot = 40 сэмплов (1 раз за оборот).
 ///
 /// ADS1256 24-бит: диапазон ±8_388_607. Типичный сигнал виброметра — тысячи LSB.
 #[embassy_executor::task]
-pub async fn adc_loop_stub(mut sample_tx: Producer<'static, Sample>, mut kp_tx: Producer<'static, KpEvent>) {
+pub async fn adc_loop_stub(
+    mut sample_tx: Producer<'static, CapturedSample>,
+    mut kp_tx: Producer<'static, KpEvent>,
+) {
     // Период одного сэмпла: 500 мкс = 2 кГц
     const PERIOD_US: u64 = 500;
 
@@ -107,8 +94,10 @@ pub async fn adc_loop_stub(mut sample_tx: Producer<'static, Sample>, mut kp_tx: 
     const FS_HZ: f32 = 2000.0;
     // Амплитуда 1x: ~12% от 24-бит диапазона
     const AMP_1X: f32 = 1_000_000.0;
-    // Фазовый сдвиг между каналами: 90° = π/2
-    const PHASE_XY: f32 = core::f32::consts::FRAC_PI_2;
+    const CONFIG: CaptureConfig = CaptureConfig::new(Ads1256Settings {
+        rate: SampleRateHz(FS_HZ as u16),
+        pga:  1,
+    });
 
     // Угловой шаг за один сэмпл: 2π * f_rot / fs
     const OMEGA_STEP: f32 = 2.0 * core::f32::consts::PI * F_ROT_HZ / FS_HZ;
@@ -122,10 +111,7 @@ pub async fn adc_loop_stub(mut sample_tx: Producer<'static, Sample>, mut kp_tx: 
     loop {
         let _ = CMD_QUEUE.try_receive();
 
-        CURRENT_SAMPLE_RATE.store(FS_HZ as u16, Ordering::Relaxed);
-
         let ch0 = (AMP_1X * sinf(angle)) as i32;
-        let ch1 = (AMP_1X * sinf(angle + PHASE_XY)) as i32;
 
         // Keyphasor-событие — отдельный фрейм с точным timestamp.
         if count % KP_PERIOD == 0 {
@@ -134,13 +120,7 @@ pub async fn adc_loop_stub(mut sample_tx: Producer<'static, Sample>, mut kp_tx: 
         }
 
         let tick = SystemTimer::unit_value(esp_hal::timer::systimer::Unit::Unit0);
-        let sample = Sample {
-            ch0: AdcCount(ch0),
-            ch1: AdcCount(ch1),
-            flags: 0,
-            tick,
-        };
-        let _ = sample_tx.enqueue(sample);
+        let _ = sample_tx.enqueue(CONFIG.sample(tick, AdcCount(ch0), 0));
 
         angle += OMEGA_STEP;
         if angle >= 2.0 * core::f32::consts::PI {
@@ -180,58 +160,24 @@ pub async fn isr_stats_task() {
 /// Сам захват семплов — в ISR (isr_capture), эта задача только для reconfig.
 #[embassy_executor::task]
 pub async fn adc_command_task() {
+    let mut configs = CaptureState::new(CaptureConfig::STARTUP);
     loop {
         let cmd = CMD_QUEUE.receive().await;
-        match Reconfiguration::for_command(
-            cmd,
-            CURRENT_PGA.load(Ordering::Relaxed),
-            SampleRateHz(CURRENT_SAMPLE_RATE.load(Ordering::Relaxed)),
-        ) {
+        let requested = match configs.plan(cmd) {
             Reconfiguration::Unsupported => {
                 esp_println::println!("ADS1256: unsupported command {:?}", cmd);
                 continue;
             }
             Reconfiguration::Unchanged => continue,
-            Reconfiguration::Apply => {}
+            Reconfiguration::Apply(settings) => settings,
+        };
+
+        let mut capture = crate::isr_capture::take_adc();
+        let verified = capture.adc.configure(requested).await;
+        let config = configs.complete(requested, verified);
+        if let Err(err) = &config {
+            esp_println::println!("ADS1256: capture paused after {:?}: {:?}", cmd, err);
         }
-        esp_println::println!("adc_command_task: got cmd {:?}, taking peripherals...", cmd);
-
-        // Сигнализируем stream_loop: начинаем reconfig, старые сэмплы из очереди — мусор.
-        RECONFIG_IN_PROGRESS.store(true, Ordering::Release);
-
-        // Забираем периферию — ISR приостановлен.
-        let (spi, cs, drdy, tx, kp_pin, kp_producer) = crate::isr_capture::take_peripherals();
-        esp_println::println!("adc_command_task: peripherals taken");
-        let mut adc = Ads1256::new(spi, cs, drdy);
-        // Гарантируем command mode: ISR мог оставить SPI/чип в неопределённом состоянии.
-        adc.ensure_command_mode();
-
-        match cmd {
-            Command::SetPga(v) => {
-                if adc.set_pga(v) {
-                    CURRENT_PGA.store(v, Ordering::Relaxed);
-                } else {
-                    esp_println::println!("ADS1256: set PGA failed");
-                }
-            }
-            Command::SetDataRate(rate) => {
-                if adc.set_data_rate(rate.0) {
-                    CURRENT_SAMPLE_RATE.store(rate.0, Ordering::Relaxed);
-                } else {
-                    esp_println::println!("ADS1256: set sample rate failed");
-                }
-            }
-        }
-
-        // Возвращаем периферию в ISR — захват возобновляется.
-        esp_println::println!("adc_command_task: returning peripherals...");
-        let (spi, cs, drdy) = adc.into_parts();
-        crate::isr_capture::give_back(spi, cs, drdy, tx, kp_pin, kp_producer);
-        esp_println::println!("adc_command_task: give_back done");
-
-        // Reconfig завершён — ISR уже пишет свежие сэмплы с новыми настройками.
-        // Сбрасываем флаг: stream_loop перестаёт выбрасывать сэмплы.
-        RECONFIG_IN_PROGRESS.store(false, Ordering::Release);
-        esp_println::println!("adc_command_task: reconfig complete");
+        crate::isr_capture::give_back(capture, config.ok());
     }
 }

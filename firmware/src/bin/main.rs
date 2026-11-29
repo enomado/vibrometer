@@ -55,8 +55,6 @@ use vibrometer_fw::network::{
     stream_loop,
 };
 use vibrometer_fw::stream::{
-    CURRENT_PGA,
-    CURRENT_SAMPLE_RATE,
     adc_command_task,
     init_queues,
     isr_stats_task,
@@ -154,30 +152,15 @@ async fn main(spawner: Spawner) -> ! {
         "ADS1256 pins: IO4=SCLK IO6=DIN IO5=DOUT IO7=CS IO10=DRDY PDWN=3V3 | keyphasor: IO1=TCRT5000 D0"
     );
 
-    // Init ADS1256 (async — нужен wait_drdy для калибровки).
     let mut adc = Ads1256::new(spi, cs, drdy);
-    CURRENT_SAMPLE_RATE.store(500, core::sync::atomic::Ordering::Relaxed);
-    CURRENT_PGA.store(1, core::sync::atomic::Ordering::Relaxed);
     esp_println::println!("ADS1256: init diff AIN0-AIN1...");
-    if !adc.init_single_channel(0x01) {
-        panic!("ADS1256 init failed");
-    }
-
-    let (status, mux, adcon, drate) = adc.debug_registers();
-    esp_println::println!(
-        "ADS1256: init ok STATUS=0x{:02x} MUX=0x{:02x} ADCON=0x{:02x} DRATE=0x{:02x}",
-        status,
-        mux,
-        adcon,
-        drate
-    );
+    adc.init().await.expect("ADS1256 init failed");
 
     // Передать периферию в ISR — захват по DRDY↓ interrupt.
-    let (spi, cs, drdy) = adc.into_parts();
     let (sample_tx, sample_rx, kp_tx, kp_rx) = init_queues();
 
     let mut io = Io::new(peripherals.IO_MUX);
-    isr_capture::start(spi, cs, drdy, sample_tx, keyphasor, kp_tx, &mut io);
+    isr_capture::start(adc, sample_tx, keyphasor, kp_tx, &mut io);
     esp_println::println!("ADS1256: ISR capture started");
 
     // --- Запуск задач ---
