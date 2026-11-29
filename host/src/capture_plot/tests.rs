@@ -1159,6 +1159,62 @@ fn capture_plot_jumps_to_frame_gap() {
 }
 
 #[test]
+fn capture_plot_jumps_to_unconfirmed_edge() {
+    let mut rec = recording_with_gain_change();
+    let from = BASE + 3 * REV;
+    let to = END - 4 * REV;
+    rec.capture.as_mut().unwrap().journal_coverage = Some(from..to);
+    let selection = window_between(BASE + 4 * REV, BASE + 10 * REV);
+    rec.selection = Some(selection.clone());
+    let rec = parquet_round_trip(&rec);
+    let window = window_between(BOUNDARY + REV, BOUNDARY + 7 * REV);
+    let duration = seconds(END, BASE);
+    let viewport = window.t_to - window.t_from;
+    let prefix = "Покрытие журнала не подтверждено · тики";
+    let labels = [
+        format!("{prefix} [{BASE}, {from})"),
+        format!("{prefix} [{to}, {})", END + 1),
+    ];
+
+    for (index, (t_from, t_to)) in [(0.0, seconds(from, BASE)), (seconds(to, BASE), duration)]
+        .into_iter()
+        .enumerate()
+    {
+        let (app, output) =
+            render_with_chart(rec.clone(), false, &[SUMMARY_TITLE, &labels[index]], |chart| {
+                chart.open_run(
+                    crate::strip::RunPreview {
+                        window:  window.clone(),
+                        channel: Channel::Ch1,
+                    },
+                    duration,
+                );
+            });
+        for label in &labels {
+            assert_shown(&output, label);
+        }
+        assert_shown(&output, "Захват");
+        assert_eq!(app.chart.locked_cursor_t, Some(t_from.midpoint(t_to)));
+        let mut markers = graph_lines(&output, WARNING_COLOR);
+        let (rect, [left, right]) = markers.next().expect("виден выбранный край журнала");
+        assert!(markers.next().is_none());
+        let view_start = if index == 0 { 0.0 } else { duration - viewport };
+        let x = |t| rect.left() + rect.width() * ((t - view_start) / viewport) as f32;
+        assert!((left.x - x(t_from) + 1.5).abs() < 1.0);
+        assert!((right.x - x(t_to) - 1.5).abs() < 1.0);
+
+        assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.channel, Channel::Ch1);
+        assert_eq!(estimate.window, window);
+        if let Err(error) = &estimate.result {
+            panic!("оценка 1× недоступна: {error}");
+        }
+    }
+}
+
+#[test]
 fn capture_plot_jumps_to_sample_gap_without_changing_run_window() {
     let mut rec = recording_with_gain_change();
     let selection = window_between(BASE + 2 * REV, BASE + 4 * REV);

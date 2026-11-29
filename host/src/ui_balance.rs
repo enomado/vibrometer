@@ -888,10 +888,13 @@ fn write_run_iq_intervals(
     run: &RunMeasurement,
 ) {
     let intervals = RunIqIntervals::from_measurement(run);
+    writeln!(text, "{label} · {}", source.source_label(channel)).unwrap();
+    if let Some(warning) = run.saturation_warning() {
+        writeln!(text, "  {warning}").unwrap();
+    }
     writeln!(
         text,
-        "{label} · {}\n  {}\n  Обороты · {}\n  {intervals}",
-        source.source_label(channel),
+        "  {}\n  Обороты · {}\n  {intervals}",
         run.capture_report(),
         run.speed_report(),
     )
@@ -3001,7 +3004,7 @@ mod tests {
     }
 
     #[test]
-    fn one_plane_history_warns_about_saturation_in_the_saved_window_and_channel() {
+    fn copied_run_saturation_follows_selected_one_plane_control() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let clean = Selection {
@@ -3071,18 +3074,36 @@ mod tests {
         ui.click("Контрольный пуск 1", 0);
         check(&ui.frame(Vec::new()));
         ui.scroll("Контрольный пуск 1", 400.0);
-        assert_copied_lines(
-            &ui.copy_balance_result(),
-            &["Контрольный пуск · 012.parquet · 0.300–0.500 с · ch1"],
-        );
+        let copied = ui.copy_balance_result();
+        assert_copied_lines(&copied, &["Контрольный пуск · 012.parquet · 0.300–0.500 с · ch1"]);
+        assert_copied_run_saturation(&copied, &[]);
         ui.scroll_down("Рассчитать");
         ui.click("Контрольный пуск 2", 0);
         check(&ui.frame(Vec::new()));
         ui.scroll("Контрольный пуск 2", 400.0);
-        assert_copied_lines(
+        assert_copied_run_saturation(
             &ui.copy_balance_result(),
-            &["Контрольный пуск · 013.parquet · 0.350–0.550 с · ch1"],
+            &[("Контрольный пуск · 013.parquet · 0.350–0.550 с · ch1", 3)],
         );
+    }
+
+    fn assert_copied_run_saturation(copied: &str, expected: &[(&str, u32)]) {
+        let lines: Vec<_> = copied.lines().collect();
+        let actual: Vec<_> = lines
+            .windows(2)
+            .filter(|pair| pair[1].contains("Насыщение ADS1256"))
+            .map(|pair| (pair[0], pair[1].to_owned()))
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&(source, count)| {
+                (
+                    source,
+                    format!("  Насыщение ADS1256 · число предельных отсчётов {count}"),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     fn history_saturation_warnings(output: &egui::FullOutput) -> Vec<&str> {
@@ -6003,7 +6024,7 @@ mod tests {
     }
 
     #[test]
-    fn two_plane_history_warns_about_saturation_on_the_measured_support() {
+    fn copied_run_saturation_marks_only_the_affected_support() {
         for moved_sensor in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let dir = dir.path();
@@ -6053,6 +6074,24 @@ mod tests {
                 "Опора 2 · 036.parquet · 0.300–0.560 с · ch1 · Насыщение ADS1256 · число предельных отсчётов 2"
             };
             assert_eq!(history_saturation_warnings(&output), [expected]);
+            ui.scroll("Контрольный пуск 1", 400.0);
+            let saturated = if moved_sensor {
+                (
+                    "Контрольный пуск · опора 2 · 037.parquet · 0.340–0.560 с · ch0",
+                    3,
+                )
+            } else {
+                (
+                    "Контрольный пуск · опора 2 · 036.parquet · 0.300–0.560 с · ch1",
+                    2,
+                )
+            };
+            let copied = ui.copy_balance_result();
+            assert_copied_run_saturation(&copied, &[saturated]);
+            assert_copied_lines(
+                &copied,
+                &["Контрольный пуск · опора 1 · 036.parquet · 0.300–0.560 с · ch0"],
+            );
         }
     }
 

@@ -217,6 +217,17 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
+            let mut edge = None;
+            for ticks in summary.unconfirmed_journal_edges() {
+                let mark = CaptureMark::unconfirmed_journal_edge(ticks, &recording_ticks);
+                if ui
+                    .link(mark.label)
+                    .on_hover_text("Показать неподтверждённый край на графике")
+                    .clicked()
+                {
+                    edge = Some(mark.from..mark.to);
+                }
+            }
             let selection = match summary.verified_ranges() {
                 Ok(ranges) => {
                     ui.label(ranges.duration_label());
@@ -301,7 +312,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                 let frame_gap = show_frame_gaps(ui, summary.frame_gaps(), recording_ticks);
                 let journal_event = show_journal_timeline(ui, &summary);
                 let sample_gap = show_sample_gaps(ui, &summary);
-                frame_gap.or(journal_event).or(sample_gap)
+                edge.or(frame_gap).or(journal_event).or(sample_gap)
             };
             interval
                 .map(Action::ShowCaptureInterval)

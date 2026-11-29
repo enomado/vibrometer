@@ -39,6 +39,21 @@ pub(crate) struct CaptureMark {
     pub is_warning: bool,
 }
 
+impl CaptureMark {
+    fn unconfirmed_journal_edge(ticks: Range<u64>, recording: &RangeInclusive<u64>) -> Self {
+        let times = capture_mark_times(&ticks, recording).expect("край журнала входит в запись");
+        Self {
+            from:       times.start,
+            to:         times.end,
+            label:      format!(
+                "Покрытие журнала не подтверждено · тики [{}, {})",
+                ticks.start, ticks.end
+            ),
+            is_warning: true,
+        }
+    }
+}
+
 pub(crate) struct PlotSpan<'a> {
     pub samples: &'a [Sample],
     pub pga: u8,
@@ -110,15 +125,8 @@ impl<'a> CapturePlot<'a> {
         let analysis_bounds = if saved_recording {
             let confirmed = journal_bounds(capture, &bounds);
             for ticks in unconfirmed_journal_edges(&bounds, &confirmed) {
-                plot.marks.push(CaptureMark {
-                    from:       seconds(ticks.start, start),
-                    to:         seconds(ticks.end.min(end), start),
-                    label:      format!(
-                        "Покрытие журнала не подтверждено · тики [{}, {})",
-                        ticks.start, ticks.end
-                    ),
-                    is_warning: true,
-                });
+                plot.marks
+                    .push(CaptureMark::unconfirmed_journal_edge(ticks, &recording_ticks));
             }
             confirmed
         } else {
