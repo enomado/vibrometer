@@ -1243,7 +1243,7 @@ impl eframe::App for VibroApp {
             if let Some(action) = capture_action {
                 match action {
                     capture_plot::summary::Action::SelectWindow(window) => self.select_steady_window(window),
-                    capture_plot::summary::Action::ShowJournalEvent(times) => {
+                    capture_plot::summary::Action::ShowCaptureEvent(times) => {
                         self.chart.show_capture_event(times)
                     }
                 }

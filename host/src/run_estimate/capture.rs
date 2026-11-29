@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::{
     Range,
@@ -348,6 +349,41 @@ pub fn sample_chunks(samples: &[Sample], rate: SampleRateHz) -> impl Iterator<It
     samples.chunk_by(move |a, b| max_step.is_none_or(|step| (b.tick - a.tick) as f64 <= step))
 }
 
+/// Разбивка одного периода для сводки и графика. Соседние тики разрыва
+/// идут вместе с участком после него. Пропуски кадров отмечаются отдельно.
+pub fn sample_chunks_with_gaps<'a>(
+    samples: &'a [Sample],
+    rate: SampleRateHz,
+    frame_resumes: &HashSet<u64>,
+) -> impl Iterator<Item = (Option<RangeInclusive<u64>>, &'a [Sample])> {
+    samples
+        .chunk_by(move |_, next| !frame_resumes.contains(&next.tick))
+        .flat_map(move |samples| {
+            let mut previous_tick = None;
+            sample_chunks(samples, rate).map(move |chunk| {
+                let gap = previous_tick.map(|tick| tick..=chunk[0].tick);
+                previous_tick = Some(chunk.last().unwrap().tick);
+                (gap, chunk)
+            })
+        })
+}
+
+pub(crate) fn check_sample_order(samples: &[Sample]) -> Result<(), CaptureIssue> {
+    if let Some(pair) = samples.windows(2).find(|w| w[0].tick >= w[1].tick) {
+        return Err(CaptureIssue::UnorderedSamples {
+            previous_tick: pair[0].tick,
+            next_tick:     pair[1].tick,
+        });
+    }
+    Ok(())
+}
+
+pub fn samples_in_ticks<'a>(samples: &'a [Sample], ticks: &Range<u64>) -> &'a [Sample] {
+    let start = samples.partition_point(|sample| sample.tick < ticks.start);
+    let end = samples.partition_point(|sample| sample.tick < ticks.end);
+    &samples[start..end]
+}
+
 pub(super) struct CaptureSegment<'a> {
     pub samples: &'a [Sample],
     pub pga:     u8,
@@ -382,12 +418,7 @@ pub(super) fn verified_segments<'a>(
     else {
         return Ok(Vec::new());
     };
-    if let Some(pair) = samples.windows(2).find(|w| w[0].tick >= w[1].tick) {
-        return Err(CaptureIssue::UnorderedSamples {
-            previous_tick: pair[0].tick,
-            next_tick:     pair[1].tick,
-        });
-    }
+    check_sample_order(samples)?;
     let search_end = if capture.ended_by_disconnect {
         last.tick
     } else {
@@ -409,9 +440,7 @@ pub(super) fn verified_segments<'a>(
         {
             let from = span.start.max(bounds.start);
             let to = span.end.min(bounds.end);
-            let start = samples.partition_point(|sample| sample.tick < from);
-            let end = samples.partition_point(|sample| sample.tick < to);
-            for samples in sample_chunks(&samples[start..end], period.sample_rate) {
+            for samples in sample_chunks(samples_in_ticks(samples, &(from..to)), period.sample_rate) {
                 segments.push(CaptureSegment {
                     samples,
                     pga: period.pga,
@@ -498,6 +527,10 @@ fn frame_gaps(capture: &RecordingCapture) -> impl Iterator<Item = &ReceivedFrame
         .iter()
         .flatten()
         .filter(|gap| gap.before_tick < gap.after_tick)
+}
+
+pub fn frame_gap_resumes(capture: &RecordingCapture) -> HashSet<u64> {
+    frame_gaps(capture).map(|gap| gap.after_tick).collect()
 }
 
 /// Границы непрерывного захвата по журналу прошивки и счётчику кадров приёмника.

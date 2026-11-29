@@ -6,6 +6,7 @@ use vibro_receiver::capture_summary::{
     FrameGaps,
     LOSS_BOUNDARY_NOTE,
     LossCount,
+    SAMPLE_GAPS_TITLE,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
@@ -19,7 +20,7 @@ use crate::ViewData;
 
 pub(crate) enum Action {
     SelectWindow(Selection),
-    ShowJournalEvent(Range<f64>),
+    ShowCaptureEvent(Range<f64>),
 }
 
 fn show_losses(ui: &mut egui::Ui, losses: &[LossCount]) {
@@ -62,6 +63,46 @@ fn show_journal_timeline(
                             let from = seconds(entry.ticks.start, start_tick);
                             let to = seconds(entry.ticks.end, start_tick);
                             show = Some(from..to);
+                        }
+                    }
+                    show
+                })
+                .inner
+        })
+        .body_returned
+        .flatten()
+}
+
+fn show_sample_gaps(ui: &mut egui::Ui, summary: &CaptureSummary<'_>) -> Option<Range<f64>> {
+    let rows = match summary.sample_gaps() {
+        Ok(rows) => rows,
+        Err(issue) => {
+            ui.label(format!("{SAMPLE_GAPS_TITLE} · неизвестны · {issue}"));
+            return None;
+        }
+    };
+    let title = format!("{SAMPLE_GAPS_TITLE} · {}", rows.len());
+    if rows.is_empty() {
+        ui.label(title);
+        return None;
+    }
+    egui::CollapsingHeader::new(title)
+        .id_salt("capture_sample_gaps")
+        .show(ui, |ui| {
+            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::both()
+                .id_salt("capture_sample_gap_rows")
+                .max_height(180.0)
+                .show_rows(ui, row_height, rows.len(), |ui, visible| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let mut show = None;
+                    for row in &rows[visible] {
+                        if ui
+                            .link(row.to_string())
+                            .on_hover_text("Показать разрыв на графике")
+                            .clicked()
+                        {
+                            show = Some(row.times.clone());
                         }
                     }
                     show
@@ -179,8 +220,10 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
             });
             if !view.samples.is_empty() {
                 show_frame_gaps(ui, summary.frame_gaps());
-                if let Some(times) = show_journal_timeline(ui, &summary, view.start_tick()) {
-                    return Some(Action::ShowJournalEvent(times));
+                let journal_event = show_journal_timeline(ui, &summary, view.start_tick());
+                let sample_gap = show_sample_gaps(ui, &summary);
+                if let Some(times) = journal_event.or(sample_gap) {
+                    return Some(Action::ShowCaptureEvent(times));
                 }
             }
             selection.map(Action::SelectWindow)

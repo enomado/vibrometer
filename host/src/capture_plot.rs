@@ -18,9 +18,11 @@ use vibro_receiver::recording_file::SYSTIMER_HZ;
 use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
     capture_cuts,
+    frame_gap_resumes,
     journal_spans,
     period_spans,
-    sample_chunks,
+    sample_chunks_with_gaps,
+    samples_in_ticks,
 };
 use vibro_types::SampleRateHz;
 
@@ -95,6 +97,7 @@ impl<'a> CapturePlot<'a> {
                 view.sample_rate,
                 view.pga,
                 &[start..end.saturating_add(1)],
+                &HashSet::new(),
             );
             return plot;
         };
@@ -122,13 +125,10 @@ impl<'a> CapturePlot<'a> {
             bounds
         };
         let spans = journal_spans(&cuts, analysis_bounds);
-        let mut frame_resumes = HashSet::new();
+        let frame_resumes = frame_gap_resumes(capture);
         for cut in cuts {
             let ticks = match &cut.issue {
-                CaptureIssue::FrameGap(gap) => {
-                    frame_resumes.insert(gap.after_tick);
-                    gap.before_tick..gap.after_tick
-                }
+                CaptureIssue::FrameGap(gap) => gap.before_tick..gap.after_tick,
                 _ => cut.ticks,
             };
             let Some(times) = capture_mark_times(&ticks, &recording_ticks) else {
@@ -149,7 +149,7 @@ impl<'a> CapturePlot<'a> {
             });
         }
         for (period, ticks) in period_spans(&capture.periods) {
-            let samples = samples_in(&view.samples, &ticks);
+            let samples = samples_in_ticks(&view.samples, &ticks);
             if *period.ticks.start() > start && *period.ticks.start() <= end {
                 let t = seconds(*period.ticks.start(), start);
                 plot.marks.push(CaptureMark {
@@ -161,9 +161,14 @@ impl<'a> CapturePlot<'a> {
             }
             // Осциллограмма видна и за пределами покрытия журнала. Её там
             // тоже нужно разрезать, а пропуск кадров уже отмечен на шкале.
-            for chunk in samples.chunk_by(|_, next| !frame_resumes.contains(&next.tick)) {
-                plot.add_period(chunk, start, period.sample_rate, period.pga, &spans);
-            }
+            plot.add_period(
+                samples,
+                start,
+                period.sample_rate,
+                period.pga,
+                &spans,
+                &frame_resumes,
+            );
         }
         if capture.ended_by_disconnect {
             let t = seconds(end, start);
@@ -187,25 +192,24 @@ impl<'a> CapturePlot<'a> {
         rate: SampleRateHz,
         pga: u8,
         spans: &[Range<u64>],
+        frame_resumes: &HashSet<u64>,
     ) {
-        let mut previous_tick = None;
-        for chunk in sample_chunks(samples, rate) {
+        for (gap, chunk) in sample_chunks_with_gaps(samples, rate, frame_resumes) {
             let first = chunk[0].tick;
             let last = chunk.last().unwrap().tick;
-            if let Some(previous_tick) = previous_tick {
+            if let Some(ticks) = gap {
+                let (previous_tick, next_tick) = ticks.into_inner();
                 self.marks.push(CaptureMark {
                     from:       seconds(previous_tick, start_tick),
-                    to:         seconds(first, start_tick),
+                    to:         seconds(next_tick, start_tick),
                     label:      CaptureIssue::SampleGap {
                         previous_tick,
-                        next_tick: first,
+                        next_tick,
                     }
                     .to_string(),
                     is_warning: true,
                 });
             }
-            previous_tick = Some(last);
-
             let first_span = spans.partition_point(|span| span.end <= first);
             let mut remaining = chunk;
             for span in spans[first_span..].iter().take_while(|span| span.start <= last) {
@@ -236,12 +240,6 @@ fn capture_mark_times(cut: &Range<u64>, recording: &RangeInclusive<u64>) -> Opti
     let ticks = clip_capture_ticks(cut, recording)?;
     let start = *recording.start();
     Some(seconds(ticks.start, start)..seconds(ticks.end, start))
-}
-
-fn samples_in<'a>(samples: &'a [Sample], ticks: &Range<u64>) -> &'a [Sample] {
-    let start = samples.partition_point(|sample| sample.tick < ticks.start);
-    let end = samples.partition_point(|sample| sample.tick < ticks.end);
-    &samples[start..end]
 }
 
 fn seconds(tick: u64, start: u64) -> f64 {

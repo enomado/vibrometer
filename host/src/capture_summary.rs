@@ -25,8 +25,13 @@ use crate::recording_file::{
 use crate::run_estimate::capture::{
     CaptureIssue,
     VerifiedCaptureRange,
+    check_sample_order,
+    frame_gap_resumes,
     journal_cuts,
     journal_spans,
+    period_spans,
+    sample_chunks_with_gaps,
+    samples_in_ticks,
     verified_capture_ranges_with_settings,
 };
 
@@ -93,6 +98,26 @@ impl<'a> CaptureSummary<'a> {
         let gaps = self.capture.frame_gaps.as_deref()?;
         let total = gaps.iter().map(|gap| u128::from(gap.missing_frames)).sum();
         Some(FrameGaps { gaps, total })
+    }
+
+    pub fn sample_gaps(&self) -> Result<Vec<SampleGapRow>, CaptureIssue> {
+        check_sample_order(self.samples)?;
+        let frame_resumes = frame_gap_resumes(self.capture);
+        let mut rows = Vec::new();
+        for (period, ticks) in period_spans(&self.capture.periods) {
+            let samples = samples_in_ticks(self.samples, &ticks);
+            for (gap, _) in sample_chunks_with_gaps(samples, period.sample_rate, &frame_resumes) {
+                if let Some(ticks) = gap {
+                    let start = self.recording_ticks.start;
+                    rows.push(SampleGapRow {
+                        times: (*ticks.start() - start) as f64 / SYSTIMER_HZ
+                            ..(*ticks.end() - start) as f64 / SYSTIMER_HZ,
+                        ticks,
+                    });
+                }
+            }
+        }
+        Ok(rows)
     }
 
     pub fn verified_ranges(&self) -> Result<VerifiedRanges, CaptureIssue> {
@@ -181,6 +206,26 @@ pub struct FrameGaps<'a> {
 }
 
 pub const UNKNOWN_FRAME_GAPS: &str = "Число пропущенных кадров данных неизвестно";
+pub const SAMPLE_GAPS_TITLE: &str = "Разрывы между сэмплами";
+
+pub struct SampleGapRow {
+    pub ticks: RangeInclusive<u64>,
+    pub times: Range<f64>,
+}
+
+impl fmt::Display for SampleGapRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let duration = (self.ticks.end() - self.ticks.start()) as f64 / SYSTIMER_HZ;
+        write!(
+            f,
+            "тики соседних сэмплов {}–{} · {:.9}–{:.9} с от начала записи · длительность {duration:.9} с",
+            self.ticks.start(),
+            self.ticks.end(),
+            self.times.start,
+            self.times.end,
+        )
+    }
+}
 
 pub struct JournalEntry {
     pub ticks: Range<u64>,

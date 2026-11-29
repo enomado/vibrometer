@@ -8,6 +8,7 @@ use vibro_protocol::CaptureState;
 use vibro_receiver::capture_summary::{
     CaptureSummary,
     LOSS_BOUNDARY_NOTE,
+    SAMPLE_GAPS_TITLE,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
@@ -58,6 +59,15 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         }
     } else {
         writeln!(out, "  {UNKNOWN_FRAME_GAPS}")?;
+    }
+    match summary.sample_gaps() {
+        Ok(rows) => {
+            writeln!(out, "  {SAMPLE_GAPS_TITLE} · {}", rows.len())?;
+            for row in rows {
+                writeln!(out, "    {row}")?;
+            }
+        }
+        Err(issue) => writeln!(out, "  {SAMPLE_GAPS_TITLE} · неизвестны · {issue}")?,
     }
     match summary.verified_ranges() {
         Ok(ranges) => {

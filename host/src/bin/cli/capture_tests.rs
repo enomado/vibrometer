@@ -264,6 +264,49 @@ fn read_capture_summary(dir: &Path) -> String {
 }
 
 #[test]
+fn capture_sample_gaps_reports_unlogged_gap_within_its_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    let mut rec = recording_with_gain_change();
+    // 12 000 тиков — ровно 1,5 периода при 2 кГц. Пропуск одного
+    // отсчёта там же даёт 16 000 тиков, обычный шаг следующей эпохи.
+    rec.samples[1].tick = BASE + 12_000;
+    let previous_tick = BASE + 40_000;
+    let next_tick = BASE + 56_000;
+    let end_of_first_epoch = BOUNDARY - 32_000;
+    rec.samples.retain(|sample| {
+        sample.tick != BASE + 48_000 && !(end_of_first_epoch + 1..BOUNDARY).contains(&sample.tick)
+    });
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=end_of_first_epoch;
+    capture.frame_gaps = Some(Vec::new());
+    write_parquet(&path, &rec);
+
+    let out = read_capture_summary(dir.path());
+    let heading = "Разрывы между сэмплами · 1";
+    let mut lines = out.lines().map(str::trim).skip_while(|line| *line != heading);
+    assert_eq!(lines.next(), Some(heading), "{out}");
+    let row = format!(
+        "тики соседних сэмплов {previous_tick}–{next_tick} · 0.002500000–0.003500000 с от начала записи · длительность 0.001000000 с"
+    );
+    assert_eq!(lines.next(), Some(row.as_str()));
+    assert!(out.contains("В границах записи нет событий журнала"), "{out}");
+    assert!(out.contains("Пропущено кадров данных · 0"), "{out}");
+
+    // Тот же интервал с известным пропуском кадров имеет свою отметку.
+    rec.capture.as_mut().unwrap().frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    previous_tick,
+        after_tick:     next_tick,
+    }]);
+    write_parquet(&path, &rec);
+    let out = read_capture_summary(dir.path());
+    assert!(out.contains("Разрывы между сэмплами · 0"), "{out}");
+    assert!(out.contains("Пропущено кадров данных · 1"), "{out}");
+    assert!(!out.contains(&row), "{out}");
+}
+
+#[test]
 fn verified_ranges_reports_missing_journal_on_legacy_parquet() {
     let dir = tempfile::tempdir().unwrap();
     let mut rec = legacy_recording(&recording_with_gain_change());

@@ -967,3 +967,51 @@ fn capture_plot_navigates_from_journal_without_changing_run_window() {
         assert!((width - expected_fraction).abs() < 0.01, "{label} · {width}");
     }
 }
+
+#[test]
+fn capture_plot_jumps_to_sample_gap_without_changing_run_window() {
+    let mut rec = recording_with_gain_change();
+    let selection = window_between(BASE + 2 * REV, BASE + 4 * REV);
+    rec.selection = Some(selection.clone());
+    let from = BASE + 6 * REV;
+    let to = from + 80_000;
+    rec.samples
+        .retain(|sample| sample.tick <= from || sample.tick >= to);
+    let window = window_between(BOUNDARY + 2 * REV, BOUNDARY + 8 * REV);
+    let (app, output) = render_with_chart(
+        parquet_round_trip(&rec),
+        false,
+        &[
+            SUMMARY_TITLE,
+            "Разрывы между сэмплами · 1",
+            &format!("тики соседних сэмплов {from}–{to}"),
+        ],
+        |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                seconds(END, BASE),
+            );
+        },
+    );
+
+    let view = app.view_data().unwrap();
+    assert!(view.capture.as_ref().unwrap().events.is_empty());
+    let plot = CapturePlot::new(&view, true);
+    let (t_from, t_to) = (seconds(from, BASE), seconds(to, BASE));
+    assert!(
+        plot.marks
+            .iter()
+            .any(|mark| { mark.is_warning && mark.from == t_from && mark.to == t_to })
+    );
+    assert!(graph_lines(&output, WARNING_COLOR).next().is_some());
+    assert_eq!(app.chart.locked_cursor_t, Some(t_from.midpoint(t_to)));
+    assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+    assert_eq!(app.chart.visible_selection(), Some(&window));
+    let estimate = app.run_estimate.as_ref().unwrap();
+    assert_eq!(estimate.channel, Channel::Ch1);
+    assert_eq!(estimate.window, window);
+    assert!(estimate.result.is_ok());
+}
