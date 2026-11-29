@@ -253,7 +253,7 @@ impl RunSlot {
         source: &RunSource<'_>,
         reference_rpm: Option<Rpm>,
     ) {
-        let Some(run) = &self.assigned else { return };
+        let Some(assigned) = &self.assigned else { return };
         if self
             .checked
             .as_ref()
@@ -261,10 +261,15 @@ impl RunSlot {
         {
             let result = match channels {
                 RunChannels::Single(channel) => {
-                    run.measure(source.dir, source.shared, channel)
+                    assigned
+                        .measure(source.dir, source.shared, channel)
                         .map(RunVectors::Single)
                 }
-                RunChannels::Pair => run.measure_pair(source.dir, source.shared).map(RunVectors::Pair),
+                RunChannels::Pair => {
+                    assigned
+                        .measure_pair(source.dir, source.shared)
+                        .map(RunVectors::Pair)
+                }
             };
             self.checked = Some((channels, result));
         }
@@ -274,6 +279,10 @@ impl RunSlot {
                     show_run(ui, "Готов", run);
                     ui.small(run.capture_report());
                 });
+                let RunChannels::Single(channel) = channels else {
+                    unreachable!("для пуска рассчитан один канал");
+                };
+                show_saturation_warning(ui, role, assigned, channel, run);
                 show_iq_warning(ui, role, run);
                 show_rpm_warning(ui, role, reference_rpm, run.rpm);
             }
@@ -281,11 +290,13 @@ impl RunSlot {
                 let first_label = "Опора 1 · ch0";
                 let second_label = "Опора 2 · ch1";
                 show_run(ui, first_label, first);
+                show_saturation_warning(ui, "Опора 1", assigned, Channel::Ch0, first);
                 show_iq_warning(ui, first_label, first);
                 ui.horizontal_wrapped(|ui| {
                     show_run(ui, second_label, second);
                     ui.small(second.capture_report());
                 });
+                show_saturation_warning(ui, "Опора 2", assigned, Channel::Ch1, second);
                 show_iq_warning(ui, second_label, second);
                 // Оба канала одной записи используют один набор оборотов PLL.
                 show_rpm_warning(ui, &format!("{role} · опоры 1 и 2"), reference_rpm, first.rpm);
@@ -979,6 +990,21 @@ fn show_iq_warning(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
     }
 }
 
+fn show_saturation_warning(
+    ui: &mut egui::Ui,
+    label: &str,
+    assigned: &RunRef,
+    channel: Channel,
+    run: &RunMeasurement,
+) {
+    if let Some(warning) = run.saturation_warning() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!("{label} · {} · {warning}", assigned.source_label(channel)),
+        );
+    }
+}
+
 fn show_trial_response(
     ui: &mut egui::Ui,
     role: &str,
@@ -1192,6 +1218,7 @@ mod tests {
         legacy_recording,
         recording_with_gain_change,
         recording_with_gain_change_and_lost_mark,
+        recording_with_saturated_plateau,
         window_between,
     };
     use super::rig::{
@@ -2006,6 +2033,36 @@ mod tests {
         assert!(contains(&output, "Пуск отклонён"));
         assert!(contains(&output, "смена эпохи или настроек"));
         assert!(!contains(&output, "Корректирующий груз"));
+    }
+
+    #[test]
+    fn two_plane_panel_warns_about_saturation_in_the_assigned_trial_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recording_with_saturated_plateau();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.view_run(0, Some(window_between(BOUNDARY + REV, END)));
+        ui.click("Назначить", 1);
+        let output = ui.frame(Vec::new());
+        let warnings = text_shapes(&output)
+            .map(|shape| shape.galley.job.text.as_str())
+            .filter(|label| label.contains("Насыщение ADS1256"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            warnings,
+            ["Опора 2 · 032.parquet · 0.260–0.480 с · ch1 · Насыщение ADS1256 · число предельных отсчётов 2"]
+        );
+
+        ui.view_run(0, Some(window_between(BASE + REV, BOUNDARY - 8000)));
+        ui.click("Назначить", 1);
+        let output = ui.frame(Vec::new());
+        assert_shown_amplitudes(&output, "Опора 2 · ch1 · 1× ", &[600.0]);
+        assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.contains("Насыщение ADS1256")));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use vibro_protocol::Sample;
 use vibro_types::{
     AngleRad,
     Rpm,
+    SampleCount,
 };
 
 use crate::balancing::{
@@ -51,6 +52,10 @@ use self::capture::{
 
 pub const MAX_RPM_CV: f64 = 0.01;
 pub const MIN_REVOLUTIONS: usize = 5;
+
+// Предельные 24-битные коды ADS1256 после расширения знака (таблица 16).
+const ADS1256_POSITIVE_RAIL: i32 = 8_388_607;
+const ADS1256_NEGATIVE_RAIL: i32 = -8_388_608;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunError {
@@ -164,6 +169,8 @@ pub struct RunMeasurement {
     pub vector:            VibroVector,
     pub capture_integrity: CaptureIntegrity,
     pub capture_window:    CaptureWindow,
+    /// Число предельных кодов выбранного канала во всём окне захвата, включая его края.
+    pub saturated_samples: SampleCount,
     pub revolutions:       usize,
     pub rpm:               Rpm,
     /// Отношение СКО сглаженных RPM к среднему.
@@ -180,6 +187,15 @@ pub struct RunMeasurement {
 impl RunMeasurement {
     pub fn capture_report(&self) -> String {
         format!("{} · {}", self.capture_integrity, self.capture_window)
+    }
+
+    pub fn saturation_warning(&self) -> Option<String> {
+        (self.saturated_samples != SampleCount::ZERO).then(|| {
+            format!(
+                "Насыщение ADS1256 · число предельных отсчётов {}",
+                self.saturated_samples
+            )
+        })
     }
 
     /// Если область разброса достигает нуля, направление среднего вектора ненадёжно.
@@ -263,7 +279,7 @@ pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<Ste
     let mut windows = Vec::new();
     visit_verified_run_points(rec, capture, full_window, limits.min_revs, |points, _| {
         for window in RunWindow::steady_plateaus(points, limits) {
-            let (measurements, bounds) = window.measure_verified(start, channels);
+            let (measurements, bounds) = window.measure_verified(&rec.samples, start, channels);
             windows.push(SteadyWindow { bounds, measurements });
         }
     })?;
@@ -388,7 +404,7 @@ pub fn measure_recording<const N: usize>(
         capture_window
     };
     Ok((
-        channels.map(|channel| window.measure(channel, integrity, capture_window)),
+        window.measure_channels(&rec.samples, channels, integrity, capture_window),
         bounds,
     ))
 }
@@ -412,7 +428,7 @@ fn measure_longest_verified<const N: usize>(
             },
         ) {
             *min_revs = window.speed.n + 1;
-            best = Some(window.measure_verified(start, channels));
+            best = Some(window.measure_verified(&rec.samples, start, channels));
         }
     })?;
     best.ok_or_else(|| limits.no_steady_window())
@@ -647,14 +663,53 @@ impl<'a> RunWindow<'a> {
 
     fn measure_verified<const N: usize>(
         &self,
+        samples: &[Sample],
         start: u64,
         channels: [Channel; N],
     ) -> ([RunMeasurement; N], Selection) {
         let bounds = self.bounds();
         let capture_window = selection_capture_window(start, &bounds);
         let measurements =
-            channels.map(|channel| self.measure(channel, CaptureIntegrity::Verified, capture_window));
+            self.measure_channels(samples, channels, CaptureIntegrity::Verified, capture_window);
         (measurements, bounds)
+    }
+
+    fn measure_channels<const N: usize>(
+        &self,
+        samples: &[Sample],
+        channels: [Channel; N],
+        capture_integrity: CaptureIntegrity,
+        capture_window: CaptureWindow,
+    ) -> [RunMeasurement; N] {
+        // Проверка захвата гарантирует порядок тиков. В старых файлах
+        // поиск по всему срезу сохраняет подсчёт и без этой гарантии.
+        let samples = match capture_integrity {
+            CaptureIntegrity::Verified => {
+                let from = samples.partition_point(|sample| (sample.tick as f64) < capture_window.from);
+                let to = samples.partition_point(|sample| (sample.tick as f64) <= capture_window.to);
+                &samples[from..to]
+            }
+            CaptureIntegrity::Unknown => samples,
+        };
+        channels.map(|channel| {
+            let saturated_samples = samples
+                .iter()
+                .filter(|sample| {
+                    let raw = match channel {
+                        Channel::Ch0 => sample.ch0,
+                        Channel::Ch1 => sample.ch1,
+                    };
+                    matches!(raw.as_i32(), ADS1256_POSITIVE_RAIL | ADS1256_NEGATIVE_RAIL)
+                })
+                .filter(|sample| (capture_window.from..=capture_window.to).contains(&(sample.tick as f64)))
+                .count();
+            self.measure(
+                channel,
+                capture_integrity,
+                capture_window,
+                SampleCount(saturated_samples),
+            )
+        })
     }
 
     fn measure(
@@ -662,6 +717,7 @@ impl<'a> RunWindow<'a> {
         channel: Channel,
         capture_integrity: CaptureIntegrity,
         capture_window: CaptureWindow,
+        saturated_samples: SampleCount,
     ) -> RunMeasurement {
         let n = self.points.len();
         let vectors = || self.points.iter().map(|p| p.vv_1x(channel));
@@ -694,6 +750,7 @@ impl<'a> RunWindow<'a> {
             vector: VibroVector::from_complex(mean),
             capture_integrity,
             capture_window,
+            saturated_samples,
             revolutions: n,
             rpm: Rpm::new(self.speed.mean),
             rpm_cv: self.speed.cv(),
@@ -724,6 +781,60 @@ mod tests {
         assert_eq!(selection_tick(0, tick / SYSTIMER_HZ), tick);
         let seconds = (tick + 0.25) / SYSTIMER_HZ;
         assert_eq!(selection_tick(0, seconds), seconds * SYSTIMER_HZ);
+    }
+
+    #[test]
+    fn counts_raw_ads1256_saturation_per_channel_in_manual_and_found_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saturated-plateau.parquet");
+        let mut rec = steady_rig::recording_with_two_plateaus();
+        rec.pga = 8;
+        rec.capture.as_mut().unwrap().periods[0].pga = 8;
+        // Начало найденного окна соответствует сэмплу 40, конец — сэмплу 440.
+        rec.samples[39].ch1 = AdcCount(-8_388_608);
+        rec.samples[40].ch1 = AdcCount(8_388_607);
+        rec.samples[41].ch1 = AdcCount(-8_388_608);
+        rec.samples[42].ch1 = AdcCount(-8_388_607);
+        rec.samples[43].ch1 = AdcCount(8_388_606);
+        rec.samples[440].ch1 = AdcCount(8_388_607);
+        rec.samples[441].ch1 = AdcCount(-8_388_608);
+        write_parquet(&path, &rec);
+        let mut rec = load_recording(&path, None);
+        let limits = RunLimits::default();
+        let [saturated, clean] = steady_rig::plateau_windows();
+        let windows = find_steady_windows(&rec, limits).unwrap();
+        assert_eq!(windows.len(), 2);
+        for ((window, bounds), expected) in windows.iter().zip([&saturated, &clean]).zip([3, 0]) {
+            assert_eq!(&window.bounds, bounds);
+            assert_eq!(
+                window.measurement(Channel::Ch1).saturated_samples,
+                SampleCount(expected)
+            );
+            assert_eq!(
+                window.measurement(Channel::Ch0).saturated_samples,
+                SampleCount::ZERO
+            );
+            let ([manual], used) = measure_recording(&rec, Some(bounds), limits, [Channel::Ch1]).unwrap();
+            assert_eq!(&used, bounds);
+            assert_eq!(manual.saturated_samples, SampleCount(expected));
+        }
+        let ([auto], used) = measure_recording(&rec, None, limits, [Channel::Ch1]).unwrap();
+        assert_eq!(used, saturated);
+        assert_eq!(auto.saturated_samples, SampleCount(3));
+
+        let extended = Selection {
+            t_from: saturated.t_from - 8000.0 / SYSTIMER_HZ,
+            t_to:   saturated.t_to,
+        };
+        let ([manual], used) = measure_recording(&rec, Some(&extended), limits, [Channel::Ch1]).unwrap();
+        assert_eq!(used, saturated);
+        assert_eq!(manual.saturated_samples, SampleCount(4));
+
+        rec.capture = None;
+        let ([legacy], used) = measure_recording(&rec, Some(&extended), limits, [Channel::Ch1]).unwrap();
+        assert_eq!(used, saturated);
+        assert_eq!(legacy.capture_integrity, CaptureIntegrity::Unknown);
+        assert_eq!(legacy.saturated_samples, SampleCount(4));
     }
 
     #[test]

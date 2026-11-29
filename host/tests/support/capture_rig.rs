@@ -82,6 +82,16 @@ pub(super) fn window_between(from: u64, to: u64) -> Selection {
     }
 }
 
+#[allow(dead_code)] // Сценарий предупреждения в панели и CLI балансировки.
+pub(super) fn recording_with_saturated_plateau() -> Recording {
+    let mut rec = recording_with_gain_change();
+    rec.filename = "032.parquet".into();
+    let first = rec.samples.partition_point(|sample| sample.tick < BOUNDARY + REV);
+    rec.samples[first].ch1 = AdcCount(8_388_607);
+    rec.samples[first + 1].ch1 = AdcCount(-8_388_608);
+    rec
+}
+
 pub(super) fn recording_with_gain_change_and_lost_mark() -> Recording {
     let mut rec = recording_with_gain_change();
     let lost_tick = BOUNDARY - REV;

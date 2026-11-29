@@ -10,6 +10,7 @@ use capture_rig::{
     REV,
     legacy_recording,
     recording_with_gain_change,
+    recording_with_saturated_plateau,
     window_between,
 };
 use rig::{
@@ -194,6 +195,37 @@ fn balance_cli_corrects_both_supports_from_either_acquisition() {
         }
         assert_corrections(&stdout, "Докоррекция", [(0.5, 20.0), (0.5, 135.0)]);
     }
+}
+
+#[test]
+fn balance_cli_warns_about_saturation_on_the_selected_support_and_plateau() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    TwoPlaneRig::new().write_runs(dir, false, [[0.0; 2]; 4]);
+    let mut trial = recording_with_saturated_plateau();
+    let path = dir.join(&trial.filename);
+    trial.selection = Some(window_between(BOUNDARY + REV, BOUNDARY + 12 * REV));
+    write_parquet(&path, &trial);
+    let run = || assert_success(two_plane_cli(dir, ["30", "32", "34"], &["--match-rpm"]));
+    let stdout = run();
+    let (diagnostics, _) = stdout.split_once("Корректирующий груз").unwrap();
+    let warnings = diagnostics
+        .lines()
+        .filter(|line| line.contains("Насыщение ADS1256"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        warnings,
+        [
+            "ВНИМАНИЕ · 032.parquet · опора 2 · окно 0.260–0.480 с · Насыщение ADS1256 · число предельных отсчётов 2"
+        ],
+        "{stdout}"
+    );
+
+    trial.selection = Some(window_between(BASE + REV, BOUNDARY - 8000));
+    write_parquet(&path, &trial);
+    let stdout = run();
+    assert!(stdout.contains("032 · опора 2/ch1 · окно 0.02–0.24 с"));
+    assert!(!stdout.contains("Насыщение ADS1256"), "{stdout}");
 }
 
 #[test]

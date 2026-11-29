@@ -190,25 +190,13 @@ impl RunNumbers {
         match self {
             Self::Together(num) => {
                 let (runs, window) = read_run(dir, num, [Channel::Ch0, Channel::Ch1], rpm_match)?;
-                print_run(format_args!("{num:03} · опора 1/ch0"), &window, runs[0]);
-                print_run(format_args!("{num:03} · опора 2/ch1"), &window, runs[1]);
+                print_run(num, " · опора 1/ch0", 1, &window, runs[0]);
+                print_run(num, " · опора 2/ch1", 2, &window, runs[1]);
                 Ok(runs)
             }
             Self::Separate([first, second]) => {
-                let first = measure(
-                    dir,
-                    first,
-                    channel,
-                    rpm_match,
-                    format_args!("{first:03} · опора 1"),
-                )?;
-                let second = measure(
-                    dir,
-                    second,
-                    channel,
-                    rpm_match,
-                    format_args!("{second:03} · опора 2"),
-                )?;
+                let first = measure(dir, first, channel, rpm_match, " · опора 1", 1)?;
+                let second = measure(dir, second, channel, rpm_match, " · опора 2", 2)?;
                 Ok([first, second])
             }
         }
@@ -279,14 +267,16 @@ fn measure(
     num: u32,
     channel: Channel,
     rpm_match: Option<RpmMatch>,
-    label: fmt::Arguments<'_>,
+    label_suffix: &str,
+    support: u8,
 ) -> anyhow::Result<RunMeasurement> {
     let ([run], window) = read_run(dir, num, [channel], rpm_match)?;
-    print_run(label, &window, run);
+    print_run(num, label_suffix, support, &window, run);
     Ok(run)
 }
 
-fn print_run(label: fmt::Arguments<'_>, window: &Selection, run: RunMeasurement) {
+fn print_run(num: u32, label_suffix: &str, support: u8, window: &Selection, run: RunMeasurement) {
+    let label = format_args!("{num:03}{label_suffix}");
     println!(
         "{label} · окно {:.2}–{:.2} с · {run} · {}",
         window.t_from,
@@ -295,6 +285,12 @@ fn print_run(label: fmt::Arguments<'_>, window: &Selection, run: RunMeasurement)
     );
     if let Some(warning) = run.iq_warning() {
         println!("{label} · {warning}");
+    }
+    if let Some(warning) = run.saturation_warning() {
+        println!(
+            "ВНИМАНИЕ · {num:03}.parquet · опора {support} · окно {:.3}–{:.3} с · {warning}",
+            window.t_from, window.t_to
+        );
     }
 }
 
@@ -336,31 +332,17 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         args.trial_angle.expect("угол обязателен"),
     )?;
     let channel = args.channel.into();
-    let initial = measure(dir, initial, channel, None, format_args!("{initial:03}"))?;
+    let initial = measure(dir, initial, channel, None, "", 1)?;
     let rpm_match = args.match_rpm.then_some(RpmMatch {
         reference:    initial.rpm,
         list_windows: args.list_windows,
     });
-    let with_trial = measure(
-        dir,
-        with_trial,
-        channel,
-        rpm_match,
-        format_args!("{with_trial:03}"),
-    )?;
+    let with_trial = measure(dir, with_trial, channel, rpm_match, "", 1)?;
     print_trial_response(format_args!("Пробный пуск · опора 1"), &initial, &with_trial);
     let result = balance_1plane(&initial, &with_trial, trial)?;
     let control = args
         .control
-        .map(|num| {
-            measure(
-                dir,
-                num,
-                channel,
-                rpm_match,
-                format_args!("{num:03} · контрольный пуск"),
-            )
-        })
+        .map(|num| measure(dir, num, channel, rpm_match, " · контрольный пуск", 1))
         .transpose()?;
 
     println!(

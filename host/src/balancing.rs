@@ -367,6 +367,7 @@ mod tests {
             vector: VibroVector::new(amplitude, 0.0),
             capture_integrity: CaptureIntegrity::Unknown,
             capture_window: capture_window(BASE, BASE + 20 * REV),
+            saturated_samples: vibro_types::SampleCount::ZERO,
             iq_std,
             revolutions: 20,
             rpm: Rpm::new(3000.0),
