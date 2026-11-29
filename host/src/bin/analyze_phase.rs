@@ -183,21 +183,6 @@ fn analyze(path: &Path, limits: RunLimits, channel: Channel, mode: AnalysisMode)
     })
 }
 
-fn format_revolution(revolution: &RunRevolution) -> String {
-    let phase = if revolution.vector.amplitude > 0.0 {
-        format!("{:.6}°", revolution.vector.phase_deg().rem_euclid(360.0))
-    } else {
-        "фаза неопределённа".into()
-    };
-    format!(
-        "оборот {:.6}–{:.6} с · {:.3} об/мин · 1× {:.6} LSB @ {phase}",
-        revolution.bounds.t_from,
-        revolution.bounds.t_to,
-        revolution.rpm.as_f64(),
-        revolution.vector.amplitude,
-    )
-}
-
 // --------------------------------------------------------------------------- //
 // Загрузка comments.json
 
@@ -282,7 +267,7 @@ fn main() {
                     println!("{num:>3}  {comment:<16}  {segment}");
                 }
                 for revolution in analysis.revolutions {
-                    println!("{num:>3}  {}", format_revolution(&revolution));
+                    println!("{num:>3}  {revolution}");
                 }
             }
             Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),
@@ -334,7 +319,6 @@ mod tests {
         Selection,
         WindowKind,
         analyze,
-        format_revolution,
         steady_rig,
     };
 
@@ -551,7 +535,7 @@ mod tests {
 
             let mut sum = VibroVector::ZERO.to_complex();
             for (point, rev) in analysis.revolutions.iter().zip(included) {
-                let text = format_revolution(point);
+                let text = point.to_string();
                 let time = |r: usize| r as f64 * period as f64 / SYSTIMER_HZ;
                 let prefix = format!(
                     "оборот {:.6}–{:.6} с · 3000.000 об/мин · 1× ",

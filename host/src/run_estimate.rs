@@ -203,6 +203,24 @@ pub struct RunRevolution {
     pub vector: VibroVector,
 }
 
+impl std::fmt::Display for RunRevolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "оборот {:.6}–{:.6} с · {:.3} об/мин · 1× {:.6} LSB @ ",
+            self.bounds.t_from,
+            self.bounds.t_to,
+            self.rpm.as_f64(),
+            self.vector.amplitude,
+        )?;
+        if self.vector.amplitude > 0.0 {
+            write!(f, "{:.6}°", self.vector.phase_deg().rem_euclid(360.0))
+        } else {
+            f.write_str("фаза неопределённа")
+        }
+    }
+}
+
 impl RunMeasurement {
     pub fn capture_report(&self) -> String {
         format!("{} · {}", self.capture_integrity, self.capture_window)

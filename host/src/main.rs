@@ -29,7 +29,6 @@ use vibro_protocol::{
     Command,
     Sample,
 };
-use vibro_receiver::balancing::measure_run;
 use vibro_receiver::order_tracking::{
     Channel,
     OrderPoint,
@@ -47,9 +46,11 @@ use vibro_receiver::run_estimate::{
     RunError,
     RunLimits,
     RunMeasurement,
+    RunRevolution,
     SteadyWindow,
     SteadyWindowSearch,
     find_steady_windows_with_diagnostics,
+    measure_recording_with_revolutions,
 };
 use vibro_types::SampleRateHz;
 
@@ -266,7 +267,29 @@ struct ViewedRunEstimate {
     recording: usize,
     window:    Selection,
     channel:   Channel,
-    result:    Result<RunMeasurement, RunError>,
+    result:    Result<(RunMeasurement, Vec<RunRevolution>), RunError>,
+}
+
+impl ViewedRunEstimate {
+    fn show_revolutions(&self, ui: &mut egui::Ui, channel_label: &str) {
+        let Ok((_, revolutions)) = &self.result else {
+            return;
+        };
+        egui::CollapsingHeader::new(format!("Обороты в оценке 1× · {channel_label} · {}", revolutions.len()))
+            .id_salt("run_estimate_revolutions")
+            .show(ui, |ui| {
+                ui.small("Амплитуда в LSB при PGA 1");
+                let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                egui::ScrollArea::both()
+                    .id_salt("run_estimate_revolution_rows")
+                    .max_height(180.0)
+                    .show_rows(ui, row_height, revolutions.len(), |ui, rows| {
+                        for revolution in &revolutions[rows] {
+                            ui.add(egui::Label::new(revolution.to_string()).wrap_mode(egui::TextWrapMode::Extend));
+                        }
+                    });
+            });
+    }
 }
 
 impl ViewData {
@@ -753,7 +776,8 @@ impl eframe::App for VibroApp {
                 prev.recording != idx || prev.window != window || prev.channel != chart_channel
             }) {
                 let rec = self.shared.lock().unwrap().recordings[idx].clone();
-                let result = measure_run(&rec, &window, chart_channel);
+                let result = measure_recording_with_revolutions(&rec, Some(&window), RunLimits::default(), chart_channel)
+                    .map(|(run, _, revolutions)| (run, revolutions));
                 self.run_estimate = Some(ViewedRunEstimate {
                     recording: idx,
                     window,
@@ -762,7 +786,7 @@ impl eframe::App for VibroApp {
                 });
             }
             if self.chart.run_preview.is_none() {
-                if let (Channel::Ch0, Some(_), Ok(run)) = (
+                if let (Channel::Ch0, Some(_), Ok((run, _))) = (
                     chart_channel,
                     &self.chart.selection,
                     &self.run_estimate.as_ref().unwrap().result,
@@ -997,6 +1021,8 @@ impl eframe::App for VibroApp {
                         }
                         if ui.button("Clear selection").clicked() {
                             self.chart.clear_selection();
+                            self.run_estimate = None;
+                            ui.ctx().request_repaint();
                         }
                         if ui.button("Clear cursor lock").clicked() {
                             self.chart.locked_cursor_t = None;
@@ -1060,7 +1086,7 @@ impl eframe::App for VibroApp {
                         if let Some(estimate) = self.run_estimate.as_ref()
                             .filter(|estimate| Some(estimate.recording) == self.view_recording) {
                             match &estimate.result {
-                                Ok(run) => {
+                                Ok((run, _)) => {
                                     ui.label(run.to_string()).on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
                                     if let Some(warning) = run.iq_warning() {
                                         ui.colored_label(ui.visuals().warn_fg_color, warning);
@@ -1201,6 +1227,11 @@ impl eframe::App for VibroApp {
                 self.select_steady_window(window);
                 self.sections.chart = true;
                 ui.ctx().request_repaint();
+            }
+            if let Some(estimate) = &self.run_estimate
+                && Some(estimate.recording) == self.view_recording
+            {
+                estimate.show_revolutions(ui, channel_label);
             }
             let vd = match &view_data {
                 Some(vd) if !vd.samples.is_empty() => vd,

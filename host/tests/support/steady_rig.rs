@@ -36,6 +36,29 @@ pub(super) fn recording_with_two_plateaus() -> Recording {
     ])
 }
 
+#[allow(dead_code)] // Сценарий проверки строк оценки на графике.
+pub(super) fn recording_with_two_channel_plateaus() -> Recording {
+    let mut rec = recording_with_two_plateaus();
+    rec.pga = 4;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    for sample in &mut rec.samples {
+        let (start, period, amplitude, phase) = if sample.tick < SLOW_START {
+            let phase = if (sample.tick - BASE) / FAST_REV == 3 {
+                0.25
+            } else {
+                -1.2
+            };
+            (BASE, FAST_REV, 450.0, phase)
+        } else {
+            (SLOW_START, SLOW_REV, 900.0, 1.1)
+        };
+        let angle = TAU * ((sample.tick - start) % period) as f64 / period as f64;
+        sample.ch0.0 *= i32::from(rec.pga);
+        sample.ch1 = AdcCount((f64::from(rec.pga) * amplitude * (angle - phase).cos()).round() as i32);
+    }
+    rec
+}
+
 pub(super) fn recording_with_continuous_plateaus() -> Recording {
     // На коротком плато должно хватить оборотов после перестройки PLL.
     continuous_plateaus(&[(125, FAST_REV, 1200.0, 0.6), (80, SLOW_REV, 700.0, -0.4)])

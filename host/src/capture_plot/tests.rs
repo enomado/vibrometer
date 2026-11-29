@@ -619,7 +619,7 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
     assert_eq!(app.chart.visible_selection(), Some(&expected));
     let estimate = app.run_estimate.as_ref().unwrap();
     assert_eq!(estimate.window, expected);
-    let run = estimate.result.as_ref().unwrap();
+    let (run, _) = estimate.result.as_ref().unwrap();
     assert!((run.vector.amplitude - 1200.0).abs() < 0.2, "{run}");
     assert!((run.vector.phase - 0.6).abs() < 0.001, "{run}");
     assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01, "{run}");

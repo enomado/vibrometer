@@ -1274,7 +1274,9 @@ mod tests {
     };
     use vibro_receiver::run_estimate::{
         RunLimits,
+        RunRevolution,
         measure_recording,
+        measure_recording_with_revolutions,
     };
 
     use super::capture_rig::{
@@ -1670,7 +1672,7 @@ mod tests {
         assert_eq!(estimate.recording, viewed);
         assert_eq!(estimate.window, run.window);
         assert_eq!(estimate.channel, channel);
-        let measured = estimate.result.as_ref().unwrap();
+        let (measured, _) = estimate.result.as_ref().unwrap();
         assert_eq!(measured.vector, expected.vector);
         assert_eq!(measured.revolutions, expected.revolutions);
         let vector_label = expected.to_string();
@@ -1822,7 +1824,7 @@ mod tests {
             }
             assert_eq!(ui.app.chart.selection.as_ref(), Some(expected));
             if idx == 0 {
-                let estimate = ui.app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
+                let (estimate, _) = ui.app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
                 assert_eq!(estimate.vector, automatic.vector);
             }
         }
@@ -1863,6 +1865,80 @@ mod tests {
         assert_eq!(run.vector, expected.vector);
         assert!((run.vector.amplitude - 700.0).abs() < 0.2);
         assert!((run.vector.phase - (-0.4)).abs() < 0.001);
+    }
+
+    #[test]
+    fn chart_lists_revolutions_for_the_viewed_window_and_channel() {
+        const HEADER: &str = "Обороты в оценке 1×";
+        let dir = tempfile::tempdir().unwrap();
+        let rec = super::steady_rig::recording_with_two_channel_plateaus();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let [first, second] = super::steady_rig::plateau_windows();
+        let expected = |window: &Selection, channel| {
+            measure_recording_with_revolutions(&rec, Some(window), RunLimits::default(), channel).unwrap()
+        };
+        let (first_ch0, _, first_ch0_rows) = expected(&first, Channel::Ch0);
+        let (second_ch0, _, second_ch0_rows) = expected(&second, Channel::Ch0);
+        let (second_ch1, _, second_ch1_rows) = expected(&second, Channel::Ch1);
+        let (_, _, first_ch1_rows) = expected(&first, Channel::Ch1);
+        assert!((second_ch0.vector.phase + 0.4).abs() < 0.001);
+        assert!((second_ch1.vector.phase - 1.1).abs() < 0.001);
+
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(first.clone()));
+        let assert_rows = |output: &egui::FullOutput, channel, rows: &[RunRevolution]| {
+            let labels = text_shapes(output)
+                .map(|shape| shape.galley.text())
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&format!("{HEADER} · {channel} · {}", rows.len()).as_str()));
+            assert!(labels.contains(&"Амплитуда в LSB при PGA 1"));
+            let displayed = labels
+                .into_iter()
+                .filter(|text| text.starts_with("оборот "))
+                .collect::<Vec<_>>();
+            let expected = rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert_eq!(displayed, expected);
+        };
+        assert_eq!(
+            (
+                first_ch0.revolutions,
+                second_ch0.revolutions,
+                second_ch1.revolutions
+            ),
+            (10, 6, 6)
+        );
+        ui.click(&format!("{HEADER} · CH0 · 10"), 0);
+        assert_rows(&ui.frame(Vec::new()), "CH0", &first_ch0_rows);
+
+        ui.click("Найти стационарное окно", 0);
+        ui.click(
+            &format!(
+                "0.280–0.520 с · CH0\n{second_ch0}\nРадиус разброса IQ {:.2} LSB при PGA 1",
+                second_ch0.iq_std,
+            ),
+            0,
+        );
+        assert_rows(&ui.frame(Vec::new()), "CH0", &second_ch0_rows);
+
+        ui.app.open_balance_run(ChartRun {
+            filename: "two-plateaus.parquet".into(),
+            preview:  crate::strip::RunPreview {
+                window:  second,
+                channel: Channel::Ch1,
+            },
+        });
+        assert_rows(&ui.frame(Vec::new()), "CH1", &second_ch1_rows);
+
+        ui.click("Найти стационарное окно", 0);
+        assert_rows(&ui.frame(Vec::new()), "CH1", &first_ch1_rows);
+
+        ui.click("Clear selection", 0);
+        let output = ui.frame(Vec::new());
+        assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with(HEADER)));
     }
 
     #[test]
@@ -1936,7 +2012,7 @@ mod tests {
             let estimate = ui.app.run_estimate.as_ref().unwrap();
             assert_eq!(estimate.channel, Channel::Ch1);
             assert_eq!(estimate.window, bounds[index]);
-            let run = estimate.result.as_ref().unwrap();
+            let (run, _) = estimate.result.as_ref().unwrap();
             let expected = [steady, alternating][index];
             assert_eq!(run.vector, expected.vector);
             assert_eq!(run.iq_std, expected.iq_std);
@@ -2185,7 +2261,8 @@ mod tests {
         let estimate = ui.app.run_estimate.as_ref().unwrap();
         assert_eq!(estimate.recording, 1);
         assert_eq!(estimate.window, short);
-        assert_eq!(estimate.result.as_ref().unwrap().vector, short_run.vector);
+        let (measured, _) = estimate.result.as_ref().unwrap();
+        assert_eq!(measured.vector, short_run.vector);
 
         ui.view_run(0, Some(long));
         let output = ui.frame(Vec::new());
@@ -2881,15 +2958,15 @@ mod tests {
         ui.app.smooth_1x = 15;
         ui.app.invert_ch0 = true;
         ui.click("Назначить", 0);
-        let selected = ui
+        let (selected_run, _) = ui
             .app
             .run_estimate
             .as_ref()
             .unwrap()
             .result
             .as_ref()
-            .unwrap()
-            .vector;
+            .unwrap();
+        let selected = selected_run.vector;
         ui.view_run(1, Some(window.clone()));
         ui.click("Назначить", 1);
         ui.click("Рассчитать", 0);
