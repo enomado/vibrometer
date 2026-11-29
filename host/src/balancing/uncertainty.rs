@@ -39,12 +39,36 @@ pub fn control_residual_spread(
     trial: TrialWeight,
     installed: &[TrialWeight],
 ) -> f64 {
-    // При r = ΣW/T прогноз равен (1 − r)·V₀ + r·V₁. Сначала объединяем
-    // оба вклада V₀, затем складываем радиусы по пускам, как для груза.
-    let installed = sum_weights(installed.iter().copied());
-    let ratio =
-        (installed / trial.mass_g.as_f64()) * VibroVector::new(1.0, -trial.angle_rad.as_f64()).to_complex();
-    (1.0 - ratio).norm() * initial.iq_std + ratio.norm() * with_trial.iq_std + control.iq_std
+    let [spread] = control_residual_spreads(&[*initial], &[[*with_trial]], &[*control], [trial], [installed]);
+    spread
+}
+
+/// Радиусы разброса разности «измерение − прогноз» на каждой опоре, в LSB при PGA 1.
+/// Пробные пуски и установленные грузы упорядочены по плоскостям.
+pub fn control_residual_spreads<const N: usize>(
+    initial: &[RunMeasurement; N],
+    trials: &[[RunMeasurement; N]; N],
+    control: &[RunMeasurement; N],
+    weights: [TrialWeight; N],
+    installed: [&[TrialWeight]; N],
+) -> [f64; N] {
+    // При rⱼ = ΣWⱼ/Tⱼ прогноз равен (1 − Σrⱼ)·V₀ + Σrⱼ·Vⱼ.
+    // Все столбцы используют один V₀ на опоре, поэтому складываем его веса до взятия модуля.
+    let ratios = std::array::from_fn(|j| {
+        let trial = weights[j];
+        let load = sum_weights(installed[j].iter().copied());
+        (load / trial.mass_g.as_f64()) * VibroVector::new(1.0, -trial.angle_rad.as_f64()).to_complex()
+    });
+    let sum = ratios
+        .into_iter()
+        .fold(VibroVector::ZERO.to_complex(), |a, b| a + b);
+    vibration_radii(
+        initial,
+        trials,
+        Some(control),
+        (1.0 - sum).norm(),
+        ratios.map(|r| r.norm()),
+    )
 }
 
 pub(super) fn propagate<const N: usize>(
@@ -67,18 +91,13 @@ pub(super) fn propagate<const N: usize>(
         .iter()
         .copied()
         .fold(VibroVector::ZERO.to_complex(), |a, b| a + b);
-    let initial_factor = (direct - sum).norm();
-    // Сумма радиусов допускает общие источники разброса между оборотами и опорами.
-    let vibration_radii = std::array::from_fn::<_, N, _>(|support| {
-        let trial_radius = trials
-            .iter()
-            .zip(ratios)
-            .map(|(run, ratio)| ratio.norm() * run[support].iq_std)
-            .sum::<f64>();
-        initial_factor * initial[support].iq_std
-            + trial_radius
-            + control.map_or(0.0, |run| run[support].iq_std)
-    });
+    let vibration_radii = vibration_radii(
+        &initial,
+        &trials,
+        control.as_ref(),
+        (direct - sum).norm(),
+        ratios.map(|r| r.norm()),
+    );
     std::array::from_fn(|plane| {
         let radius = inverse_columns
             .iter()
@@ -90,5 +109,25 @@ pub(super) fn propagate<const N: usize>(
             mass:  MassGrams::new(radius),
             angle: (radius < mass).then(|| AngleRad::new((radius / mass).asin())),
         }
+    })
+}
+
+fn vibration_radii<const N: usize>(
+    initial: &[RunMeasurement; N],
+    trials: &[[RunMeasurement; N]; N],
+    control: Option<&[RunMeasurement; N]>,
+    initial_factor: f64,
+    trial_factors: [f64; N],
+) -> [f64; N] {
+    // Сумма радиусов допускает общие источники разброса между пусками.
+    std::array::from_fn(|support| {
+        let trial_radius = trials
+            .iter()
+            .zip(trial_factors)
+            .map(|(run, factor)| factor * run[support].iq_std)
+            .sum::<f64>();
+        initial_factor * initial[support].iq_std
+            + trial_radius
+            + control.map_or(0.0, |run| run[support].iq_std)
     })
 }

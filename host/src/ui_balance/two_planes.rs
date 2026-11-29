@@ -14,7 +14,7 @@ use vibro_analysis::balance::influence::{
     InfluenceMatrix,
     TrialWeight,
 };
-use vibro_analysis::math::complex::VibroVector;
+use vibro_receiver::balancing::uncertainty::control_residual_spreads;
 use vibro_receiver::balancing::{
     TwoPlaneBalance,
     TwoPlaneControl,
@@ -209,7 +209,7 @@ struct Report {
 
 struct ControlResult {
     measured: TwoPlaneControl,
-    expected: Option<[VibroVector; 2]>,
+    expected: Option<[ResidualPrediction; 2]>,
 }
 
 impl Setup {
@@ -554,13 +554,27 @@ impl Report {
         let influence = self.balance.influence;
         let measured = self.measurements.trim(control, self.weights, influence)?;
         let expected = installed
-            .map(|[first, second]| {
-                influence
+            .map(|[first, second]| -> anyhow::Result<_> {
+                let installed = [installed_weights(first)?, installed_weights(second)?];
+                let vectors = influence
                     .predict_residual(
                         self.measurements.initial.map(|run| run.vector),
-                        [installed_weights(first)?, installed_weights(second)?],
+                        installed.each_ref().map(|loads| loads.iter().copied()),
                     )
-                    .context("Прогноз контрольного пуска")
+                    .context("Прогноз контрольного пуска")?;
+                let spreads = control_residual_spreads(
+                    &self.measurements.initial,
+                    &self.measurements.trials,
+                    &control,
+                    self.weights,
+                    installed.each_ref().map(Vec::as_slice),
+                );
+                Ok(std::array::from_fn(|i| {
+                    ResidualPrediction {
+                        vector: vectors[i],
+                        spread: spreads[i],
+                    }
+                }))
             })
             .transpose()?;
         Ok(ControlResult { measured, expected })
@@ -611,7 +625,9 @@ impl Report {
 
 impl ControlResult {
     fn show_residuals(&self, ui: &mut egui::Ui, initial: [RunMeasurement; 2]) {
-        let expected = self.expected.map_or([None; 2], |vectors| vectors.map(Some));
+        let expected = self
+            .expected
+            .map_or([None; 2], |predictions| predictions.map(Some));
         for (i, ((run, initial), expected)) in self
             .measured
             .runs
@@ -620,7 +636,6 @@ impl ControlResult {
             .zip(expected)
             .enumerate()
         {
-            let expected = expected.map(|vector| ResidualPrediction { vector, spread: None });
             show_residual_comparison(ui, Some(i + 1), run.vector, expected, initial.vector.amplitude);
         }
         if self.expected.is_none() {

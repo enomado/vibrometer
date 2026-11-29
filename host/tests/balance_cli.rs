@@ -90,7 +90,7 @@ fn balance_cli_corrects_both_supports_from_either_acquisition() {
     let rig = TwoPlaneRig::new();
     for moved_sensor in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let recordings = rig.write_runs(dir.path(), moved_sensor);
+        let recordings = rig.write_runs(dir.path(), moved_sensor, [[0.0; 2]; 4]);
         let (runs, control) = if moved_sensor {
             (["30,31", "32,33", "34,35"], "36,37")
         } else {
@@ -110,7 +110,7 @@ fn balance_cli_corrects_both_supports_from_either_acquisition() {
             assert!((estimated.grams - grams).abs() < 0.02);
             assert!((estimated.angle_deg - angle).abs() < 0.5);
         }
-        let corrected = rig.run(correction.map(Some), moved_sensor, 38);
+        let corrected = rig.run(correction.map(Some), moved_sensor, 38, [0.0; 2]);
         let measured = |records: &[Recording]| {
             if moved_sensor {
                 [0, 1].map(|i| {
@@ -138,13 +138,13 @@ fn balance_cli_corrects_both_supports_from_either_acquisition() {
 fn balance_cli_distinguishes_poor_condition_and_singular_matrix() {
     let dir = tempfile::tempdir().unwrap();
     let rig = TwoPlaneRig::nearly_singular();
-    rig.write_runs(dir.path(), false);
+    rig.write_runs(dir.path(), false, [[0.0; 2]; 4]);
     let ill = two_plane_cli(dir.path(), ["30", "32", "34"], &[]);
     assert!(String::from_utf8_lossy(&ill.stderr).contains("Матрица коэффициентов влияния плохо обусловлена"));
     assert!(assert_success(ill).contains("Корректирующий груз в плоскости 2"));
 
     // Записи одноканальной прошивки содержат нулевой ch1.
-    rig.write_runs(dir.path(), true);
+    rig.write_runs(dir.path(), true, [[0.0; 2]; 4]);
     let singular = two_plane_cli(dir.path(), ["30", "32", "34"], &[]);
     assert!(!singular.status.success());
     assert!(String::from_utf8_lossy(&singular.stderr).contains("матрица коэффициентов влияния вырождена"));

@@ -857,10 +857,7 @@ impl Report {
                     .context("Прогноз контрольного пуска")?;
                 let spread =
                     control_residual_spread(&self.initial, &self.with_trial, &run, self.trial, &installed);
-                Ok(ResidualPrediction {
-                    vector,
-                    spread: Some(spread),
-                })
+                Ok(ResidualPrediction { vector, spread })
             })
             .transpose()?;
         Ok(ControlResult {
@@ -954,7 +951,11 @@ mod tests {
         Mass,
         Rig,
     };
-    use super::two_plane_rig::TwoPlaneRig;
+    use super::two_plane_rig::{
+        INSTALLED,
+        TRIALS,
+        TwoPlaneRig,
+    };
     use super::*;
     use crate::VibroApp;
 
@@ -1875,10 +1876,17 @@ mod tests {
         );
     }
 
-    fn two_plane_panel(dir: &Path, rig: &TwoPlaneRig, moved_sensor: bool) -> Harness {
+    const TWO_PLANE_SCATTER: [[f64; 2]; 4] = [[12.0, 36.0], [18.0, 50.0], [30.0, 65.0], [24.0, 50.0]];
+
+    fn two_plane_panel(
+        dir: &Path,
+        rig: &TwoPlaneRig,
+        moved_sensor: bool,
+        iq_scatter: [[f64; 2]; 4],
+    ) -> Harness {
         let mut shared = Shared::new();
         shared.recordings = rig
-            .write_runs(dir, moved_sensor)
+            .write_runs(dir, moved_sensor, iq_scatter)
             .iter()
             .map(|rec| load_recording(&dir.join(&rec.filename), None))
             .collect();
@@ -1904,6 +1912,77 @@ mod tests {
         ui
     }
 
+    fn two_plane_iq_spreads(ui: &Harness, moved_sensor: bool) -> [[f64; 2]; 4] {
+        let shared = ui.app.shared.lock().unwrap();
+        let spreads = std::array::from_fn(|i| {
+            if moved_sensor {
+                [0, 1].map(|offset| {
+                    let rec = &shared.recordings[2 * i + offset];
+                    measure_run(rec, rec.selection.as_ref().unwrap(), Channel::Ch0)
+                        .unwrap()
+                        .iq_std
+                })
+            } else {
+                let rec = &shared.recordings[i];
+                measure_run_pair(rec, rec.selection.as_ref().unwrap())
+                    .unwrap()
+                    .map(|run| run.iq_std)
+            }
+        });
+        assert!(
+            spreads
+                .iter()
+                .all(|&[first, second]| first > 2.0 && second > 2.0 * first)
+        );
+        spreads
+    }
+
+    fn two_plane_spreads(second_mass: f64, [initial, trial1, trial2, control]: [[f64; 2]; 4]) -> [f64; 2] {
+        let [first, second] = INSTALLED;
+        let r1 = first.grams / TRIALS[0].grams;
+        let r2 = second_mass / TRIALS[1].grams;
+        let phase1 = (first.angle_deg - TRIALS[0].angle_deg).to_radians();
+        let phase2 = (second.angle_deg - TRIALS[1].angle_deg).to_radians();
+        let initial_factor =
+            (1.0 - r1 * phase1.cos() - r2 * phase2.cos()).hypot(r1 * phase1.sin() + r2 * phase2.sin());
+        std::array::from_fn(|i| initial_factor * initial[i] + r1 * trial1[i] + r2 * trial2[i] + control[i])
+    }
+
+    fn assert_support_spreads(
+        output: &egui::FullOutput,
+        [first, second]: [f64; 2],
+        exceeds: [bool; 2],
+        warning: egui::Color32,
+    ) {
+        for (i, (expected, exceeds)) in [first, second].into_iter().zip(exceeds).enumerate() {
+            let prefix = format!("Расхождение 1× · опора {} · ", i + 1);
+            let shape = text_shapes(output)
+                .find(|shape| shape.galley.job.text.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("нет поля {prefix}"));
+            let text = &shape.galley.job.text;
+            let (_, spread) = text.split_once(" · разброс по оборотам ").unwrap();
+            let (spread, verdict) = spread.split_once(" LSB при PGA 1 · ").unwrap();
+            let spread: f64 = spread.parse().unwrap();
+            assert!(
+                (spread - expected).abs() < 0.01,
+                "{text} · ожидалось {expected:.2}"
+            );
+            assert_eq!(
+                verdict,
+                if exceeds {
+                    "выше разброса"
+                } else {
+                    "в пределах разброса"
+                }
+            );
+            assert_eq!(
+                shape.galley.job.sections[0].format.color == warning,
+                exceeds,
+                "{text}"
+            );
+        }
+    }
+
     fn assert_rendered_weight(output: &egui::FullOutput, label: &str, mass_g: f64, angle_deg: f64) {
         let prefix = format!("{label} · ");
         let weight = text_shapes(output)
@@ -1924,7 +2003,8 @@ mod tests {
     fn balance_panel_moves_sensor_and_reuses_saved_matrix_for_trim() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        let mut ui = two_plane_panel(dir, &TwoPlaneRig::new(), true);
+        let mut ui = two_plane_panel(dir, &TwoPlaneRig::new(), true, TWO_PLANE_SCATTER);
+        let iq_spreads = two_plane_iq_spreads(&ui, true);
         let output = ui.scroll_down("Рассчитать");
         assert_rendered_weight(&output, "Корректирующий груз в плоскости 1", 4.0, 20.0);
         assert_rendered_weight(&output, "Корректирующий груз в плоскости 2", 2.5, 135.0);
@@ -1942,6 +2022,7 @@ mod tests {
         ui.click("Балансировка", 0);
         ui.click("Две плоскости", 0);
         ui.open_session("Ротор В");
+        let warning = ui.ctx.global_style().visuals.warn_fg_color;
         let output = ui.frame(Vec::new());
         assert_eq!(
             text_shapes(&output)
@@ -1950,7 +2031,8 @@ mod tests {
             6
         );
         for i in 6..8 {
-            ui.view_run(i, None);
+            let selection = ui.app.shared.lock().unwrap().recordings[i].selection.clone();
+            ui.view_run(i, selection);
             ui.click("Назначить", i);
         }
         ui.scroll_down("Контрольный · опора 2");
@@ -1980,10 +2062,13 @@ mod tests {
             );
             assert_shown_amplitudes(&output, &format!("Расхождение 1× · опора {support} · "), &[0.0]);
         }
+        let spreads = |second_mass| two_plane_spreads(second_mass, iq_spreads);
+        assert_support_spreads(&output, spreads(2.0), [false; 2], warning);
 
         ui.fill("2", "3");
         let output = ui.frame(Vec::new());
         assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
+        assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Расхождение 1×")));
         ui.click("Рассчитать", 0);
         let output = ui.scroll_down("Рассчитать");
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0]);
@@ -1993,6 +2078,7 @@ mod tests {
         // Лишний грамм во второй плоскости даёт расхождение по второму столбцу матрицы.
         assert_shown_amplitudes(&output, "Расхождение 1× · опора 1 · ", &[85.0]);
         assert_shown_amplitudes(&output, "Расхождение 1× · опора 2 · ", &[130.0]);
+        assert_support_spreads(&output, spreads(3.0), [true; 2], warning);
         assert_rendered_weight(&output, "Докоррекция в плоскости 1", 0.5, 20.0);
         assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.5, 135.0);
 
@@ -2018,11 +2104,56 @@ mod tests {
     }
 
     #[test]
+    fn balance_panel_compares_spread_per_channel_and_restores_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut ui = two_plane_panel(dir, &TwoPlaneRig::new(), false, TWO_PLANE_SCATTER);
+        let warning = ui.ctx.global_style().visuals.warn_fg_color;
+        let name = "Ротор с двумя каналами";
+        ui.name_session("Имя сеанса", name);
+        ui.click("Сохранить сеанс", 0);
+
+        let selection = ui.app.shared.lock().unwrap().recordings[3].selection.clone();
+        ui.view_run(3, selection);
+        ui.click("Назначить", 3);
+        for (mass, angle) in [("3,5", "20"), ("2,5", "135")] {
+            ui.fill("Масса", mass);
+            ui.fill("Угол", angle);
+        }
+        ui.click("Рассчитать", 0);
+        let spreads = two_plane_spreads(2.5, two_plane_iq_spreads(&ui, false));
+        let assert_comparison = |output: &egui::FullOutput| {
+            // Лишние 0,5 г во второй плоскости дают отклики 42,5 и 65 LSB.
+            assert_shown_amplitudes(output, "Расхождение 1× · опора 1 · ", &[42.5]);
+            assert_shown_amplitudes(output, "Расхождение 1× · опора 2 · ", &[65.0]);
+            assert_support_spreads(output, spreads, [true, false], warning);
+        };
+        assert_comparison(&ui.scroll_down("Рассчитать"));
+        ui.click("Добавить контрольный пуск", 0);
+        ui.click("Обновить сеанс", 0);
+
+        let session: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.join(format!("balance-2planes-session--{name}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(session["setup"]["acquisition"], "together");
+        let runs = &session["history"]["entries"][0]["runs"];
+        assert_eq!(runs["first"]["filename"], "036.parquet");
+        assert!(runs["second"].is_null());
+
+        let mut ui = Harness::new(dir, ui.app.shared.clone());
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_session(name);
+        assert_comparison(&ui.scroll_down("Рассчитать"));
+    }
+
+    #[test]
     fn restores_two_controls_with_moved_sensor_and_trims_selected_run() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let rig = TwoPlaneRig::new();
-        let mut ui = two_plane_panel(dir, &rig, true);
+        let mut ui = two_plane_panel(dir, &rig, true, [[0.0; 2]; 4]);
         let name = "Ротор с двумя опорами";
         let path = dir.join(format!("balance-2planes-session--{name}.json"));
         ui.name_session("Имя сеанса", name);
@@ -2038,7 +2169,7 @@ mod tests {
             }),
         ];
         let shared = ui.app.shared.clone();
-        for rec in rig.run(after, true, 38) {
+        for rec in rig.run(after, true, 38, [0.0; 2]) {
             let path = dir.join(&rec.filename);
             write_parquet(&path, &rec);
             shared
@@ -2171,7 +2302,7 @@ mod tests {
     #[test]
     fn balance_panel_warns_about_poor_condition() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ui = two_plane_panel(dir.path(), &TwoPlaneRig::nearly_singular(), false);
+        let mut ui = two_plane_panel(dir.path(), &TwoPlaneRig::nearly_singular(), false, [[0.0; 2]; 4]);
         let output = ui.frame(Vec::new());
         assert!(text_shapes(&output).any(|shape| {
             shape

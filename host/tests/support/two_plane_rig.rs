@@ -1,3 +1,4 @@
+use std::f64::consts::TAU;
 use std::path::Path;
 
 use vibro_receiver::recording_file::{
@@ -90,9 +91,15 @@ impl TwoPlaneRig {
         ])
     }
 
-    pub(super) fn run(&self, extra: [Option<Mass>; 2], moved_sensor: bool, number: u32) -> Vec<Recording> {
-        let signal = |support: [Rig; 2], psi| {
-            support
+    pub(super) fn run(
+        &self,
+        extra: [Option<Mass>; 2],
+        moved_sensor: bool,
+        number: u32,
+        iq_scatter: [f64; 2],
+    ) -> Vec<Recording> {
+        let signal = |support: [Rig; 2], scatter: f64, psi: f64| {
+            let mean: f64 = support
                 .into_iter()
                 .zip(UNBALANCE)
                 .zip(extra)
@@ -100,22 +107,35 @@ impl TwoPlaneRig {
                     rig.displacement(&[unbalance], psi)
                         + load.map_or(0.0, |mass| rig.displacement(&[mass], psi))
                 })
-                .sum()
+                .sum();
+            // Два полных оборота внутри выделения имеют отклонения ±A.
+            // Средний 1× сохраняется, а выборочное СКО равно A·√(2/(n−1)).
+            let delta = match psi.div_euclid(TAU) as i64 {
+                19 => scatter,
+                20 => -scatter,
+                _ => 0.0,
+            };
+            // Нуль синуса у метки уменьшает влияние интерполяции соседних сэмплов.
+            mean + delta * psi.sin()
         };
         let [first, second] = self.0;
+        let [scatter_first, scatter_second] = iq_scatter;
         let mut recordings = if moved_sensor {
             vec![
                 recording(8, &format!("{number:03}.parquet"), 5, |psi| {
-                    [signal(first, psi), 0.0]
+                    [signal(first, scatter_first, psi), 0.0]
                 }),
                 // Другое начало записи и другой PGA. Фазы по-прежнему связаны общей меткой.
                 recording(4, &format!("{:03}.parquet", number + 1), 16, |psi| {
-                    [signal(second, psi), 0.0]
+                    [signal(second, scatter_second, psi), 0.0]
                 }),
             ]
         } else {
             vec![recording(8, &format!("{number:03}.parquet"), 5, |psi| {
-                [signal(first, psi), signal(second, psi)]
+                [
+                    signal(first, scatter_first, psi),
+                    signal(second, scatter_second, psi),
+                ]
             })]
         };
         for (i, rec) in recordings.iter_mut().enumerate() {
@@ -127,7 +147,12 @@ impl TwoPlaneRig {
         recordings
     }
 
-    pub(super) fn write_runs(&self, dir: &Path, moved_sensor: bool) -> Vec<Recording> {
+    pub(super) fn write_runs(
+        &self,
+        dir: &Path,
+        moved_sensor: bool,
+        iq_scatter: [[f64; 2]; 4],
+    ) -> Vec<Recording> {
         [
             [None, None],
             [Some(TRIALS[0]), None],
@@ -136,7 +161,8 @@ impl TwoPlaneRig {
         ]
         .into_iter()
         .zip([30, 32, 34, 36])
-        .flat_map(|(load, num)| self.run(load, moved_sensor, num))
+        .zip(iq_scatter)
+        .flat_map(|((load, num), scatter)| self.run(load, moved_sensor, num, scatter))
         .inspect(|rec| write_parquet(&dir.join(&rec.filename), rec))
         .collect()
     }
