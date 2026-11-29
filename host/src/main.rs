@@ -29,6 +29,7 @@ use vibro_protocol::{
     Command,
     Sample,
 };
+use vibro_receiver::capture_summary::CaptureSummary;
 use vibro_receiver::order_tracking::{
     Channel,
     OrderPoint,
@@ -343,6 +344,11 @@ impl Default for SectionState {
     }
 }
 
+struct RecordingListEntry {
+    label:    String,
+    filename: String,
+}
+
 struct VibroApp {
     shared:              Arc<Mutex<Shared>>,
     recordings_dir:      PathBuf,
@@ -379,11 +385,9 @@ struct VibroApp {
     /// Буфер редактирования комментария для текущей выбранной записи.
     /// Синхронизируется с rec_comments при смене выбора.
     editing_comment:     String,
-    /// Кеш списка записей: (имя без .parquet, filename).
-    /// Пересчитывается только когда длина recordings изменилась.
-    rec_list_cache:      Vec<(String, String)>,
-    /// Длина recordings на момент последнего пересчёта кеша.
-    rec_list_cached_len: usize,
+    /// Подписанные строки списка. Покрытие завершённой записи не меняется
+    /// при редактировании её выделения или комментария.
+    rec_list_cache:      Vec<RecordingListEntry>,
     /// Кеш средних 1x-векторов CH0 по selection-области: recording idx → VibroVector.
     /// Заполняется при просмотре записи с выделением.
     rec_mean_1x:         std::collections::HashMap<usize, vibro_analysis::math::complex::VibroVector>,
@@ -398,7 +402,8 @@ impl VibroApp {
         let shared = Arc::new(Mutex::new(Shared::new()));
 
         // Загрузить ранее сохранённые записи с диска.
-        let loaded = load_all_recordings();
+        let recordings_dir = recording::recordings_dir();
+        let loaded = load_all_recordings(&recordings_dir);
         shared.lock().unwrap().recordings = loaded;
 
         // Начальные желаемые настройки ADC — TCP-поток отправит их firmware при коннекте.
@@ -419,7 +424,7 @@ impl VibroApp {
             shared.clone(),
             sections,
             load_comments(),
-            recording::recordings_dir(),
+            recordings_dir,
         );
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || tcp_listener_thread(shared, ctx));
@@ -464,13 +469,85 @@ impl VibroApp {
             rec_comments,
             editing_comment,
             rec_list_cache: Vec::new(),
-            rec_list_cached_len: n_loaded + 1, // +1 чтобы первый кадр пересчитал кеш
             rec_mean_1x: std::collections::HashMap::new(),
             run_estimate: None,
             steady_windows: None,
             chart_channel: Channel::Ch0,
             prev_rec_count: n_loaded,
         }
+    }
+
+    fn show_recording_list(&mut self, ui: &mut egui::Ui) {
+        {
+            let sh = self.shared.lock().unwrap();
+            // Завершённые записи добавляются в конец списка. Их метаданные
+            // покрытия больше не меняются, поэтому считаем подпись один раз.
+            let new_recordings = &sh.recordings[self.rec_list_cache.len()..];
+            self.rec_list_cache.extend(new_recordings.iter().map(|rec| {
+                let display = if rec.filename.is_empty() {
+                    "new"
+                } else {
+                    rec.filename.strip_suffix(".parquet").unwrap_or(&rec.filename)
+                };
+                let coverage = rec
+                    .capture
+                    .as_ref()
+                    .map_or("покрытие журнала неизвестно", |capture| {
+                        CaptureSummary::new(capture, &rec.samples).coverage_title()
+                    });
+                RecordingListEntry {
+                    label:    format!("{display} · {coverage}"),
+                    filename: rec.filename.clone(),
+                }
+            }));
+        }
+
+        ui.label("Recordings:");
+        egui::ScrollArea::vertical()
+            .max_height(120.0)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .id_salt("rec_list")
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if ui.selectable_label(self.view_recording.is_none(), "Live").clicked() {
+                    self.switch_recording(None);
+                }
+                // Свежие записи сверху, индексы совпадают с Shared::recordings.
+                for i in (0..self.rec_list_cache.len()).rev() {
+                    let entry = &self.rec_list_cache[i];
+                    let is_sel = self.view_recording == Some(i);
+                    let text = if let Some(vv) = self.rec_mean_1x.get(&i) {
+                        let font = egui::FontId::proportional(13.0);
+                        let mut job = egui::text::LayoutJob::default();
+                        let mut append = |text: &str, color| {
+                            job.append(
+                                text,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: font.clone(),
+                                    color,
+                                    ..Default::default()
+                                },
+                            );
+                        };
+                        append(&entry.label, egui::Color32::from_gray(160));
+                        append(
+                            &format!(" {}", format_amp_k(vv.amplitude)),
+                            egui::Color32::from_rgb(255, 100, 100),
+                        );
+                        append(
+                            &format!(" {:.0}deg", vv.phase_deg()),
+                            egui::Color32::from_rgb(100, 220, 100),
+                        );
+                        egui::WidgetText::from(job)
+                    } else {
+                        egui::WidgetText::from(entry.label.as_str())
+                    };
+                    if ui.add(egui::Button::selectable(is_sel, text).wrap()).clicked() {
+                        self.switch_recording(Some(i));
+                    }
+                }
+            });
     }
 
     /// Сохранить текущее выделение в Recording (+ перезаписать parquet),
@@ -882,70 +959,12 @@ impl eframe::App for VibroApp {
 
                         ui.add_space(4.0);
 
-                        // Обновить кеш списка только при изменении числа записей.
-                        {
-                            let sh = self.shared.lock().unwrap();
-                            if sh.recordings.len() != self.rec_list_cached_len {
-                                self.rec_list_cache = sh.recordings.iter().map(|r| {
-                                    let display = if r.filename.is_empty() {
-                                        "new".to_string()
-                                    } else {
-                                        r.filename.strip_suffix(".parquet").unwrap_or(&r.filename).to_string()
-                                    };
-                                    (display, r.filename.clone())
-                                }).collect();
-                                self.rec_list_cached_len = sh.recordings.len();
-                            }
-                        }
-
-                        // Recordings list (обратный порядок — свежие сверху).
-                        ui.label("Recordings:");
-                        let n_recs = self.rec_list_cache.len();
-                        egui::ScrollArea::vertical()
-                            .max_height(120.0)
-                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                            .id_salt("rec_list")
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                if ui
-                                    .selectable_label(self.view_recording.is_none(), "Live")
-                                    .clicked()
-                                {
-                                    self.switch_recording(None);
-                                }
-                                // Обратный порядок: свежие записи сверху.
-                                for i in (0..n_recs).rev() {
-                                    let is_sel = self.view_recording == Some(i);
-                                    let label = &self.rec_list_cache[i].0;
-
-                                    // Средний 1x из selection: имя + амплитуда (красный) + фаза (зелёный).
-                                    let clicked = if let Some(vv) = self.rec_mean_1x.get(&i) {
-                                        let amp_str = format_amp_k(vv.amplitude);
-                                        let phase_str = format!("{:.0}deg", vv.phase_deg());
-                                        let font = egui::FontId::proportional(13.0);
-                                        let amp_color = egui::Color32::from_rgb(255, 100, 100);
-                                        let phase_color = egui::Color32::from_rgb(100, 220, 100);
-                                        let dim = egui::Color32::from_gray(160);
-
-                                        let mut job = egui::text::LayoutJob::default();
-                                        job.append(label, 0.0, egui::TextFormat { font_id: font.clone(), color: dim, ..Default::default() });
-                                        job.append(&format!(" {}", amp_str), 0.0, egui::TextFormat { font_id: font.clone(), color: amp_color, ..Default::default() });
-                                        job.append(&format!(" {}", phase_str), 0.0, egui::TextFormat { font_id: font.clone(), color: phase_color, ..Default::default() });
-                                        ui.selectable_label(is_sel, job).clicked()
-                                    } else {
-                                        ui.selectable_label(is_sel, label).clicked()
-                                    };
-
-                                    if clicked {
-                                        self.switch_recording(Some(i));
-                                    }
-                                }
-                            });
+                        self.show_recording_list(ui);
 
                         // Комментарий к выбранной записи.
                         if let Some(idx) = self.view_recording {
-                            if let Some((_, fname)) = self.rec_list_cache.get(idx) {
-                                let fname = fname.clone();
+                            if let Some(entry) = self.rec_list_cache.get(idx) {
+                                let fname = entry.filename.clone();
                                 ui.add_space(4.0);
                                 ui.label("Comment:");
                                 let resp = ui.add(
@@ -1590,6 +1609,136 @@ mod tests {
             flags: if keyphasor { Sample::KEYPHASOR_FLAG } else { 0 },
             tick:  0,
         }
+    }
+
+    #[test]
+    fn recording_list_capture_coverage() {
+        use vibro_analysis::math::complex::VibroVector;
+        use vibro_protocol::{
+            CaptureEpoch,
+            CaptureEvent,
+            CaptureJournalGap,
+        };
+        use vibro_receiver::recording_file::{
+            ReceivedPeriod,
+            Recording,
+            write_parquet,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = 1_u64 << 32;
+        let step = 8_000;
+        let selection = Selection { t_from: 0.0, t_to: 0.0005 };
+        let rate = SampleRateHz(2000);
+        // Пишем файлы в порядке, отличном от порядка показа.
+        for (number, coverage) in [(2, Some(false)), (4, Some(true)), (1, None), (3, Some(true))] {
+            let start = base + number * 100_000;
+            let end = start + 2 * step;
+            let filename = format!("{number:03}.parquet");
+            let capture = coverage.map(|covered| RecordingCapture {
+                periods: vec![ReceivedPeriod {
+                    epoch:       Some(CaptureEpoch(1)),
+                    sample_rate: rate,
+                    pga:         1,
+                    ticks:       start..=end,
+                }],
+                events: if number == 3 {
+                    vec![CaptureEvent::JournalGap(CaptureJournalGap {
+                        first_tick:          start + step,
+                        last_tick:           start + step,
+                        omitted_transitions: 1,
+                        losses:              Default::default(),
+                    })]
+                } else {
+                    Vec::new()
+                },
+                frame_gaps: None,
+                journal_coverage: covered.then_some(start..end + 1),
+                ended_by_disconnect: false,
+            });
+            write_parquet(
+                &dir.path().join(&filename),
+                &Recording {
+                    samples: (0..3)
+                        .map(|i| Sample {
+                            tick: start + i * step,
+                            ..sample(1, 0, false)
+                        })
+                        .collect(),
+                    sample_rate: rate,
+                    pga: 1,
+                    capture,
+                    kp_ticks: Vec::new(),
+                    filename,
+                    selection: (number == 3).then(|| selection.clone()),
+                },
+            );
+        }
+
+        let mut shared = Shared::new();
+        shared.recordings = load_all_recordings(dir.path());
+        let mut app = VibroApp::from_shared(
+            Arc::new(Mutex::new(shared)),
+            SectionState::default(),
+            [("003.parquet".into(), "Пробная запись".into())].into(),
+            dir.path().into(),
+        );
+        assert_eq!(app.view_recording, Some(3));
+        app.rec_mean_1x.insert(2, VibroVector::new(2500.0, 0.0));
+        let ctx = egui::Context::default();
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(450.0, 300.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_recording_list(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let output = render(Vec::new());
+        let rows: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else { return None };
+                let bounds = text.visual_bounding_rect();
+                clipped.clip_rect.contains_rect(bounds).then_some((text.galley.text(), bounds))
+            })
+            .collect();
+        assert_eq!(
+            rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            [
+                "Recordings:",
+                "Live",
+                "004 · полное покрытие журнала",
+                "003 · неполное покрытие журнала 2.5k 0deg",
+                "002 · нет подтверждённого покрытия журнала",
+                "001 · покрытие журнала неизвестно",
+            ]
+        );
+
+        let pos = rows[3].1.center();
+        for pressed in [true, false] {
+            render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_eq!(app.view_recording, Some(2));
+        assert_eq!(app.view_data().unwrap().start_tick(), base + 300_000);
+        assert_eq!(app.chart.selection, Some(selection));
+        assert_eq!(app.editing_comment, "Пробная запись");
     }
 
     #[test]

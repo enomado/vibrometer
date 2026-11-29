@@ -94,14 +94,13 @@ pub(crate) fn resave_recording(dir: &Path, rec: &Recording) {
     write_parquet(&path, rec);
 }
 
-/// Загрузить все записи из recordings/ (сортировка по имени файла).
-pub(crate) fn load_all_recordings() -> Vec<Recording> {
-    let dir = recordings_dir();
+/// Загрузить все записи из каталога (сортировка по имени файла).
+pub(crate) fn load_all_recordings(dir: &Path) -> Vec<Recording> {
     if !dir.exists() {
         return Vec::new();
     }
 
-    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
         .unwrap()
         .flatten()
         .map(|e| e.path())
@@ -768,7 +767,7 @@ mod tests {
 
         use super::load_all_recordings;
 
-        let recordings = load_all_recordings();
+        let recordings = load_all_recordings(&super::recordings_dir());
         if recordings.is_empty() {
             eprintln!("no recordings found, skipping");
             return;
