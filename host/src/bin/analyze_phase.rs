@@ -83,7 +83,7 @@ struct Cli {
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
 
-    /// Показать целостность всей записи без оценки 1×.
+    /// Показать целостность всей записи, события журнала и пропуски кадров без оценки 1×.
     #[arg(long, conflicts_with_all = ["list_windows", "list_revolutions"])]
     capture_summary: bool,
 }

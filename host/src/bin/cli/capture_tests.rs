@@ -1,17 +1,21 @@
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 use vibro_protocol::{
     CaptureEpoch,
     CaptureEvent,
+    CaptureFault,
     CaptureJournalGap,
     CaptureLoss,
     CaptureLossKind,
     CaptureLosses,
+    CapturePause,
     CaptureState,
 };
 use vibro_receiver::recording_file::{
     self,
+    ReceivedFrameGap,
     write_parquet,
 };
 use vibro_types::SampleRateHz;
@@ -142,7 +146,25 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
         lines.next().unwrap().ends_with("Целостность всей записи"),
         "{out}"
     );
-    assert_eq!(lines.collect::<Vec<_>>(), expected);
+    assert_eq!(
+        lines
+            .take_while(|line| *line != "Число пропущенных кадров данных неизвестно")
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+fn read_capture_summary(dir: &Path) -> String {
+    let cli = Cli::try_parse_from([
+        "analyze-phase",
+        "--dir",
+        dir.to_str().unwrap(),
+        "--capture-summary",
+    ])
+    .unwrap();
+    let mut out = Vec::new();
+    assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+    String::from_utf8(out).unwrap()
 }
 
 #[test]
@@ -151,22 +173,155 @@ fn capture_summary_marks_missing_journal_on_legacy_parquet() {
     let mut rec = legacy_recording(&recording_with_gain_change());
     rec.kp_ticks.clear();
     write_parquet(&dir.path().join("001.parquet"), &rec);
-    let cli = Cli::try_parse_from([
-        "analyze-phase",
-        "--dir",
-        dir.path().to_str().unwrap(),
-        "--capture-summary",
-    ])
-    .unwrap();
-    let mut out = Vec::new();
-    assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
-    let out = String::from_utf8(out).unwrap();
+    let out = read_capture_summary(dir.path());
     let lines: Vec<_> = out.lines().skip(1).map(str::trim).collect();
     assert_eq!(
         lines,
         [
             "Принято сэмплов · 480",
             "Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно",
+            "Число пропущенных кадров данных неизвестно",
         ]
     );
+}
+
+#[test]
+fn capture_timeline_orders_events_and_clips_gaps_to_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = recording_with_gain_change();
+    rec.kp_ticks.clear();
+    rec.selection = Some(window_between(BOUNDARY, END));
+    let recovering = BOUNDARY - 32_000;
+    rec.samples
+        .retain(|sample| sample.tick < recovering || sample.tick >= BOUNDARY);
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=recovering - 8000;
+    capture.events = vec![
+        CaptureEvent::Transition {
+            tick:  BOUNDARY,
+            state: CaptureState::Armed {
+                epoch:       CaptureEpoch(2),
+                sample_rate: SampleRateHz(1000),
+                pga:         8,
+            },
+        },
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          END - 16_000,
+            last_tick:           END + 16_000,
+            omitted_transitions: 0,
+            losses:              CaptureLosses::default(),
+        }),
+        CaptureEvent::Loss(CaptureLoss {
+            kind:       CaptureLossKind::SampleSpi,
+            first_tick: recovering - 8000,
+            last_tick:  recovering - 1,
+            count:      1,
+        }),
+        CaptureEvent::Transition {
+            tick:  END + 32_000,
+            state: CaptureState::Paused(CapturePause::Reconfiguration),
+        },
+        CaptureEvent::Transition {
+            tick:  recovering,
+            state: CaptureState::Paused(CapturePause::Recovering(CaptureFault::Spi)),
+        },
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          BASE - 16_000,
+            last_tick:           BASE + 15_999,
+            omitted_transitions: 2,
+            losses:              CaptureLosses::default(),
+        }),
+    ];
+    write_parquet(&dir.path().join("001.parquet"), &rec);
+
+    let out = read_capture_summary(dir.path());
+    let (_, timeline) = out
+        .split_once("Хронология журнала захвата (секунды от начала записи)\n")
+        .unwrap();
+    assert_eq!(
+        timeline.lines().map(str::trim).collect::<Vec<_>>(),
+        [
+            format!(
+                "тики {BASE}–{} · 0.000000000–0.001000000 с · пропуск журнала на тиках {}–{} · пропущено переходов 2 · длительность 16000 тиков (0.001000000 с)",
+                BASE + 16_000,
+                BASE - 16_000,
+                BASE + 15_999
+            ),
+            format!(
+                "тики {}–{recovering} · 0.237500000–0.238000000 с · ошибки чтения RDATA (1) на тиках {}–{} · длительность 8000 тиков (0.000500000 с)",
+                recovering - 8000,
+                recovering - 8000,
+                recovering - 1
+            ),
+            format!(
+                "тики {recovering}–{BOUNDARY} · 0.238000000–0.240000000 с · Восстановление · пауза захвата (ошибка SPI), тик {recovering} · длительность 32000 тиков (0.002000000 с)"
+            ),
+            format!("0.240000000 с · Допуск DRDY · эпоха 2 · тик {BOUNDARY}"),
+            format!(
+                "тики {}–{END} · 0.479000000–0.480000000 с · пропуск журнала на тиках {}–{} · пропущено переходов 0 · длительность 16000 тиков (0.001000000 с)",
+                END - 16_000,
+                END - 16_000,
+                END + 16_000
+            ),
+        ]
+    );
+}
+
+#[test]
+fn capture_summary_frame_gaps_keep_counts_separate_from_rdata_losses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    let mut rec = recording_with_gain_change();
+    let capture = rec.capture.as_mut().unwrap();
+    capture.events.push(CaptureEvent::Loss(CaptureLoss {
+        kind:       CaptureLossKind::SampleSpi,
+        first_tick: BASE + 8000,
+        last_tick:  BASE + 8000,
+        count:      3,
+    }));
+    let gaps = vec![
+        ReceivedFrameGap {
+            missing_frames: 5,
+            before_tick:    BASE,
+            after_tick:     BASE + 8000,
+        },
+        ReceivedFrameGap {
+            missing_frames: 2,
+            before_tick:    BOUNDARY,
+            after_tick:     BOUNDARY + 16_000,
+        },
+    ];
+    for (gaps, expected) in [
+        (
+            Some(gaps),
+            vec![
+                "Пропущено кадров данных · 7".to_string(),
+                format!("Кадров 5 · тики соседних сэмплов {BASE}–{}", BASE + 8000),
+                format!(
+                    "Кадров 2 · тики соседних сэмплов {BOUNDARY}–{}",
+                    BOUNDARY + 16_000
+                ),
+            ],
+        ),
+        (Some(Vec::new()), vec!["Пропущено кадров данных · 0".to_string()]),
+        (
+            None,
+            vec!["Число пропущенных кадров данных неизвестно".to_string()],
+        ),
+    ] {
+        rec.capture.as_mut().unwrap().frame_gaps = gaps;
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        let lines: Vec<_> = out.lines().map(str::trim).collect();
+        assert!(lines.contains(&"Ошибки RDATA · 3"), "{out}");
+        let frame_rows: Vec<_> = lines
+            .into_iter()
+            .filter(|line| {
+                line.starts_with("Кадров ")
+                    || line.starts_with("Пропущено кадров данных")
+                    || line.starts_with("Число пропущенных кадров данных")
+            })
+            .collect();
+        assert_eq!(frame_rows, expected);
+    }
 }

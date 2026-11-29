@@ -8,7 +8,10 @@ use vibro_protocol::{
     CaptureState,
     Sample,
 };
-use vibro_receiver::capture_summary::journal_bounds;
+use vibro_receiver::capture_summary::{
+    clip_capture_ticks,
+    journal_bounds,
+};
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::SYSTIMER_HZ;
 use vibro_receiver::run_estimate::capture::{
@@ -230,12 +233,10 @@ impl<'a> CapturePlot<'a> {
     }
 }
 
-// У перехода может быть пустой диапазон. В этом случае на шкалу
-// и в хронологию попадает сам тик перехода, в том числе первый тик записи.
 fn capture_mark_times(cut: &Range<u64>, recording: &RangeInclusive<u64>) -> Option<Range<f64>> {
-    let (start, end) = (*recording.start(), *recording.end());
-    (cut.start <= end && (cut.start >= start || cut.end > start))
-        .then(|| seconds(cut.start.max(start), start)..seconds(cut.end.min(end), start))
+    let ticks = clip_capture_ticks(cut, recording)?;
+    let start = *recording.start();
+    Some(seconds(ticks.start, start)..seconds(ticks.end, start))
 }
 
 fn samples_in<'a>(samples: &'a [Sample], ticks: &Range<u64>) -> &'a [Sample] {

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt;
 use std::fs::File;
 use std::ops::{
     Range,
@@ -83,6 +84,16 @@ pub struct ReceivedFrameGap {
     /// Тики соседних принятых сэмплов по обе стороны пропуска.
     pub before_tick:    u64,
     pub after_tick:     u64,
+}
+
+impl fmt::Display for ReceivedFrameGap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Кадров {} · тики соседних сэмплов {}–{}",
+            self.missing_frames, self.before_tick, self.after_tick
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

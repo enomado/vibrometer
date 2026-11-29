@@ -1,34 +1,20 @@
-use std::ops::{
-    Range,
-    RangeInclusive,
-};
+use std::ops::Range;
 
 use eframe::egui;
-use vibro_protocol::{
-    CapturePause,
-    CaptureState,
-};
 use vibro_receiver::capture_summary::{
     CaptureSummary,
+    FrameGaps,
     LOSS_BOUNDARY_NOTE,
     LossCount,
+    UNKNOWN_FRAME_GAPS,
 };
-use vibro_receiver::recording_file::{
-    ReceivedFrameGap,
-    RecordingCapture,
-    Selection,
-};
+use vibro_receiver::recording_file::Selection;
 use vibro_receiver::run_estimate::capture::{
-    CaptureIssue,
     VerifiedCaptureRange,
-    journal_cuts,
     verified_capture_ranges_with_settings,
 };
 
-use super::{
-    capture_mark_times,
-    seconds,
-};
+use super::seconds;
 use crate::ViewData;
 
 pub(crate) enum Action {
@@ -50,16 +36,13 @@ fn show_losses(ui: &mut egui::Ui, losses: &[LossCount]) {
 
 fn show_journal_timeline(
     ui: &mut egui::Ui,
-    capture: &RecordingCapture,
-    ticks: RangeInclusive<u64>,
+    summary: &CaptureSummary<'_>,
+    start_tick: u64,
 ) -> Option<Range<f64>> {
     egui::CollapsingHeader::new("Хронология журнала захвата")
         .show(ui, |ui| {
-            let cuts: Vec<_> = journal_cuts(capture, ticks.end().saturating_add(1))
-                .into_iter()
-                .filter_map(|cut| capture_mark_times(&cut.ticks, &ticks).map(|times| (cut.issue, times)))
-                .collect();
-            if cuts.is_empty() {
+            let timeline = summary.journal_timeline();
+            if timeline.is_empty() {
                 ui.label("В границах записи нет событий журнала");
                 return None;
             }
@@ -67,40 +50,18 @@ fn show_journal_timeline(
             egui::ScrollArea::both()
                 .id_salt("capture_journal")
                 .max_height(180.0)
-                .show_rows(ui, row_height, cuts.len(), |ui, rows| {
+                .show_rows(ui, row_height, timeline.len(), |ui, rows| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     let mut show = None;
-                    for (issue, times) in &cuts[rows] {
-                        let label = match issue {
-                            CaptureIssue::Transition {
-                                tick,
-                                state: CaptureState::Armed { epoch, .. },
-                            } => {
-                                format!("Допуск DRDY · эпоха {} · тик {tick}", epoch.0)
-                            }
-                            CaptureIssue::Transition {
-                                state: CaptureState::Paused(CapturePause::Recovering(_)),
-                                ..
-                            } => {
-                                format!("Восстановление · {issue}")
-                            }
-                            CaptureIssue::Transition {
-                                state: CaptureState::Paused(CapturePause::Stopped(_)),
-                                ..
-                            } => {
-                                format!("Остановка · {issue}")
-                            }
-                            CaptureIssue::JournalGap(gap) => {
-                                format!("{issue} · пропущено переходов {}", gap.omitted_transitions)
-                            }
-                            issue => issue.to_string(),
-                        };
+                    for entry in &timeline[rows] {
                         if ui
-                            .link(label)
+                            .link(entry.to_string())
                             .on_hover_text("Показать событие на графике")
                             .clicked()
                         {
-                            show = Some(times.clone());
+                            let from = seconds(entry.ticks.start, start_tick);
+                            let to = seconds(entry.ticks.end, start_tick);
+                            show = Some(from..to);
                         }
                     }
                     show
@@ -111,16 +72,15 @@ fn show_journal_timeline(
         .flatten()
 }
 
-fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<&[ReceivedFrameGap]>) {
-    let Some(gaps) = gaps else {
-        ui.label("Число пропущенных кадров данных неизвестно");
+fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<FrameGaps<'_>>) {
+    let Some(FrameGaps { gaps, total }) = gaps else {
+        ui.label(UNKNOWN_FRAME_GAPS);
         return;
     };
     if gaps.is_empty() {
         ui.label("Пропущено кадров данных · 0");
         return;
     }
-    let total: u128 = gaps.iter().map(|gap| u128::from(gap.missing_frames)).sum();
     egui::CollapsingHeader::new(format!("Пропущено кадров данных · {total}"))
         .id_salt("receiver_frame_gaps")
         .show(ui, |ui| {
@@ -130,10 +90,7 @@ fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<&[ReceivedFrameGap]>) {
                 .max_height(180.0)
                 .show_rows(ui, row_height, gaps.len(), |ui, rows| {
                     for gap in &gaps[rows] {
-                        ui.label(format!(
-                            "Кадров {} · тики соседних сэмплов {}–{}",
-                            gap.missing_frames, gap.before_tick, gap.after_tick
-                        ));
+                        ui.label(gap.to_string());
                     }
                 });
         });
@@ -245,8 +202,8 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                 }
             });
             if !view.samples.is_empty() {
-                show_frame_gaps(ui, capture.frame_gaps.as_deref());
-                if let Some(times) = show_journal_timeline(ui, capture, view.start_tick()..=view.end_tick()) {
+                show_frame_gaps(ui, summary.frame_gaps());
+                if let Some(times) = show_journal_timeline(ui, &summary, view.start_tick()) {
                     return Some(Action::ShowJournalEvent(times));
                 }
             }

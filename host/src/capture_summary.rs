@@ -10,12 +10,16 @@ use vibro_protocol::{
     CaptureEpoch,
     CaptureEvent,
     CaptureLosses,
+    CapturePause,
     CaptureState,
     Sample,
 };
 use vibro_types::SampleRateHz;
 
-use crate::recording_file::RecordingCapture;
+use crate::recording_file::{
+    ReceivedFrameGap,
+    RecordingCapture,
+};
 use crate::run_estimate::capture::{
     CaptureIssue,
     journal_cuts,
@@ -59,6 +63,72 @@ impl<'a> CaptureSummary<'a> {
     pub fn losses(&self) -> Option<[LossCount; 5]> {
         (!self.samples.is_empty()).then(|| count_losses(&self.capture.events, &self.recording_ticks))
     }
+
+    pub fn journal_timeline(&self) -> Vec<JournalEntry> {
+        let (Some(first), Some(last)) = (self.samples.first(), self.samples.last()) else {
+            return Vec::new();
+        };
+        let bounds = first.tick..=last.tick;
+        journal_cuts(self.capture, self.recording_ticks.end)
+            .into_iter()
+            .filter_map(|cut| {
+                Some(JournalEntry {
+                    ticks: clip_capture_ticks(&cut.ticks, &bounds)?,
+                    issue: cut.issue,
+                })
+            })
+            .collect()
+    }
+
+    pub fn frame_gaps(&self) -> Option<FrameGaps<'a>> {
+        let gaps = self.capture.frame_gaps.as_deref()?;
+        let total = gaps.iter().map(|gap| u128::from(gap.missing_frames)).sum();
+        Some(FrameGaps { gaps, total })
+    }
+}
+
+pub struct FrameGaps<'a> {
+    pub gaps:  &'a [ReceivedFrameGap],
+    pub total: u128,
+}
+
+pub const UNKNOWN_FRAME_GAPS: &str = "Число пропущенных кадров данных неизвестно";
+
+pub struct JournalEntry {
+    pub ticks: Range<u64>,
+    pub issue: CaptureIssue,
+}
+
+impl fmt::Display for JournalEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.issue {
+            CaptureIssue::Transition {
+                tick,
+                state: CaptureState::Armed { epoch, .. },
+            } => write!(f, "Допуск DRDY · эпоха {} · тик {tick}", epoch.0),
+            issue @ CaptureIssue::Transition {
+                state: CaptureState::Paused(CapturePause::Recovering(_)),
+                ..
+            } => write!(f, "Восстановление · {issue}"),
+            issue @ CaptureIssue::Transition {
+                state: CaptureState::Paused(CapturePause::Stopped(_)),
+                ..
+            } => write!(f, "Остановка · {issue}"),
+            issue @ CaptureIssue::JournalGap(gap) => {
+                write!(f, "{issue} · пропущено переходов {}", gap.omitted_transitions)
+            }
+            issue => write!(f, "{issue}"),
+        }
+    }
+}
+
+/// Видимые границы события на шкале от первого до последнего сэмпла.
+/// Пустой диапазон перехода отображается точкой, включая оба края записи.
+pub fn clip_capture_ticks(cut: &Range<u64>, recording: &RangeInclusive<u64>) -> Option<Range<u64>> {
+    let (start, end) = (*recording.start(), *recording.end());
+    let from = cut.start.max(start);
+    let to = cut.end.min(end);
+    (from <= to && (cut.start >= start || cut.end > start)).then_some(from..to)
 }
 
 pub struct Period<'a> {
