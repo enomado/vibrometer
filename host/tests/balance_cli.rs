@@ -15,8 +15,10 @@ use capture_rig::{
     window_between,
 };
 use control_history_rig::{
+    PHASE_ROWS,
     adjacent_control_interval,
     write_adjacent_control,
+    write_phase_history,
 };
 use rig::{
     Mass,
@@ -429,6 +431,20 @@ fn compare_adjacent_controls_cli_one_plane() {
         "{selected}"
     );
     assert!(adjacent_control_rows(&selected).is_empty(), "{selected}");
+}
+
+#[test]
+fn compare_adjacent_control_phases_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    write_phase_history(dir.path());
+
+    let stdout = assert_success(cli(dir.path(), &["replay-one-plane", session_rig::NAME, "--history"]));
+    let phases: Vec<_> = stdout.lines().filter(|line| line.starts_with("Сравнение фаз 1×")).collect();
+    assert_eq!(phases, PHASE_ROWS);
+    assert!(stdout.contains(&format!("Сравнение 1× · пуск 4 → 5 · {ADJACENT_RPM_MISMATCH}")));
+
+    let selected = assert_success(cli(dir.path(), &["replay-one-plane", session_rig::NAME]));
+    assert!(!selected.contains("Сравнение фаз 1×"), "{selected}");
 }
 
 #[test]

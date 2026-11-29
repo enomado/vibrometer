@@ -116,12 +116,90 @@ impl fmt::Display for AmplitudeComparison {
     }
 }
 
+/// Угловой интервал 1× на окружности, заданный центром и полушириной.
+#[derive(Clone, Copy)]
+enum PhaseInterval {
+    Bounded {
+        center:     AngleRad,
+        half_width: AngleRad,
+    },
+    Undefined,
+}
+
+impl PhaseInterval {
+    fn from_run(run: &RunMeasurement) -> Self {
+        disk_phase_half_width(run.vector.amplitude, run.iq_std).map_or(Self::Undefined, |half_width| {
+            Self::Bounded {
+                center: AngleRad::new(run.vector.phase),
+                half_width,
+            }
+        })
+    }
+}
+
+impl fmt::Display for PhaseInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Bounded { center, half_width } => {
+                write!(
+                    f,
+                    "{:.1}° ± {:.1}°",
+                    center.to_degrees().as_f64().rem_euclid(360.0),
+                    half_width.to_degrees().as_f64(),
+                )
+            }
+            Self::Undefined => write!(f, "фаза не определена"),
+        }
+    }
+}
+
+pub struct PhaseComparison {
+    before: PhaseInterval,
+    after:  PhaseInterval,
+}
+
+impl PhaseComparison {
+    fn between(before: &RunMeasurement, after: &RunMeasurement) -> Self {
+        Self {
+            before: PhaseInterval::from_run(before),
+            after:  PhaseInterval::from_run(after),
+        }
+    }
+}
+
+impl fmt::Display for PhaseComparison {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let verdict = match (self.before, self.after) {
+            (
+                PhaseInterval::Bounded {
+                    center: before,
+                    half_width: a,
+                },
+                PhaseInterval::Bounded {
+                    center: after,
+                    half_width: b,
+                },
+            ) => {
+                // Кратчайшая дуга учитывает перекрытие через 0°.
+                let distance = AngleRad::new(after - before).normalized().as_f64().abs();
+                if distance <= a.as_f64() + b.as_f64() {
+                    "интервалы перекрываются"
+                } else {
+                    "сдвиг различим"
+                }
+            }
+            _ => "сдвиг фазы не определён",
+        };
+        write!(f, "{verdict} · {} → {}", self.before, self.after)
+    }
+}
+
 /// Сравнение соседних контрольных пусков на одной опоре.
 pub struct AdjacentControlComparison {
     before:    Rpm,
     after:     Rpm,
     change:    f64,
-    amplitude: Option<AmplitudeComparison>,
+    intervals: Option<(AmplitudeComparison, PhaseComparison)>,
 }
 
 impl AdjacentControlComparison {
@@ -131,18 +209,26 @@ impl AdjacentControlComparison {
             before: before.rpm,
             after: after.rpm,
             change,
-            amplitude: (change.abs() <= MAX_BALANCE_RPM_CHANGE)
-                .then(|| AmplitudeComparison::between(before, after)),
+            intervals: (change.abs() <= MAX_BALANCE_RPM_CHANGE).then(|| {
+                (
+                    AmplitudeComparison::between(before, after),
+                    PhaseComparison::between(before, after),
+                )
+            }),
         }
     }
 
     /// При превышении допуска по оборотам интервалы 1× несопоставимы.
     pub fn amplitude(&self) -> Option<&AmplitudeComparison> {
-        self.amplitude.as_ref()
+        self.intervals.as_ref().map(|(amplitude, _)| amplitude)
+    }
+
+    pub fn phase(&self) -> Option<&PhaseComparison> {
+        self.intervals.as_ref().map(|(_, phase)| phase)
     }
 
     pub fn rpm_report(&self) -> String {
-        let verdict = if self.amplitude.is_some() {
+        let verdict = if self.intervals.is_some() {
             "в допуске"
         } else {
             "превышен допуск"

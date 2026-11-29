@@ -1,6 +1,10 @@
 use std::path::Path;
 
-use vibro_receiver::balancing::session::RunRef;
+use vibro_receiver::balancing::session::{
+    Entry,
+    OnePlaneSession,
+    RunRef,
+};
 use vibro_receiver::recording_file::{
     Selection,
     write_parquet,
@@ -8,6 +12,7 @@ use vibro_receiver::recording_file::{
 use vibro_types::SampleRateHz;
 
 use super::rig::recording;
+use super::session_rig;
 use super::two_plane_rig::iq_perturbation;
 
 pub(super) fn write_adjacent_control(
@@ -16,9 +21,20 @@ pub(super) fn write_adjacent_control(
     signal: [[f64; 2]; 2],
     half_speed: bool,
 ) -> RunRef {
+    write_control(
+        dir,
+        number,
+        signal.map(|[amplitude, scatter]| [amplitude, 0.0, scatter]),
+        half_speed,
+    )
+}
+
+fn write_control(dir: &Path, number: u32, signal: [[f64; 3]; 2], half_speed: bool) -> RunRef {
     let name = format!("{number:03}.parquet");
     let mut rec = recording(16, &name, 5, |psi| {
-        signal.map(|[amplitude, scatter]| amplitude * psi.cos() + iq_perturbation(psi, scatter))
+        signal.map(|[amplitude, phase_deg, scatter]| {
+            amplitude * (psi - phase_deg.to_radians()).cos() + iq_perturbation(psi, scatter)
+        })
     });
     let rate_factor = if half_speed { 2 } else { 1 };
     for sample in &mut rec.samples {
@@ -35,6 +51,41 @@ pub(super) fn write_adjacent_control(
     write_parquet(&dir.join(name), &rec);
     RunRef::capture(&rec, Some(&window)).unwrap()
 }
+
+pub(super) fn write_phase_history(dir: &Path) -> OnePlaneSession {
+    let mut session = session_rig::write_fixture(dir);
+    // Два возмущённых оборота из 12 дают радиус 125·√(2/11) LSB.
+    // При амплитуде 250 полуширина около 12,3°, при 20 диск содержит нуль.
+    // В модели `recording` метка на один сэмпл (из 40 на оборот) раньше ψ = 0.
+    const MARKER_OFFSET_DEG: f64 = 360.0 / 40.0;
+    session.history.entries = [
+        (25, 250.0, 355.0, false),
+        (23, 250.0, 5.0, false),
+        (24, 250.0, 60.0, false),
+        (21, 20.0, 80.0, false),
+        (22, 250.0, 90.0, true),
+    ]
+    .map(|(number, amplitude, phase, half_speed)| {
+        Entry {
+            runs:      write_control(
+                dir,
+                number,
+                [[50.0, 0.0, 0.0], [amplitude, phase - MARKER_OFFSET_DEG, 125.0]],
+                half_speed,
+            ),
+            installed: [Vec::new()],
+        }
+    })
+    .into();
+    session_rig::write_session(dir, &session);
+    session
+}
+
+pub(super) const PHASE_ROWS: [&str; 3] = [
+    "Сравнение фаз 1× · пуск 1 → 2 · интервалы перекрываются · 355.0° ± 12.3° → 5.0° ± 12.3°",
+    "Сравнение фаз 1× · пуск 2 → 3 · сдвиг различим · 5.0° ± 12.3° → 60.0° ± 12.3°",
+    "Сравнение фаз 1× · пуск 3 → 4 · сдвиг фазы не определён · 60.0° ± 12.3° → фаза не определена",
+];
 
 pub(super) fn adjacent_control_interval(amplitude: f64, perturbation: f64) -> [f64; 2] {
     // Два возмущённых оборота из 12 дают выборочное СКО A·√(2/11).

@@ -1199,8 +1199,10 @@ mod tests {
         window_between,
     };
     use super::control_history_rig::{
+        PHASE_ROWS,
         adjacent_control_interval,
         write_adjacent_control,
+        write_phase_history,
     };
     use super::rig::{
         Mass,
@@ -3466,6 +3468,43 @@ mod tests {
             warning,
         );
         assert_adjacent_rpm_mismatch(&select(3), "Сравнение 1× · пуск 3 → 4 · ", warning);
+    }
+
+    #[test]
+    fn compare_adjacent_control_phases_panel() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = write_phase_history(dir);
+        let file = SessionFile::Named(SessionName::parse(session_rig::NAME).unwrap());
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.app.balance.open = true;
+        let warning = ui.ctx.global_style().visuals.warn_fg_color;
+
+        for (index, expected) in [None, Some(PHASE_ROWS[0]), Some(PHASE_ROWS[1]), Some(PHASE_ROWS[2]), None]
+            .into_iter()
+            .enumerate()
+        {
+            session.history.selected = Some(ControlIndex(index));
+            session_rig::write_session(dir, &session);
+            ui.app.balance.load(&file, &ui.app.shared).unwrap();
+            ui.frame(Vec::new());
+            let output = ui.frame(Vec::new());
+            let phases: Vec<_> = text_shapes(&output)
+                .map(|shape| shape.galley.text())
+                .filter(|row| row.starts_with("Сравнение фаз 1×"))
+                .collect();
+            assert_eq!(phases, expected.as_slice());
+            if index == 4 {
+                assert_adjacent_rpm_mismatch(&output, "Сравнение 1× · пуск 4 → 5 · ", warning);
+            }
+        }
     }
 
     fn assert_adjacent_rpm_mismatch(output: &egui::FullOutput, prefix: &str, warning: egui::Color32) {

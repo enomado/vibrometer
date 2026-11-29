@@ -166,6 +166,15 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
             let comparison = AdjacentControlComparison::between(before, after);
             if let Some(amplitude) = comparison.amplitude() {
                 show_amplitude_comparison(ui, format!("{label}{amplitude}"), amplitude);
+                if N == 1
+                    && let Some(phase) = comparison.phase()
+                {
+                    ui.label(format!(
+                        "Сравнение фаз 1× · пуск {} → {} · {phase}",
+                        previous + 1,
+                        current + 1
+                    ));
+                }
             } else {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,

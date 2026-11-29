@@ -562,7 +562,7 @@ fn print_adjacent_control_comparisons<const N: usize>(
     previous: &[RunMeasurement; N],
     current: &[RunMeasurement; N],
 ) {
-    let pair = format!("Сравнение 1× · пуск {} → {}", index.0, index.0 + 1);
+    let pair = format!("пуск {} → {}", index.0, index.0 + 1);
     for (support, (before, after)) in previous.iter().zip(current).enumerate() {
         let support = if N > 1 {
             format!("опора {} · ", support + 1)
@@ -572,9 +572,12 @@ fn print_adjacent_control_comparisons<const N: usize>(
         let comparison = AdjacentControlComparison::between(before, after);
         let rpm = comparison.rpm_report();
         if let Some(amplitude) = comparison.amplitude() {
-            println!("{pair} · {support}{amplitude} · {rpm}");
+            println!("Сравнение 1× · {pair} · {support}{amplitude} · {rpm}");
+            if N == 1 && let Some(phase) = comparison.phase() {
+                println!("Сравнение фаз 1× · {pair} · {phase}");
+            }
         } else {
-            println!("{pair} · {support}пуски несопоставимы · {rpm}");
+            println!("Сравнение 1× · {pair} · {support}пуски несопоставимы · {rpm}");
         }
     }
 }
