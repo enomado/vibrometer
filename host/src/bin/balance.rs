@@ -190,7 +190,12 @@ fn measure(
 }
 
 fn print_run(label: fmt::Arguments<'_>, window: &Selection, run: RunMeasurement) {
-    println!("{label} · окно {:.2}–{:.2} с · {run}", window.t_from, window.t_to,);
+    println!(
+        "{label} · окно {:.2}–{:.2} с · {run} · {}",
+        window.t_from,
+        window.t_to,
+        run.capture_report()
+    );
 }
 
 fn main() -> anyhow::Result<()> {

@@ -23,7 +23,6 @@ use vibro_analysis::signal::spline::{
     spline_to_pll,
 };
 use vibro_protocol::{
-    CaptureFault,
     CapturePhase,
     Command,
     Sample,
@@ -40,6 +39,7 @@ use vibro_receiver::recording_file::{
     Selection,
     keyphasor_ticks,
 };
+use vibro_receiver::run_estimate::capture::capture_fault_label;
 use vibro_receiver::run_estimate::{
     RunError,
     RunMeasurement,
@@ -524,16 +524,11 @@ impl eframe::App for VibroApp {
                     sh.sample_rate, sh.total_samples, sh.keyphasor_count, sh.last_seq, stream_status
                 ));
                 if let Some(status) = sh.capture_status {
-                    let fault_label = |fault| match fault {
-                        CaptureFault::Spi => "ошибка SPI",
-                        CaptureFault::DrdyTimeout => "таймаут DRDY",
-                        CaptureFault::RegisterMismatch => "регистры не совпали",
-                    };
                     let (color, label) = match status.phase {
                         CapturePhase::Configuring => (egui::Color32::YELLOW, "Настройка АЦП".to_owned()),
                         CapturePhase::Running => (egui::Color32::GREEN, "АЦП работает".to_owned()),
-                        CapturePhase::Recovering(fault) => (egui::Color32::YELLOW, format!("Восстановление АЦП · {}", fault_label(fault))),
-                        CapturePhase::Stopped(fault) => (egui::Color32::RED, format!("АЦП остановлен · {}", fault_label(fault))),
+                        CapturePhase::Recovering(fault) => (egui::Color32::YELLOW, format!("Восстановление АЦП · {}", capture_fault_label(fault))),
+                        CapturePhase::Stopped(fault) => (egui::Color32::RED, format!("АЦП остановлен · {}", capture_fault_label(fault))),
                     };
                     let losses = status.losses;
                     ui.colored_label(color, label).on_hover_text(format!(
@@ -841,6 +836,7 @@ impl eframe::App for VibroApp {
                             match &estimate.result {
                                 Ok(run) => {
                                     ui.label(run.to_string()).on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+                                    ui.label(run.capture_report());
                                 }
                                 Err(err) => {
                                     ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {err}"));

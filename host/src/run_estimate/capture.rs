@@ -3,8 +3,11 @@ use std::ops::Range;
 
 use vibro_protocol::{
     CaptureEvent,
+    CaptureFault,
     CaptureJournalGap,
     CaptureLoss,
+    CaptureLossKind,
+    CapturePause,
     CaptureState,
 };
 
@@ -21,17 +24,57 @@ pub enum CaptureIntegrity {
     Unknown,
 }
 
+impl fmt::Display for CaptureIntegrity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Verified => "Целостность подтверждена",
+            Self::Unknown => "Целостность неизвестна (в записи нет журнала захвата)",
+        })
+    }
+}
+
+/// Границы, переданные проверке захвата. Выделение на графике может
+/// начинаться между тиками, а полные обороты занимают только часть окна.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureWindow {
+    pub(crate) recording_start_tick: u64,
+    pub(crate) from: f64,
+    pub(crate) to: f64,
+}
+
+impl fmt::Display for CaptureWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "тики окна {}–{}", self.from, self.to)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureIssue {
-    Transition { tick: u64, state: CaptureState },
-    PeriodBoundary { next_sample_tick: u64 },
+    Transition {
+        tick:  u64,
+        state: CaptureState,
+    },
+    PeriodBoundary {
+        previous_sample_tick: u64,
+        next_sample_tick:     u64,
+    },
     MissingPeriod,
     Loss(CaptureLoss),
     JournalGap(CaptureJournalGap),
-    IncompleteJournal { coverage: Option<Range<u64>> },
-    Disconnected { last_sample_tick: u64 },
-    UnorderedSamples { previous_tick: u64, next_tick: u64 },
-    SampleGap { previous_tick: u64, next_tick: u64 },
+    IncompleteJournal {
+        coverage: Option<Range<u64>>,
+    },
+    Disconnected {
+        last_sample_tick: u64,
+    },
+    UnorderedSamples {
+        previous_tick: u64,
+        next_tick:     u64,
+    },
+    SampleGap {
+        previous_tick: u64,
+        next_tick:     u64,
+    },
     ZeroSampleRate,
 }
 
@@ -40,11 +83,21 @@ impl fmt::Display for CaptureIssue {
         match self {
             Self::Transition { tick, state } => {
                 match state {
-                    CaptureState::Paused(reason) => write!(f, "пауза захвата ({reason:?}), тик {tick}"),
+                    CaptureState::Paused(reason) => {
+                        let reason = match reason {
+                            CapturePause::Startup => "запуск АЦП",
+                            CapturePause::Reconfiguration => "смена настроек",
+                            CapturePause::Retry => "повторный запуск захвата",
+                            CapturePause::Recovering(fault) | CapturePause::Stopped(fault) => {
+                                capture_fault_label(*fault)
+                            }
+                        };
+                        write!(f, "пауза захвата ({reason}), тик {tick}")
+                    }
                     CaptureState::Armed { .. } => write!(f, "начало эпохи захвата, тик {tick}"),
                 }
             }
-            Self::PeriodBoundary { next_sample_tick } => {
+            Self::PeriodBoundary { next_sample_tick, .. } => {
                 write!(
                     f,
                     "смена эпохи или настроек, первый сэмпл нового периода на тике {next_sample_tick}"
@@ -52,16 +105,28 @@ impl fmt::Display for CaptureIssue {
             }
             Self::MissingPeriod => write!(f, "окно не покрыто одним периодом захвата"),
             Self::Loss(loss) => {
+                let kind = match loss.kind {
+                    CaptureLossKind::SampleQueue => "переполнение очереди сэмплов",
+                    CaptureLossKind::KeyphasorQueue => "переполнение очереди меток оборота",
+                    CaptureLossKind::SampleSpi => "ошибки чтения RDATA",
+                    CaptureLossKind::SampleUntimed => "отсчёты без тика",
+                    CaptureLossKind::DrdyTimeout => "таймауты DRDY",
+                };
                 write!(
                     f,
-                    "потери {:?} ({}) на тиках {}–{}",
-                    loss.kind, loss.count, loss.first_tick, loss.last_tick,
+                    "{kind} ({}) на тиках {}–{}",
+                    loss.count, loss.first_tick, loss.last_tick,
                 )
             }
             Self::JournalGap(gap) => {
                 write!(f, "пропуск журнала на тиках {}–{}", gap.first_tick, gap.last_tick)
             }
-            Self::IncompleteJournal { .. } => write!(f, "журнал захвата не покрывает окно целиком"),
+            Self::IncompleteJournal { coverage: Some(coverage) } => write!(
+                f,
+                "журнал захвата подтверждён на тиках от {} до {} (верхняя граница исключена)",
+                coverage.start, coverage.end
+            ),
+            Self::IncompleteJournal { coverage: None } => write!(f, "нет подтверждённого интервала журнала захвата"),
             Self::Disconnected { last_sample_tick } => {
                 write!(
                     f,
@@ -88,6 +153,97 @@ impl fmt::Display for CaptureIssue {
     }
 }
 
+pub fn capture_fault_label(fault: CaptureFault) -> &'static str {
+    match fault {
+        CaptureFault::Spi => "ошибка SPI",
+        CaptureFault::DrdyTimeout => "таймаут DRDY",
+        CaptureFault::RegisterMismatch => "регистры не совпали",
+    }
+}
+
+impl CaptureIssue {
+    pub(super) fn selection_hint(&self, window: CaptureWindow, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let seconds = |tick: u64| {
+            let offset = i128::from(tick) - i128::from(window.recording_start_tick);
+            offset as f64 / SYSTIMER_HZ
+        };
+        match self {
+            Self::Transition {
+                tick,
+                state: CaptureState::Armed { .. },
+            } => {
+                write!(
+                    f,
+                    "Выберите окно в пределах одной эпохи по одну сторону от {:.6} с.",
+                    seconds(*tick)
+                )
+            }
+            Self::Transition {
+                tick,
+                state: CaptureState::Paused(_),
+            } => {
+                write!(
+                    f,
+                    "Выберите окно до {:.6} с или после возобновления захвата.",
+                    seconds(*tick)
+                )
+            }
+            Self::Loss(CaptureLoss {
+                first_tick,
+                last_tick,
+                ..
+            })
+            | Self::JournalGap(CaptureJournalGap {
+                first_tick,
+                last_tick,
+                ..
+            }) => {
+                write!(
+                    f,
+                    "Закончите выделение до {:.6} с или начните его после {:.6} с.",
+                    seconds(*first_tick),
+                    seconds(*last_tick)
+                )
+            }
+            Self::IncompleteJournal {
+                coverage: Some(coverage),
+            } => {
+                write!(
+                    f,
+                    "Начните выделение с {:.6} с или позже и закончите до {:.6} с.",
+                    seconds(coverage.start),
+                    seconds(coverage.end)
+                )
+            }
+            Self::Disconnected { last_sample_tick } => {
+                write!(f, "Закончите выделение до {:.6} с.", seconds(*last_sample_tick))
+            }
+            Self::SampleGap {
+                previous_tick,
+                next_tick,
+            }
+            | Self::PeriodBoundary {
+                previous_sample_tick: previous_tick,
+                next_sample_tick: next_tick,
+            } => {
+                write!(
+                    f,
+                    "Закончите выделение не позднее {:.6} с или начните с {:.6} с или позже.",
+                    seconds(*previous_tick),
+                    seconds(*next_tick)
+                )
+            }
+            Self::MissingPeriod | Self::ZeroSampleRate => {
+                f.write_str("Выберите окно между сэмплами одного периода с известной частотой захвата.")
+            }
+            Self::IncompleteJournal { coverage: None } => {
+                f.write_str("Выберите запись с подтверждённым журналом захвата.")
+            }
+            Self::UnorderedSamples { .. } => f.write_str("Выберите другую запись."),
+        }
+    }
+}
+
 pub(super) fn validate_capture(
     rec: &Recording,
     from: f64,
@@ -105,6 +261,7 @@ pub(super) fn validate_capture(
     let period = periods.next().ok_or(CaptureIssue::MissingPeriod)?;
     if let Some(next) = periods.next() {
         return Err(CaptureIssue::PeriodBoundary {
+            previous_sample_tick: *period.ticks.end(),
             next_sample_tick: *next.ticks.start(),
         });
     }

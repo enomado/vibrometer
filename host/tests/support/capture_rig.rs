@@ -1,0 +1,85 @@
+use std::f64::consts::TAU;
+
+use vibro_protocol::{
+    CaptureEpoch,
+    Sample,
+};
+use vibro_types::{
+    AdcCount,
+    SampleRateHz,
+};
+
+use super::recording_file::{
+    ReceivedPeriod,
+    Recording,
+    RecordingCapture,
+    SYSTIMER_HZ,
+    Selection,
+};
+
+pub(super) const BASE: u64 = 1 << 32;
+pub(super) const REV: u64 = 320_000;
+pub(super) const BOUNDARY: u64 = BASE + 12 * REV;
+pub(super) const END: u64 = BASE + 24 * REV;
+
+pub(super) fn recording_with_gain_change() -> Recording {
+    let periods = vec![
+        ReceivedPeriod {
+            epoch:       Some(CaptureEpoch(1)),
+            sample_rate: SampleRateHz(2000),
+            pga:         2,
+            ticks:       BASE..=BOUNDARY - 8000,
+        },
+        ReceivedPeriod {
+            epoch:       Some(CaptureEpoch(2)),
+            sample_rate: SampleRateHz(1000),
+            pga:         8,
+            ticks:       BOUNDARY..=END,
+        },
+    ];
+    let samples = periods
+        .iter()
+        .flat_map(|period| {
+            let step = (SYSTIMER_HZ / period.sample_rate.as_f64()) as usize;
+            period.ticks.clone().step_by(step).map(move |tick| {
+                let angle = TAU * ((tick - BASE) % REV) as f64 / REV as f64;
+                let signal = f64::from(period.pga) * 1200.0 * (angle - 0.6).cos();
+                Sample {
+                    tick,
+                    flags: 0,
+                    ch0: AdcCount(signal.round() as i32),
+                    ch1: AdcCount((signal / 2.0).round() as i32),
+                }
+            })
+        })
+        .collect();
+    Recording {
+        samples,
+        kp_ticks: (BASE..=END).step_by(REV as usize).collect(),
+        pga: periods[0].pga,
+        sample_rate: periods[0].sample_rate,
+        capture: Some(RecordingCapture {
+            periods,
+            events: Vec::new(),
+            journal_coverage: Some(BASE..END + 1),
+            ended_by_disconnect: false,
+        }),
+        filename: "gain-change.parquet".into(),
+        selection: None,
+    }
+}
+
+pub(super) fn window_between(from: u64, to: u64) -> Selection {
+    Selection {
+        t_from: (from - BASE) as f64 / SYSTIMER_HZ,
+        t_to:   (to - BASE) as f64 / SYSTIMER_HZ,
+    }
+}
+
+pub(super) fn legacy_recording(rec: &Recording) -> Recording {
+    let mut rec = rec.clone();
+    rec.capture = None;
+    rec.samples.retain(|sample| sample.tick < BOUNDARY);
+    rec.kp_ticks.retain(|tick| *tick < BOUNDARY);
+    rec
+}

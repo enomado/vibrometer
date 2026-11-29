@@ -117,8 +117,8 @@ fn main() {
             Ok((run, bounds)) => {
                 measured = true;
                 println!(
-                    "{num:>3}  {comment:<16}  {run} · {:.3}–{:.3} с",
-                    bounds.t_from, bounds.t_to
+                    "{num:>3}  {comment:<16}  {run} · полные обороты {:.3}–{:.3} с · {}",
+                    bounds.t_from, bounds.t_to, run.capture_report()
                 )
             }
             Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),

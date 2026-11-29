@@ -34,6 +34,7 @@ pub mod capture;
 use self::capture::{
     CaptureIntegrity,
     CaptureIssue,
+    CaptureWindow,
     validate_capture,
 };
 
@@ -44,15 +45,31 @@ pub const MIN_REVOLUTIONS: usize = 5;
 pub enum RunError {
     EmptyRecording,
     ZeroPga,
-    TooFewKeyphasorMarks { found: usize },
+    TooFewKeyphasorMarks {
+        found: usize,
+    },
     UnorderedKeyphasorMarks,
     InvalidWindow,
-    Capture(CaptureIssue),
-    NoFullRevolutionInWindow { window: Selection },
-    TooFewRevolutions { found: usize, required: usize },
+    Capture {
+        window: CaptureWindow,
+        issue:  CaptureIssue,
+    },
+    NoFullRevolutionInWindow {
+        window: Selection,
+    },
+    TooFewRevolutions {
+        found:    usize,
+        required: usize,
+    },
     DiscontinuousWindow,
-    UnsteadySpeed { cv: f64, limit: f64 },
-    NoSteadyWindow { limit: f64, min_revs: usize },
+    UnsteadySpeed {
+        cv:    f64,
+        limit: f64,
+    },
+    NoSteadyWindow {
+        limit:    f64,
+        min_revs: usize,
+    },
 }
 
 impl std::fmt::Display for RunError {
@@ -63,7 +80,10 @@ impl std::fmt::Display for RunError {
             Self::TooFewKeyphasorMarks { found } => write!(f, "{found} меток оборота, нужно хотя бы 3"),
             Self::UnorderedKeyphasorMarks => write!(f, "метки оборота идут не по возрастанию времени"),
             Self::InvalidWindow => write!(f, "неверные границы окна"),
-            Self::Capture(issue) => issue.fmt(f),
+            Self::Capture { window, issue } => {
+                write!(f, "Окно отклонено проверкой целостности · {window} · {issue}. ")?;
+                issue.selection_hint(*window, f)
+            }
             Self::NoFullRevolutionInWindow { window } => {
                 write!(
                     f,
@@ -101,6 +121,7 @@ impl std::error::Error for RunError {
 pub struct RunMeasurement {
     pub vector:            VibroVector,
     pub capture_integrity: CaptureIntegrity,
+    pub capture_window:    CaptureWindow,
     pub revolutions:       usize,
     pub rpm:               Rpm,
     /// Отношение СКО сглаженных RPM к среднему.
@@ -112,6 +133,12 @@ pub struct RunMeasurement {
     pub phase_std:         Option<AngleRad>,
     /// СКО расстояния от IQ-вектора оборота до среднего IQ-вектора, LSB при PGA 1.
     pub iq_std:            f64,
+}
+
+impl RunMeasurement {
+    pub fn capture_report(&self) -> String {
+        format!("{} · {}", self.capture_integrity, self.capture_window)
+    }
 }
 
 impl std::fmt::Display for RunMeasurement {
@@ -191,14 +218,24 @@ pub fn measure_recording<const N: usize>(
         }
         None => (start as f64, last as f64),
     };
-    let (pga, integrity) = validate_capture(rec, from, to).map_err(RunError::Capture)?;
+    let capture_window = CaptureWindow {
+        recording_start_tick: start,
+        from,
+        to,
+    };
+    let (pga, integrity) = validate_capture(rec, from, to).map_err(|issue| {
+        RunError::Capture {
+            window: capture_window,
+            issue,
+        }
+    })?;
     let points = run_points(&rec.samples, &rec.kp_ticks, pga)?;
     let window = match selection {
         Some(selection) => RunWindow::select(&points, selection, limits)?,
         None => RunWindow::longest_steady(&points, limits)?,
     };
     Ok((
-        channels.map(|channel| window.measure(channel, integrity)),
+        channels.map(|channel| window.measure(channel, integrity, capture_window)),
         window.bounds(),
     ))
 }
@@ -319,7 +356,12 @@ impl<'a> RunWindow<'a> {
         }
     }
 
-    fn measure(&self, channel: Channel, capture_integrity: CaptureIntegrity) -> RunMeasurement {
+    fn measure(
+        &self,
+        channel: Channel,
+        capture_integrity: CaptureIntegrity,
+        capture_window: CaptureWindow,
+    ) -> RunMeasurement {
         let n = self.points.len();
         let vectors = || self.points.iter().map(|p| p.vv_1x(channel));
         let mean = vectors().map(|v| v.to_complex()).reduce(|a, b| a + b).unwrap() / n as f64;
@@ -350,6 +392,7 @@ impl<'a> RunWindow<'a> {
         RunMeasurement {
             vector: VibroVector::from_complex(mean),
             capture_integrity,
+            capture_window,
             revolutions: n,
             rpm: Rpm::new(self.speed.mean),
             rpm_cv: self.speed.cv(),

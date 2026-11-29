@@ -19,6 +19,7 @@ use vibro_analysis::balance::influence::{
     InfluenceCoefficient,
     TrialWeight,
 };
+use vibro_receiver::balancing::uncertainty::CorrectionUncertainty;
 use vibro_receiver::balancing::{
     OnePlaneBalance,
     balance_1plane,
@@ -26,13 +27,15 @@ use vibro_receiver::balancing::{
     measure_run,
     whole_recording,
 };
-use vibro_receiver::balancing::uncertainty::CorrectionUncertainty;
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
     Recording,
     Selection,
 };
-use vibro_receiver::run_estimate::RunMeasurement;
+use vibro_receiver::run_estimate::{
+    RunError,
+    RunMeasurement,
+};
 use vibro_types::{
     AngleDeg,
     MassGrams,
@@ -92,7 +95,21 @@ impl RunRef {
         channel: Channel,
     ) -> anyhow::Result<RunMeasurement> {
         let rec = self.recording(dir, shared)?;
-        measure_run(&rec, &self.window, channel).with_context(|| format!("запись {}", self.filename))
+        self.measurement_context(measure_run(&rec, &self.window, channel))
+    }
+
+    fn measurement_context<T>(&self, result: Result<T, RunError>) -> anyhow::Result<T> {
+        let refused = matches!(&result, Err(RunError::Capture { .. }));
+        result.with_context(|| {
+            if refused {
+                format!(
+                    "запись {} (после смены выделения назначьте пуск заново)",
+                    self.filename
+                )
+            } else {
+                format!("запись {}", self.filename)
+            }
+        })
     }
 
     fn recording(&self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<Recording> {
@@ -488,6 +505,7 @@ impl Report {
     fn show(&self, ui: &mut egui::Ui) {
         fn show_run(ui: &mut egui::Ui, role: &str, run: RunMeasurement) {
             ui.label(format!("{role} · {run}")).on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+            ui.small(run.capture_report());
         }
         fn show_rpm_change(ui: &mut egui::Ui, role: &str, change: f64) {
             if change.abs() > 0.01 {
@@ -542,6 +560,13 @@ impl Report {
 mod rig;
 
 #[cfg(test)]
+#[path = "../tests/support/capture_rig.rs"]
+mod capture_rig;
+
+#[cfg(test)]
+use vibro_receiver::recording_file;
+
+#[cfg(test)]
 #[path = "../tests/support/two_plane_rig.rs"]
 mod two_plane_rig;
 
@@ -556,6 +581,14 @@ mod tests {
         write_parquet,
     };
 
+    use super::capture_rig::{
+        BASE,
+        BOUNDARY,
+        REV,
+        legacy_recording,
+        recording_with_gain_change,
+        window_between,
+    };
     use super::rig::{
         Mass,
         Rig,
@@ -647,6 +680,73 @@ mod tests {
             (correction.angle_deg().as_f64() - angle_deg).abs() < 0.5,
             "{correction}"
         );
+    }
+
+    #[test]
+    fn chart_and_balance_show_capture_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut rec = recording_with_gain_change();
+        let start = BASE + REV;
+        let end = BOUNDARY - 8000;
+        let valid = window_between(start, end);
+        let crossing = window_between(start, BOUNDARY);
+        rec.filename = "010.parquet".into();
+        rec.selection = Some(crossing.clone());
+        let mut legacy = legacy_recording(&rec);
+        legacy.filename = "011.parquet".into();
+        legacy.selection = Some(valid.clone());
+        for sample in &mut legacy.samples {
+            sample.ch0.0 *= 2;
+        }
+        let mut shared = Shared::new();
+        for recording in [rec, legacy] {
+            let path = dir.join(&recording.filename);
+            write_parquet(&path, &recording);
+            shared.recordings.push(load_recording(&path, None));
+        }
+
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        let contains = |output: &egui::FullOutput, text: &str| {
+            text_shapes(output).any(|shape| shape.galley.job.text.contains(text))
+        };
+        let verified_ticks = format!("тики окна {start}–{end}");
+        let refused_ticks = format!("тики окна {start}–{BOUNDARY}");
+        let hint = "не позднее 0.239500 с или начните с 0.240000 с";
+
+        ui.view_run(0, Some(crossing));
+        let chart = ui.frame(Vec::new());
+        assert!(contains(&chart, "Окно отклонено проверкой целостности"));
+        assert!(contains(&chart, &refused_ticks));
+        assert!(contains(&chart, hint));
+        assert!(!ui.app.rec_mean_1x.contains_key(&0));
+
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        ui.view_run(1, Some(valid.clone()));
+        assert!(contains(&ui.frame(Vec::new()), "Целостность неизвестна"));
+        ui.click("Назначить", 1);
+        ui.app.balance.mass = "3".into();
+        ui.app.balance.angle = "60".into();
+        ui.click("Рассчитать", 0);
+        let panel = ui.frame(Vec::new());
+        assert!(contains(&panel, "Начальный пуск"));
+        assert!(contains(&panel, "назначьте пуск заново"));
+        assert!(contains(&panel, &refused_ticks));
+        assert!(contains(&panel, hint));
+        assert!(ui.app.balance.report.is_none());
+
+        ui.view_run(0, Some(valid));
+        assert!(contains(
+            &ui.frame(Vec::new()),
+            &format!("Целостность подтверждена · {verified_ticks}")
+        ));
+        ui.click("Назначить", 0);
+        ui.click("Рассчитать", 0);
+        let panel = ui.frame(Vec::new());
+        assert!(contains(&panel, "Целостность неизвестна"));
+        assert!(contains(&panel, "Корректирующий груз"));
+        assert!(ui.app.balance.report.is_some());
     }
 
     #[test]

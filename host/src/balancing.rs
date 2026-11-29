@@ -282,9 +282,14 @@ impl TwoPlaneMeasurements {
 mod rig;
 
 #[cfg(test)]
-mod tests {
-    use std::f64::consts::TAU;
+#[path = "../tests/support/capture_rig.rs"]
+mod capture_rig;
 
+#[cfg(test)]
+use crate::recording_file;
+
+#[cfg(test)]
+mod tests {
     use vibro_protocol::{
         CaptureEpoch,
         CaptureEvent,
@@ -294,35 +299,42 @@ mod tests {
         CaptureLosses,
         CapturePause,
         CaptureState,
-        Sample,
     };
     use vibro_types::{
-        AdcCount,
         AngleDeg,
         Rpm,
         SampleRateHz,
     };
 
+    use super::capture_rig::{
+        BASE,
+        BOUNDARY,
+        END,
+        REV,
+        legacy_recording,
+        recording_with_gain_change,
+        window_between,
+    };
     use super::rig::{
         Mass,
         Rig,
     };
     use super::*;
     use crate::recording_file::{
-        ReceivedPeriod,
-        RecordingCapture,
         load_recording,
         write_parquet,
     };
     use crate::run_estimate::capture::{
         CaptureIntegrity,
         CaptureIssue,
+        CaptureWindow,
     };
 
     fn run_with_scatter(amplitude: f64, iq_std: f64) -> RunMeasurement {
         RunMeasurement {
             vector: VibroVector::new(amplitude, 0.0),
             capture_integrity: CaptureIntegrity::Unknown,
+            capture_window: capture_window(BASE, BASE + 20 * REV),
             iq_std,
             revolutions: 20,
             rpm: Rpm::new(3000.0),
@@ -379,68 +391,24 @@ mod tests {
         load_recording(&path, None)
     }
 
-    const BASE: u64 = 1 << 32;
-    const REV: u64 = 320_000;
-    const BOUNDARY: u64 = BASE + 12 * REV;
-    const END: u64 = BASE + 24 * REV;
-
-    fn recording_with_gain_change() -> Recording {
-        let periods = vec![
-            ReceivedPeriod {
-                epoch:       Some(CaptureEpoch(1)),
-                sample_rate: SampleRateHz(2000),
-                pga:         2,
-                ticks:       BASE..=BOUNDARY - 8000,
-            },
-            ReceivedPeriod {
-                epoch:       Some(CaptureEpoch(2)),
-                sample_rate: SampleRateHz(1000),
-                pga:         8,
-                ticks:       BOUNDARY..=END,
-            },
-        ];
-        let samples = periods
-            .iter()
-            .flat_map(|period| {
-                let step = (SYSTIMER_HZ / period.sample_rate.as_f64()) as usize;
-                period.ticks.clone().step_by(step).map(move |tick| {
-                    let angle = TAU * ((tick - BASE) % REV) as f64 / REV as f64;
-                    let signal = f64::from(period.pga) * 1200.0 * (angle - 0.6).cos();
-                    Sample {
-                        tick,
-                        flags: 0,
-                        ch0: AdcCount(signal.round() as i32),
-                        ch1: AdcCount((signal / 2.0).round() as i32),
-                    }
-                })
-            })
-            .collect();
-        Recording {
-            samples,
-            kp_ticks: (BASE..=END).step_by(REV as usize).collect(),
-            pga: periods[0].pga,
-            sample_rate: periods[0].sample_rate,
-            capture: Some(RecordingCapture {
-                periods,
-                events: Vec::new(),
-                journal_coverage: Some(BASE..END + 1),
-                ended_by_disconnect: false,
-            }),
-            filename: "gain-change.parquet".into(),
-            selection: None,
+    fn capture_window(from: u64, to: u64) -> CaptureWindow {
+        CaptureWindow {
+            recording_start_tick: BASE,
+            from: from as f64,
+            to: to as f64,
         }
     }
 
-    fn window_between(from: u64, to: u64) -> Selection {
-        Selection {
-            t_from: (from - BASE) as f64 / SYSTIMER_HZ,
-            t_to:   (to - BASE) as f64 / SYSTIMER_HZ,
+    fn capture_error(issue: CaptureIssue, from: u64, to: u64) -> RunError {
+        RunError::Capture {
+            issue,
+            window: capture_window(from, to),
         }
     }
 
     #[test]
     fn parquet_run_uses_gain_of_selected_period() {
-        let mut rec = recording_with_gain_change();
+        let rec = recording_with_gain_change();
         let loaded = through_parquet(&rec);
         let before = window_between(BASE, BOUNDARY - 8000);
         let after = window_between(BOUNDARY, END);
@@ -458,20 +426,18 @@ mod tests {
         let crossing = window_between(BASE + REV, BOUNDARY);
         assert_eq!(
             measure_run(&loaded, &crossing, Channel::Ch0).unwrap_err(),
-            RunError::Capture(CaptureIssue::PeriodBoundary {
+            capture_error(CaptureIssue::PeriodBoundary {
+                previous_sample_tick: BOUNDARY - 8000,
                 next_sample_tick: BOUNDARY,
-            })
+            }, BASE + REV, BOUNDARY)
         );
         let unobserved = window_between(BOUNDARY - 7999, BOUNDARY - 1);
         assert_eq!(
             measure_run(&loaded, &unobserved, Channel::Ch0).unwrap_err(),
-            RunError::Capture(CaptureIssue::MissingPeriod)
+            capture_error(CaptureIssue::MissingPeriod, BOUNDARY - 7999, BOUNDARY - 1)
         );
 
-        rec.capture = None;
-        rec.samples.retain(|sample| sample.tick < BOUNDARY);
-        rec.kp_ticks.retain(|tick| *tick < BOUNDARY);
-        let legacy = through_parquet(&rec);
+        let legacy = through_parquet(&legacy_recording(&rec));
         let run = measure_run(&legacy, &before, Channel::Ch0).unwrap();
         assert_eq!(run.capture_integrity, CaptureIntegrity::Unknown);
         assert!((run.vector.amplitude - 1200.0).abs() < 0.2, "{run}");
@@ -528,7 +494,7 @@ mod tests {
             let loaded = through_parquet(&rec);
             assert_eq!(
                 measure_run(&loaded, &window, Channel::Ch0).unwrap_err(),
-                RunError::Capture(issue)
+                capture_error(issue, BOUNDARY, END - REV)
             );
         }
 
@@ -546,10 +512,10 @@ mod tests {
         let loaded = through_parquet(&rec);
         assert_eq!(
             measure_run(&loaded, &window, Channel::Ch0).unwrap_err(),
-            RunError::Capture(CaptureIssue::Transition {
+            capture_error(CaptureIssue::Transition {
                 tick:  prior_pause,
                 state: paused,
-            })
+            }, BOUNDARY, END - REV)
         );
         rec.capture.as_mut().unwrap().events.extend([
             CaptureEvent::Transition {
@@ -572,7 +538,7 @@ mod tests {
             let loaded = through_parquet(&rec);
             assert_eq!(
                 measure_run_pair(&loaded, &window).unwrap_err(),
-                RunError::Capture(CaptureIssue::IncompleteJournal { coverage })
+                capture_error(CaptureIssue::IncompleteJournal { coverage }, BOUNDARY, to)
             );
         }
 
@@ -583,9 +549,9 @@ mod tests {
         assert!(measure_run(&loaded, &window, Channel::Ch0).is_ok());
         assert_eq!(
             measure_run(&loaded, &window_between(BOUNDARY, END), Channel::Ch0).unwrap_err(),
-            RunError::Capture(CaptureIssue::Disconnected {
+            capture_error(CaptureIssue::Disconnected {
                 last_sample_tick: END,
-            })
+            }, BOUNDARY, END)
         );
 
         let dropped = BOUNDARY + 2 * REV;
@@ -593,10 +559,10 @@ mod tests {
         let loaded = through_parquet(&rec);
         assert_eq!(
             measure_run(&loaded, &window, Channel::Ch0).unwrap_err(),
-            RunError::Capture(CaptureIssue::SampleGap {
+            capture_error(CaptureIssue::SampleGap {
                 previous_tick: dropped - 16_000,
                 next_tick:     dropped + 16_000,
-            })
+            }, BOUNDARY, to)
         );
         let after_gap = window_between(dropped + 16_000, to);
         assert!(measure_run(&loaded, &after_gap, Channel::Ch0).is_ok());

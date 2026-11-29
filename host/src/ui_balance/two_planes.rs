@@ -112,8 +112,7 @@ impl RunRefs {
         match (acquisition, &self.second) {
             (Acquisition::Together, None) => {
                 let rec = self.first.recording(dir, shared)?;
-                measure_run_pair(&rec, &self.first.window)
-                    .with_context(|| format!("запись {}", self.first.filename))
+                self.first.measurement_context(measure_run_pair(&rec, &self.first.window))
             }
             (Acquisition::MoveSensor(channel), Some(second)) => {
                 ensure!(
@@ -413,7 +412,10 @@ impl Report {
             for (role, supports) in runs {
                 ui.label(role);
                 for m in supports {
-                    ui.label(m.to_string()).on_hover_text("± показывает разброс по оборотам.");
+                    ui.vertical(|ui| {
+                        ui.label(m.to_string()).on_hover_text("± показывает разброс по оборотам.");
+                        ui.small(m.capture_report());
+                    });
                 }
                 ui.end_row();
             }

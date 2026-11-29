@@ -4,6 +4,14 @@ use std::process::{
     Output,
 };
 
+use capture_rig::{
+    BASE,
+    BOUNDARY,
+    REV,
+    legacy_recording,
+    recording_with_gain_change,
+    window_between,
+};
 use rig::{
     Mass,
     Rig,
@@ -15,10 +23,13 @@ use vibro_receiver::balancing::{
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
+    self,
     Recording,
     write_parquet,
 };
 
+#[path = "support/capture_rig.rs"]
+mod capture_rig;
 #[path = "support/balancing_rig.rs"]
 mod rig;
 #[path = "support/two_plane_rig.rs"]
@@ -169,4 +180,68 @@ fn balance_cli_keeps_legacy_one_plane_arguments() {
     ));
     assert!(stdout.contains("4.00 г @ 20.0"));
     assert!(stdout.contains("Оценка погрешности по оборотам"));
+}
+
+#[test]
+fn cli_reports_capture_integrity_for_checked_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = recording_with_gain_change();
+    let start = BASE + REV;
+    let last_before_change = BOUNDARY - 8000;
+    rec.selection = Some(window_between(start, last_before_change));
+    write_parquet(&dir.path().join("010.parquet"), &rec);
+
+    let mut legacy = legacy_recording(&rec);
+    for sample in &mut legacy.samples {
+        sample.ch0.0 *= 2;
+    }
+    write_parquet(&dir.path().join("011.parquet"), &legacy);
+
+    // Первый сэмпл следующего периода за пределами всех полных оборотов окна.
+    rec.selection = Some(window_between(start, BOUNDARY));
+    write_parquet(&dir.path().join("012.parquet"), &rec);
+
+    let balance = |initial: &str| {
+        cli(
+            dir.path(),
+            &[initial, "11", "--trial-mass", "3", "--trial-angle", "60"],
+        )
+    };
+    let verified_ticks = format!("тики окна {start}–{last_before_change}");
+    let refused_ticks = format!("тики окна {start}–{BOUNDARY}");
+    let valid = assert_success(balance("10"));
+    assert!(valid.contains(&format!("Целостность подтверждена · {verified_ticks}")));
+    assert!(valid.contains("Целостность неизвестна"));
+    assert!(valid.contains("Корректирующий груз"));
+
+    let refused = balance("12");
+    assert!(!refused.status.success());
+    assert!(!String::from_utf8_lossy(&refused.stdout).contains("Корректирующий груз"));
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("запись 012"));
+
+    let phase = assert_success(
+        Command::new(env!("CARGO_BIN_EXE_analyze_phase"))
+            .arg("--dir")
+            .arg(dir.path())
+            .output()
+            .unwrap(),
+    );
+    let row = |number: &str| {
+        phase
+            .lines()
+            .find(|line| line.trim_start().starts_with(number))
+            .unwrap()
+    };
+    assert!(row("10").contains(&format!("Целостность подтверждена · {verified_ticks}")));
+    assert!(row("11").contains("Целостность неизвестна"));
+    assert!(row("11").contains(&verified_ticks));
+    assert!(!row("12").contains("полные обороты"));
+
+    for message in [stderr.as_str(), row("12")] {
+        assert!(message.contains("Окно отклонено проверкой целостности"));
+        assert!(message.contains(&refused_ticks));
+        assert!(message.contains(&format!("первый сэмпл нового периода на тике {BOUNDARY}")));
+        assert!(message.contains("не позднее 0.239500 с или начните с 0.240000 с"));
+    }
 }
