@@ -9,6 +9,7 @@ use vibro_protocol::{
     CaptureEpoch,
     CaptureEvent,
     CaptureLosses,
+    CapturePause,
     CaptureState,
 };
 use vibro_receiver::recording_file::RecordingCapture;
@@ -19,7 +20,10 @@ use vibro_receiver::run_estimate::capture::{
 };
 use vibro_types::SampleRateHz;
 
-use super::journal_bounds;
+use super::{
+    cut_intersects_recording,
+    journal_bounds,
+};
 use crate::ViewData;
 
 struct Period<'a> {
@@ -148,6 +152,50 @@ fn show_losses(ui: &mut egui::Ui, events: &[CaptureEvent], ticks: &Range<u64>) {
     });
 }
 
+fn show_journal_timeline(ui: &mut egui::Ui, capture: &RecordingCapture, ticks: RangeInclusive<u64>) {
+    egui::CollapsingHeader::new("Хронология журнала захвата").show(ui, |ui| {
+        let mut cuts = journal_cuts(capture, ticks.end().saturating_add(1));
+        cuts.retain(|cut| cut_intersects_recording(&cut.ticks, &ticks));
+        if cuts.is_empty() {
+            ui.label("В границах записи нет событий журнала");
+            return;
+        }
+        let row_height = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::both()
+            .id_salt("capture_journal")
+            .max_height(180.0)
+            .show_rows(ui, row_height, cuts.len(), |ui, rows| {
+                for cut in &cuts[rows] {
+                    let label = match &cut.issue {
+                        CaptureIssue::Transition {
+                            tick,
+                            state: CaptureState::Armed { epoch, .. },
+                        } => {
+                            format!("Допуск DRDY · эпоха {} · тик {tick}", epoch.0)
+                        }
+                        CaptureIssue::Transition {
+                            state: CaptureState::Paused(CapturePause::Recovering(_)),
+                            ..
+                        } => {
+                            format!("Восстановление · {}", cut.issue)
+                        }
+                        CaptureIssue::Transition {
+                            state: CaptureState::Paused(CapturePause::Stopped(_)),
+                            ..
+                        } => {
+                            format!("Остановка · {}", cut.issue)
+                        }
+                        CaptureIssue::JournalGap(gap) => {
+                            format!("{} · пропущено переходов {}", cut.issue, gap.omitted_transitions)
+                        }
+                        issue => issue.to_string(),
+                    };
+                    ui.add(egui::Label::new(label).wrap_mode(egui::TextWrapMode::Extend));
+                }
+            });
+    });
+}
+
 pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
     const TITLE: &str = "Целостность всей записи";
     let Some(capture) = &view.capture else {
@@ -200,5 +248,8 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
                     show_losses(ui, &capture.events, &ticks);
                 }
             });
+            if !view.samples.is_empty() {
+                show_journal_timeline(ui, capture, view.start_tick()..=view.end_tick());
+            }
         });
 }

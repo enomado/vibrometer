@@ -27,9 +27,22 @@ pub struct OrderPoint {
     pub t_to:      f64,
 }
 
+fn snap_roundoff_tick(tick: f64) -> f64 {
+    // PLL и сплайн считают границы в f64, а DRDY фиксируется на целом тике.
+    // Допуск 10⁻⁴ тика устраняет дрожание при округлении около целого тика.
+    // Более крупный дробный сдвиг участвует в расчёте фазы.
+    let nearest = tick.round();
+    if (tick - nearest).abs() <= 1e-4 {
+        nearest
+    } else {
+        tick
+    }
+}
+
 /// IQ-демодуляция 1x/2x по оборотам целиком внутри окна сэмплов.
 ///
-/// Для каждого оборота [pll[i].aligned_tick, pll[i+1].aligned_tick):
+/// Границы оборота выравниваются до целого тика в пределах погрешности округления.
+/// Для каждого полуоткрытого оборота:
 ///   I = (1/N) · Σ x[n] · cos(θ[n])
 ///   Q = (1/N) · Σ x[n] · sin(θ[n])
 ///   amplitude = 2·√(I²+Q²)    (×2 т.к. ‹cos²θ› = 0.5)
@@ -56,8 +69,8 @@ pub fn order_track(
     let mut si = 0;
 
     for w in pll.windows(2) {
-        let tick_from = w[0].aligned_tick;
-        let tick_to = w[1].aligned_tick;
+        let tick_from = snap_roundoff_tick(w[0].aligned_tick);
+        let tick_to = snap_roundoff_tick(w[1].aligned_tick);
 
         // На неполном обороте суммы IQ теряют ортогональность гармоник.
         if tick_from < first_sample_tick || tick_to > last_sample_tick || tick_to <= tick_from {
@@ -217,6 +230,107 @@ impl OrderPoint {
         match channel {
             Channel::Ch0 => self.vv_ch0_1x,
             Channel::Ch1 => self.vv_ch1_1x,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vibro_analysis::signal::pll::{
+        PllParams,
+        run_pll,
+    };
+    use vibro_types::AdcCount;
+
+    use super::*;
+    use crate::recording_file::SYSTIMER_HZ;
+
+    const START_TICK: u64 = 1 << 32;
+    const SAMPLES_PER_REV: usize = 40;
+    const SAMPLE_TICKS: u64 = 8_000;
+    const REV_TICKS: u64 = SAMPLE_TICKS * SAMPLES_PER_REV as u64;
+    const AMPLITUDE: f64 = 1_000_000.0;
+    const PHASE: f64 = 0.63;
+
+    fn synthetic_3000_rpm() -> (Vec<Sample>, Vec<PllPoint>) {
+        let samples = (0..=4 * SAMPLES_PER_REV)
+            .map(|i| {
+                let theta = TAU * (i % SAMPLES_PER_REV) as f64 / SAMPLES_PER_REV as f64;
+                Sample {
+                    tick:  START_TICK + i as u64 * SAMPLE_TICKS,
+                    ch0:   AdcCount((AMPLITUDE * (theta - PHASE).cos()).round() as i32),
+                    ch1:   AdcCount(0),
+                    flags: 0,
+                }
+            })
+            .collect();
+        let markers: Vec<_> = (0..=4).map(|r| START_TICK + r * REV_TICKS).collect();
+        let pll = run_pll(&markers, &PllParams::default_16mhz());
+        (samples, pll)
+    }
+
+    #[test]
+    fn coincident_sample_belongs_to_the_following_revolution() {
+        let (mut samples, pll) = synthetic_3000_rpm();
+        // Импульс в ch1 отмечает сэмпл на общей границе первых двух оборотов.
+        samples[2 * SAMPLES_PER_REV].ch1 = AdcCount(20_000);
+
+        for offset in [0.0, -5e-5, 5e-5] {
+            let mut shifted = pll.clone();
+            shifted[1].aligned_tick += offset;
+            let orders = order_track(&samples, &shifted, START_TICK, SYSTIMER_HZ, 1, false, false);
+            assert_eq!(orders.len(), 3, "сдвиг {offset} тика");
+            assert_eq!(orders[0].vv_ch1_1x.amplitude, 0.0, "сдвиг {offset} тика");
+            assert_eq!(orders[1].vv_ch1_1x.amplitude, 1_000.0, "сдвиг {offset} тика");
+            assert_eq!(orders[1].vv_ch1_1x.phase, 0.0, "сдвиг {offset} тика");
+            assert_eq!(orders[2].vv_ch1_1x.amplitude, 0.0, "сдвиг {offset} тика");
+            for order in orders {
+                let vector = order.vv_ch0_1x;
+                assert_eq!(order.rpm, 3000.0);
+                assert!(
+                    (vector.amplitude - AMPLITUDE).abs() < 1.0,
+                    "{vector}, сдвиг {offset}"
+                );
+                assert!((vector.phase - PHASE).abs() < 1e-6, "{vector}, сдвиг {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn roundoff_at_sample_window_edges_keeps_full_revolutions() {
+        let (samples, mut pll) = synthetic_3000_rpm();
+        let samples = &samples[SAMPLES_PER_REV..];
+        pll.first_mut().unwrap().aligned_tick -= 5e-5;
+        pll.last_mut().unwrap().aligned_tick += 5e-5;
+        let orders = order_track(samples, &pll, samples[0].tick, SYSTIMER_HZ, 1, false, false);
+        assert_eq!(orders.len(), 3);
+        assert_eq!(orders.first().unwrap().t_from, 0.0);
+        assert_eq!(orders.last().unwrap().t_to, 3.0 * REV_TICKS as f64 / SYSTIMER_HZ);
+    }
+
+    #[test]
+    fn fractional_marker_shift_changes_phase_as_predicted() {
+        let (samples, pll) = synthetic_3000_rpm();
+        // Оставляем сэмплы после последней границы, чтобы проверить оба знака сдвига.
+        let pll = &pll[..pll.len() - 1];
+        let reference = order_track(&samples, pll, START_TICK, SYSTIMER_HZ, 1, false, false);
+        for offset in [-0.25, 0.25] {
+            let mut shifted = pll.to_vec();
+            for point in &mut shifted {
+                point.aligned_tick += offset;
+            }
+            let orders = order_track(&samples, &shifted, START_TICK, SYSTIMER_HZ, 1, false, false);
+            assert_eq!(orders.len(), reference.len());
+            let expected_phase_change = -TAU * offset / REV_TICKS as f64;
+            for (order, reference) in orders.iter().zip(&reference) {
+                let vector = order.vv_ch0_1x;
+                assert!((vector.amplitude - reference.vv_ch0_1x.amplitude).abs() < 1e-8);
+                let phase_change = vector.phase - reference.vv_ch0_1x.phase;
+                assert!(
+                    (phase_change - expected_phase_change).abs() < 1e-12,
+                    "сдвиг фазы {phase_change:e}"
+                );
+            }
         }
     }
 }

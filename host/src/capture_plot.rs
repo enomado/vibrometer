@@ -1,4 +1,7 @@
-use std::ops::Range;
+use std::ops::{
+    Range,
+    RangeInclusive,
+};
 
 use vibro_protocol::{
     CaptureState,
@@ -93,6 +96,7 @@ impl<'a> CapturePlot<'a> {
             return plot;
         };
 
+        let recording_ticks = start..=end;
         let bounds = start..end.saturating_add(1);
         let cuts = journal_cuts(capture, bounds.end);
         // В живом потоке подтверждение журнала приходит следом за данными.
@@ -119,7 +123,7 @@ impl<'a> CapturePlot<'a> {
         let spans = journal_spans(&cuts, analysis_bounds);
         for cut in cuts {
             let ticks = cut.ticks;
-            if ticks.start > end || (ticks.end <= start && ticks.start < start) {
+            if !cut_intersects_recording(&ticks, &recording_ticks) {
                 continue;
             }
             let is_warning = !matches!(
@@ -214,6 +218,12 @@ impl<'a> CapturePlot<'a> {
             });
         }
     }
+}
+
+// У перехода может быть пустой диапазон. В этом случае на шкалу
+// и в хронологию попадает сам тик перехода, в том числе первый тик записи.
+fn cut_intersects_recording(cut: &Range<u64>, recording: &RangeInclusive<u64>) -> bool {
+    cut.start <= *recording.end() && (cut.start >= *recording.start() || cut.end > *recording.start())
 }
 
 /// Границы выгрузки журнала внутри записи. Пустой диапазон у правого

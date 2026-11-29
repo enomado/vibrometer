@@ -10,6 +10,7 @@ use eframe::{
 use vibro_protocol::{
     CaptureEpoch,
     CaptureEvent,
+    CaptureFault,
     CaptureJournalGap,
     CaptureLoss,
     CaptureLossKind,
@@ -47,8 +48,10 @@ const AMP_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 50);
 const RPM_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 200, 50);
 const PLL_COLOR: egui::Color32 = egui::Color32::from_rgb(50, 255, 150);
 const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(244, 178, 94);
+const SUMMARY_TITLE: &str = "Целостность всей записи";
+const TIMELINE_TITLE: &str = "Хронология журнала захвата";
 
-fn render(rec: Recording, use_spline: bool, expand_summary: bool) -> (VibroApp, egui::FullOutput) {
+fn render(rec: Recording, use_spline: bool, sections: &[&str]) -> (VibroApp, egui::FullOutput) {
     let dir = tempfile::tempdir().unwrap();
     let mut shared = Shared::new();
     shared.recordings.push(rec);
@@ -79,10 +82,10 @@ fn render(rec: Recording, use_spline: bool, expand_summary: bool) -> (VibroApp, 
         output
     };
     let mut output = run_ui(Vec::new());
-    if expand_summary {
+    for &title in sections {
         let pos = text_shapes(&output)
-            .find(|shape| shape.galley.text().starts_with("Целостность всей записи"))
-            .expect("видимый заголовок сводки целостности")
+            .find(|shape| shape.galley.text().starts_with(title))
+            .unwrap_or_else(|| panic!("не виден заголовок {title}"))
             .visual_bounding_rect()
             .center();
         for pressed in [true, false] {
@@ -176,7 +179,7 @@ fn capture_plot_normalizes_each_period_and_breaks_at_loss() {
     let rec = parquet_round_trip(&rec);
 
     for use_spline in [false, true] {
-        let (app, output) = render(rec.clone(), use_spline, false);
+        let (app, output) = render(rec.clone(), use_spline, &[]);
         assert_shown(&output, "Целостность всей записи · полное покрытие журнала");
         let view = app.view_data().unwrap();
         let plot = CapturePlot::new(&view, true);
@@ -256,21 +259,15 @@ fn capture_plot_marks_unconfirmed_edges_and_limits_rpm_and_iq() {
     let from = BASE + 3 * REV;
     let to = END - 3 * REV;
     rec.capture.as_mut().unwrap().journal_coverage = Some(from..to);
-    // У АЦП и метки независимые фронты. Разносим их во времени, чтобы
-    // округление тиков сплайна не меняло состав сэмплов на границе оборота.
-    let kp_offset = 2000;
-    for tick in &mut rec.kp_ticks {
-        *tick += kp_offset;
-    }
-    let expected_phase = 0.6 - std::f64::consts::TAU * kp_offset as f64 / REV as f64;
+    // Метки совпадают с фронтами DRDY, включая границу подтверждённого окна.
     // Лишние фронты за границами изменили бы начальную оценку и сплайн,
     // если подать их вместе с подтверждёнными метками.
-    rec.kp_ticks.extend([from - 8000, to, to + 16_000]);
+    rec.kp_ticks.extend([from - 8000, to + 16_000]);
     rec.kp_ticks.sort_unstable();
     let rec = parquet_round_trip(&rec);
 
     for use_spline in [false, true] {
-        let (app, output) = render(rec.clone(), use_spline, false);
+        let (app, output) = render(rec.clone(), use_spline, &[]);
         assert_shown(&output, "Захват");
         let view = app.view_data().unwrap();
         let plot = CapturePlot::new(&view, true);
@@ -314,7 +311,7 @@ fn capture_plot_marks_unconfirmed_edges_and_limits_rpm_and_iq() {
                 assert!(point.t_from >= from_sec && point.t_to < to_sec);
                 assert!((point.rpm - 3000.0).abs() < 0.01);
                 assert!((point.vv_ch0_1x.amplitude - 1200.0).abs() < 0.1);
-                assert!((point.vv_ch0_1x.phase - expected_phase).abs() < 0.001);
+                assert!((point.vv_ch0_1x.phase - 0.6).abs() < 0.001);
                 assert!(point.vv_ch0_2x.amplitude < 0.1);
             }
         }
@@ -357,7 +354,7 @@ fn capture_plot_keeps_wave_when_journal_has_no_confirmed_ticks() {
     let mut rec = recording_with_gain_change();
     for coverage in [None, Some(BASE..BASE), Some(END + 1..END + REV)] {
         rec.capture.as_mut().unwrap().journal_coverage = coverage;
-        let (app, output) = render(parquet_round_trip(&rec), false, false);
+        let (app, output) = render(parquet_round_trip(&rec), false, &[]);
         assert_shown(
             &output,
             "Целостность всей записи · нет подтверждённого покрытия журнала",
@@ -383,7 +380,7 @@ fn capture_plot_keeps_wave_when_journal_has_no_confirmed_ticks() {
 fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
     let rec = parquet_round_trip(&legacy_recording(&recording_with_gain_change()));
     assert!(rec.capture.is_none());
-    let (app, output) = render(rec, false, false);
+    let (app, output) = render(rec, false, &[]);
     assert!(!text_shapes(&output).any(|shape| shape.galley.text() == "Захват"));
     assert_shown(
         &output,
@@ -433,7 +430,7 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         armed(BOUNDARY - 1000, 3, 1000, 8),
     ];
 
-    let (_, output) = render(parquet_round_trip(&rec), false, true);
+    let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
     assert_shown(&output, "Целостность всей записи · неполное покрытие журнала");
     assert_shown(&output, &format!("[{}, {})", BASE + 1, END - 1));
     let epochs: Vec<_> = text_shapes(&output)
@@ -496,7 +493,7 @@ fn capture_plot_shows_loss_counts_and_holes_in_journal_coverage() {
             },
         }),
     ];
-    let (_, output) = render(parquet_round_trip(&rec), false, true);
+    let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
     for expected in [
         "Целостность всей записи · неполное покрытие журнала",
         &format!("[{BASE}, {gap_from})"),
@@ -508,5 +505,131 @@ fn capture_plot_shows_loss_counts_and_holes_in_journal_coverage() {
         "Таймауты DRDY · 7",
     ] {
         assert_shown(&output, expected);
+    }
+}
+
+#[test]
+fn capture_plot_shows_recovery_timeline_in_tick_order() {
+    let mut rec = recording_with_gain_change();
+    let failed = BOUNDARY - REV;
+    let recovering = failed + 1;
+    let after_reset = BOUNDARY - 160_000;
+    let reconfiguring = after_reset + 3_000;
+    let gap_from = BOUNDARY - 80_000;
+    let gap_to = BOUNDARY - 40_000;
+    let after_gap = BOUNDARY - 8_000;
+    rec.samples
+        .retain(|sample| !(failed..BOUNDARY).contains(&sample.tick));
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=failed - 8_000;
+    capture.periods[1].epoch = Some(CaptureEpoch(4));
+    let armed = |tick, epoch, sample_rate, pga| {
+        CaptureEvent::Transition {
+            tick,
+            state: CaptureState::Armed {
+                epoch: CaptureEpoch(epoch),
+                sample_rate: SampleRateHz(sample_rate),
+                pga,
+            },
+        }
+    };
+    capture.events = vec![
+        armed(after_gap, 4, 1000, 8),
+        CaptureEvent::Loss(CaptureLoss {
+            kind:       CaptureLossKind::SampleSpi,
+            first_tick: failed,
+            last_tick:  failed,
+            count:      1,
+        }),
+        CaptureEvent::Transition {
+            tick:  reconfiguring,
+            state: CaptureState::Paused(CapturePause::Reconfiguration),
+        },
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          gap_from,
+            last_tick:           gap_to,
+            omitted_transitions: 2,
+            losses:              CaptureLosses::default(),
+        }),
+        CaptureEvent::Transition {
+            tick:  recovering,
+            state: CaptureState::Paused(CapturePause::Recovering(CaptureFault::Spi)),
+        },
+        armed(after_reset, 2, 2000, 2),
+    ];
+
+    let (app, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE, TIMELINE_TITLE]);
+    assert_shown(&output, "Захват");
+    assert_shown(
+        &output,
+        &format!("Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · без сэмплов в записи"),
+    );
+    let view = app.view_data().unwrap();
+    let plot = CapturePlot::new(&view, true);
+    let rendered: Vec<_> = text_shapes(&output).map(|shape| shape.galley.text()).collect();
+    let mut after = 0;
+    for (from, to, warning, mark, label) in [
+        (
+            failed,
+            failed + 1,
+            true,
+            format!("ошибки чтения RDATA (1) на тиках {failed}–{failed}"),
+            None,
+        ),
+        (
+            recovering,
+            after_reset,
+            true,
+            format!("пауза захвата (ошибка SPI), тик {recovering}"),
+            Some(format!(
+                "Восстановление · пауза захвата (ошибка SPI), тик {recovering}"
+            )),
+        ),
+        (
+            after_reset,
+            after_reset,
+            false,
+            format!("начало эпохи захвата, тик {after_reset}"),
+            Some(format!("Допуск DRDY · эпоха 2 · тик {after_reset}")),
+        ),
+        (
+            reconfiguring,
+            gap_to + 1,
+            true,
+            format!("пауза захвата (смена настроек), тик {reconfiguring}"),
+            None,
+        ),
+        (
+            gap_from,
+            gap_to + 1,
+            true,
+            format!("пропуск журнала на тиках {gap_from}–{gap_to}"),
+            Some(format!(
+                "пропуск журнала на тиках {gap_from}–{gap_to} · пропущено переходов 2"
+            )),
+        ),
+        (
+            after_gap,
+            after_gap,
+            false,
+            format!("начало эпохи захвата, тик {after_gap}"),
+            Some(format!("Допуск DRDY · эпоха 4 · тик {after_gap}")),
+        ),
+    ] {
+        assert!(
+            plot.marks.iter().any(|entry| {
+                entry.from == seconds(from, BASE)
+                    && entry.to == seconds(to, BASE)
+                    && entry.is_warning == warning
+                    && entry.label == mark
+            }),
+            "{mark}"
+        );
+        let label = label.as_deref().unwrap_or(&mark);
+        after += rendered[after..]
+            .iter()
+            .position(|&text| text == label)
+            .unwrap_or_else(|| panic!("ожидался {label:?}, показано {rendered:?}"))
+            + 1;
     }
 }
