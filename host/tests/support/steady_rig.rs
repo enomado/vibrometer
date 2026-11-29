@@ -29,6 +29,9 @@ const FAST_END: u64 = BASE + 11 * FAST_REV;
 const SLOW_START: u64 = BASE + 12 * FAST_REV;
 const END: u64 = SLOW_START + 7 * SLOW_REV;
 const SAMPLE_STEP: usize = 8000;
+const RAMP_PERIODS: [u64; 8] = [
+    1_152_000, 1_024_000, 896_000, 768_000, 640_000, 512_000, 384_000, 320_000,
+];
 const SPEED_EXCURSION: [(u64, u64, f64, f64); 3] = [
     (55, FAST_REV, 1200.0, 0.6),
     (8, 328_000, 1200.0, 0.6),
@@ -194,15 +197,12 @@ pub(super) fn speed_report_from_revolutions(rpm: impl Iterator<Item = f64> + Clo
 
 #[allow(dead_code)] // Сценарий диагностики CLI и графика.
 pub(super) fn recording_with_rejected_segments() -> Recording {
-    let ramp_periods = [
-        1_152_000, 1_024_000, 896_000, 768_000, 640_000, 512_000, 384_000, 320_000,
-    ];
     let mut spans = vec![(4, FAST_REV, 1200.0, 0.6)];
-    spans.extend(ramp_periods.map(|period| (1, period, 1200.0, 0.6)));
+    spans.extend(RAMP_PERIODS.map(|period| (1, period, 1200.0, 0.6)));
     spans.push((11, FAST_REV, 1200.0, 0.6));
     let mut rec = continuous_plateaus(&spans);
     let ramp_start = rec.kp_ticks[4];
-    let plateau_start = rec.kp_ticks[4 + ramp_periods.len()];
+    let plateau_start = rec.kp_ticks[4 + RAMP_PERIODS.len()];
     let end = rec.samples.last().unwrap().tick;
     rec.capture.as_mut().unwrap().periods = [
         BASE..=ramp_start - SAMPLE_STEP as u64,
@@ -221,6 +221,11 @@ pub(super) fn recording_with_rejected_segments() -> Recording {
     })
     .collect();
     rec
+}
+
+#[allow(dead_code)] // Сценарий для теста отказа при подборе оборотов.
+pub(super) fn recording_with_ramp_only() -> Recording {
+    continuous_plateaus(&RAMP_PERIODS.map(|period| (1, period, 1200.0, 0.6)))
 }
 
 #[allow(dead_code)] // Сценарий подбора используется в тестах панели и CLI.

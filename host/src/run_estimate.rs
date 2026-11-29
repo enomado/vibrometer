@@ -92,6 +92,7 @@ pub enum RunError {
         limit:     f64,
         min_revs:  usize,
         reference: Rpm,
+        nearest:   Option<Rpm>,
     },
     SpeedOutsideBalanceRange {
         measured:  Rpm,
@@ -147,6 +148,7 @@ impl std::fmt::Display for RunError {
                 limit,
                 min_revs,
                 reference,
+                nearest,
             } => {
                 write!(
                     f,
@@ -154,7 +156,17 @@ impl std::fmt::Display for RunError {
                     100.0 * limit,
                     100.0 * MAX_BALANCE_RPM_CHANGE,
                     reference.as_f64()
-                )
+                )?;
+                if let Some(rpm) = nearest {
+                    write!(
+                        f,
+                        " · ближайшее стационарное плато {:.1} об/мин ({:+.2} %)",
+                        rpm.as_f64(),
+                        100.0 * relative_rpm_change(*reference, *rpm)
+                    )
+                } else {
+                    write!(f, " · стационарные плато отсутствуют")
+                }
             }
             Self::SpeedOutsideBalanceRange { measured, reference } => {
                 write!(
@@ -395,7 +407,13 @@ pub struct SteadyWindowSearch {
 pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<SteadyWindow>, RunError> {
     let search = find_steady_windows_with_diagnostics(rec, limits)?;
     if search.windows.is_empty() {
-        return Err(limits.no_steady_window());
+        let nearest = limits.nearest_rpm(search.rejected_segments.iter().filter_map(|segment| {
+            match segment.reason {
+                RunError::NoSteadyWindowAtRpm { nearest, .. } => nearest,
+                _ => None,
+            }
+        }));
+        return Err(limits.no_steady_window_with_nearest(nearest));
     }
     Ok(search.windows)
 }
@@ -434,7 +452,7 @@ pub fn find_steady_windows_with_diagnostics(
                     required: limits.min_revs,
                 }
             } else if limits.reference_rpm.is_some() {
-                limits.no_steady_window()
+                limits.no_steady_window_with_nearest(RunWindow::nearest_steady_rpm(points, limits))
             } else {
                 RunError::SpeedSpreadExceedsLimit {
                     limit:    limits.max_cv,
@@ -603,7 +621,11 @@ fn measure_recording_impl<const N: usize, D>(
     };
     let window = match selection {
         Some(selection) => RunWindow::select(&points, selection, limits)?,
-        None => RunWindow::preferred_steady(&points, limits).ok_or_else(|| limits.no_steady_window())?,
+        None => {
+            RunWindow::preferred_steady(&points, limits).ok_or_else(|| {
+                limits.no_steady_window_with_nearest(RunWindow::nearest_steady_rpm(&points, limits))
+            })?
+        }
     };
     let bounds = window.bounds();
     let capture_window = if selection.is_none() {
@@ -628,6 +650,7 @@ fn measure_longest_verified<const N: usize, D>(
 ) -> Result<([RunMeasurement; N], Selection, D), RunError> {
     let start = full_window.recording_start_tick;
     let mut best = None;
+    let mut nearest = None;
     visit_verified_run_points(
         rec,
         capture,
@@ -652,11 +675,17 @@ fn measure_longest_verified<const N: usize, D>(
                 }
                 let (measurements, bounds) = window.measure_verified(&rec.samples, start, channels);
                 best = Some((rank, (measurements, bounds, details(window.points))));
+            } else if best.is_none() {
+                nearest = limits.nearest_rpm(
+                    nearest
+                        .into_iter()
+                        .chain(RunWindow::nearest_steady_rpm(points, limits)),
+                );
             }
         },
     )?;
     best.map(|(_, result)| result)
-        .ok_or_else(|| limits.no_steady_window())
+        .ok_or_else(|| limits.no_steady_window_with_nearest(nearest))
 }
 
 fn visit_verified_run_points(
@@ -744,13 +773,26 @@ impl RunLimits {
         (self.accepts_rpm_range(speed), speed.revolutions)
     }
 
+    fn nearest_rpm(self, candidates: impl IntoIterator<Item = Rpm>) -> Option<Rpm> {
+        let reference = self.reference_rpm?;
+        let distance = |rpm: Rpm| relative_rpm_change(reference, rpm).abs();
+        candidates
+            .into_iter()
+            .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+    }
+
     pub fn no_steady_window(self) -> RunError {
+        self.no_steady_window_with_nearest(None)
+    }
+
+    fn no_steady_window_with_nearest(self, nearest: Option<Rpm>) -> RunError {
         match self.reference_rpm {
             Some(reference) => {
                 RunError::NoSteadyWindowAtRpm {
                     limit: self.max_cv,
                     min_revs: self.min_revs,
                     reference,
+                    nearest,
                 }
             }
             None => {
@@ -901,6 +943,20 @@ impl<'a> RunWindow<'a> {
             .into_iter()
             .rev()
             .max_by_key(|window| limits.window_rank(window.speed_summary()))
+    }
+
+    fn nearest_steady_rpm(points: &'a [OrderPoint], limits: RunLimits) -> Option<Rpm> {
+        limits.reference_rpm?;
+        // Для подсказки используем те же границы плато, минимум оборотов и CV,
+        // что и при поиске по всей записи, до фильтра по целевой скорости.
+        let windows = Self::steady_plateaus(
+            points,
+            RunLimits {
+                reference_rpm: None,
+                ..limits
+            },
+        );
+        limits.nearest_rpm(windows.into_iter().map(|window| Rpm::new(window.speed.mean)))
     }
 
     fn bounds(&self) -> Selection {
@@ -1294,20 +1350,68 @@ mod tests {
     }
 
     #[test]
-    fn rpm_matched_search_reports_absence_of_matching_speed() {
-        let rec = steady_rig::recording_with_continuous_plateaus();
-        let reference = Rpm::new(4500.0);
-        let limits = RunLimits::default().with_reference_rpm(reference);
-        let error = find_steady_windows(&rec, limits).unwrap_err();
-        assert_eq!(
-            error,
-            RunError::NoSteadyWindowAtRpm {
-                limit: MAX_RPM_CV,
-                min_revs: MIN_REVOLUTIONS,
-                reference,
+    fn nearest_rejected_rpm_plateau_is_chosen_by_speed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rejected-plateaus.parquet");
+        let continuous = steady_rig::recording_with_continuous_plateaus();
+        let mut legacy = continuous.clone();
+        legacy.capture = None;
+        for rec in [steady_rig::recording_with_two_plateaus(), continuous, legacy] {
+            write_parquet(&path, &rec);
+            let rec = load_recording(&path, None);
+            // Для 2200 об/мин ближе медленное плато, хотя оно короче быстрого.
+            for (target, nominal) in [(2200.0, 1500.0), (4500.0, 3000.0)] {
+                let reference = Rpm::new(target);
+                let limits = RunLimits::default().with_reference_rpm(reference);
+                let error = find_steady_windows(&rec, limits).unwrap_err();
+                let RunError::NoSteadyWindowAtRpm {
+                    nearest: Some(rpm), ..
+                } = error
+                else {
+                    panic!("{error}");
+                };
+                assert!((rpm.as_f64() - nominal).abs() < 10.0, "{error}");
+                let change = 100.0 * (rpm.as_f64() / target - 1.0);
+                let message = error.to_string();
+                assert!(message.contains(&format!("±1.0 % от {target:.1} об/мин")));
+                assert!(message.ends_with(&format!(
+                    "ближайшее стационарное плато {:.1} об/мин ({change:+.2} %)",
+                    rpm.as_f64()
+                )));
+                assert_eq!(
+                    measure_recording(&rec, None, limits, [Channel::Ch0]).unwrap_err(),
+                    error
+                );
             }
+        }
+    }
+
+    #[test]
+    fn nearest_rejected_rpm_plateau_is_absent_on_a_ramp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ramp.parquet");
+        write_parquet(&path, &steady_rig::recording_with_ramp_only());
+        let rec = load_recording(&path, None);
+        let reference = Rpm::new(2200.0);
+        let limits = RunLimits::default().with_reference_rpm(reference);
+        let search = find_steady_windows_with_diagnostics(&rec, limits).unwrap();
+        assert!(search.windows.is_empty());
+        let [rejected] = search.rejected_segments.as_slice() else {
+            panic!("{search:?}");
+        };
+        let error = RunError::NoSteadyWindowAtRpm {
+            limit: MAX_RPM_CV,
+            min_revs: MIN_REVOLUTIONS,
+            reference,
+            nearest: None,
+        };
+        assert_eq!(rejected.reason, error);
+        assert_eq!(find_steady_windows(&rec, limits).unwrap_err(), error);
+        assert_eq!(
+            measure_recording(&rec, None, limits, [Channel::Ch0]).unwrap_err(),
+            error
         );
-        assert!(error.to_string().contains("±1.0 % от 4500.0 об/мин"));
+        assert!(error.to_string().ends_with("стационарные плато отсутствуют"));
     }
 
     #[test]

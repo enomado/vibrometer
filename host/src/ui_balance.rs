@@ -1017,10 +1017,12 @@ impl Report {
 
     fn operator_text(&self, selected: Option<(&Entry<RunRef, Installed<1>>, &ControlResult)>) -> String {
         let correction = self.balance.correction;
+        let uncertainty = self.balance.uncertainty;
         let mut text = format!(
             "Одноплоскостная балансировка\n\
              {LOAD_ANGLE_CONVENTION}\n\
              Корректирующий груз · {correction}°\n\
+             {uncertainty}\n\
              Калибровочные пуски\n"
         );
         let channel = self.setup.channel;
@@ -1054,6 +1056,7 @@ impl Report {
                 writeln!(text, "{PREDICTION_HINT}").unwrap();
             }
             writeln!(text, "Докоррекция · {}°", result.trim).unwrap();
+            writeln!(text, "{}", result.uncertainty).unwrap();
         }
         text
     }
@@ -2459,7 +2462,9 @@ mod tests {
         assert_eq!(ui.app.balance.control.assigned, previous_control);
         assert!(text_shapes(&ui.frame(Vec::new())).any(|shape| {
             let text = &shape.galley.job.text;
-            text.contains("Контрольный · Поиск окна") && text.contains("±1.0 % от 1500.0 об/мин")
+            text.contains("Контрольный · Поиск окна")
+                && text.contains("±1.0 % от 1500.0 об/мин")
+                && text.contains("ближайшее стационарное плато 3000.0 об/мин (+100.00 %)")
         }));
     }
 
@@ -6121,6 +6126,133 @@ mod tests {
             assert_eq!(
                 copied.lines().filter(|&line| line == WARNING).count(),
                 usize::from(warns)
+            );
+        }
+    }
+
+    fn assert_copied_uncertainties<'a>(
+        copied: &'a str,
+        panel: &egui::FullOutput,
+        load_prefix: &str,
+        undefined_angles: &[bool],
+    ) -> Vec<&'a str> {
+        let lines = copied.lines().collect::<Vec<_>>();
+        let rows = lines
+            .windows(2)
+            .filter(|pair| pair[0].starts_with(load_prefix))
+            .map(|pair| (pair[0], pair[1]))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), undefined_angles.len(), "{copied}");
+        let rendered = text_shapes(panel)
+            .map(|shape| shape.galley.text())
+            .filter(|line| {
+                line.starts_with(load_prefix) || line.starts_with("Оценка погрешности по оборотам")
+            })
+            .collect::<Vec<_>>();
+        for (&(load, row), &undefined) in rows.iter().zip(undefined_angles) {
+            let (mass, angle) = row
+                .strip_prefix("Оценка погрешности по оборотам · ±")
+                .and_then(|row| row.split_once(" г · "))
+                .unwrap_or_else(|| panic!("нет погрешности массы и угла: {row}"));
+            assert!(mass.parse::<f64>().unwrap() > 0.0, "{row}");
+            if undefined {
+                assert_eq!(angle, "угол неопределён");
+            } else {
+                let width = angle
+                    .strip_prefix('±')
+                    .and_then(|angle| angle.strip_suffix('°'))
+                    .unwrap_or_else(|| panic!("нет полуширины углового интервала: {row}"));
+                assert!(width.parse::<f64>().unwrap() > 0.0, "{row}");
+            }
+            assert!(
+                rendered.windows(2).any(|pair| pair == [load, row]),
+                "нет строки {row:?} после {load:?} на панели: {rendered:?}"
+            );
+        }
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    #[test]
+    fn copied_load_uncertainty_one_plane_matches_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let session = write_one_plane_prediction_history(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        let first = ui.copy_balance_result();
+        let correction =
+            assert_copied_uncertainties(&first, &ui.frame(Vec::new()), "Корректирующий груз", &[false]);
+        let panel = ui.scroll("Рассчитать", -750.0);
+        let first_trim = assert_copied_uncertainties(&first, &panel, "Докоррекция", &[false]);
+
+        // У третьего пуска остаток 20 LSB, а радиус разброса больше остатка.
+        ui.click("Контрольный пуск 3", 0);
+        let panel = ui.frame(Vec::new());
+        ui.scroll("Контрольный пуск 3", 400.0);
+        let third = ui.copy_balance_result();
+        assert_copied_lines(&third, &["Контрольный пуск · 014.parquet · 0.300–0.560 с · ch1"]);
+        let third_trim = assert_copied_uncertainties(&third, &panel, "Докоррекция", &[true]);
+        assert_ne!(third_trim, first_trim);
+        assert_eq!(
+            assert_copied_uncertainties(&third, &ui.frame(Vec::new()), "Корректирующий груз", &[false]),
+            correction
+        );
+    }
+
+    #[test]
+    fn copied_load_uncertainty_two_planes_matches_panel() {
+        // С перестановкой у второй опоры меньше оборотов. Разброс в первой
+        // плоскости достигает 0,52 г и накрывает докоррекцию 0,50 г.
+        for (acquisition, second_trim_angles) in [
+            (Acquisition::Together, [false, true]),
+            (Acquisition::MoveSensor(Channel::Ch0), [true, true]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let session = super::two_plane_rig::session_fixture(dir, acquisition);
+            fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_legacy(LEGACY_TWO_PLANES);
+            let panel = ui.scroll("Рассчитать", -200.0);
+            let first = ui.copy_balance_result();
+            let correction =
+                assert_copied_uncertainties(&first, &panel, "Корректирующий груз", &[false, false]);
+            let panel = ui.scroll(COPY_RESULT_LABEL, -750.0);
+            let first_trim = assert_copied_uncertainties(&first, &panel, "Докоррекция", &[false, true]);
+
+            ui.click("Контрольный пуск 2", 0);
+            let panel = ui.scroll("Контрольный пуск 2", -200.0);
+            ui.scroll("Контрольный пуск 2", 750.0);
+            let second = ui.copy_balance_result();
+            assert_copied_two_plane_trim(&second, [0.5, 0.5]);
+            let second_trim =
+                assert_copied_uncertainties(&second, &panel, "Докоррекция", &second_trim_angles);
+            assert_ne!(second_trim, first_trim);
+            assert_eq!(
+                assert_copied_uncertainties(
+                    &second,
+                    &ui.frame(Vec::new()),
+                    "Корректирующий груз",
+                    &[false, false]
+                ),
+                correction
             );
         }
     }

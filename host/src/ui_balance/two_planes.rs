@@ -569,6 +569,7 @@ impl Report {
         }
         for (i, correction) in self.balance.correction.into_iter().enumerate() {
             writeln!(text, "Корректирующий груз в плоскости {} · {correction}°", i + 1).unwrap();
+            writeln!(text, "{}", self.balance.uncertainty[i]).unwrap();
         }
         writeln!(text, "Калибровочные пуски").unwrap();
         let acquisition = self.setup.acquisition;
@@ -631,6 +632,7 @@ impl Report {
             }
             for (i, trim) in result.measured.trim.into_iter().enumerate() {
                 writeln!(text, "Докоррекция в плоскости {} · {trim}°", i + 1).unwrap();
+                writeln!(text, "{}", result.measured.uncertainty[i]).unwrap();
             }
         }
         text

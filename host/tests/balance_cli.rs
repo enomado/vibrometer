@@ -1250,11 +1250,19 @@ fn balance_cli_names_second_support_recording_without_matching_rpm() {
             });
         write_parquet(&dir.path().join(&rec.filename), &rec);
     }
-    let output = two_plane_cli(dir.path(), ["30,31", "32,33", "34,35"], &["--match-rpm"]);
+    let output = two_plane_cli(
+        dir.path(),
+        ["30,31", "32,33", "34,35"],
+        &["--match-rpm", "--list-windows"],
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("запись 033.parquet"), "{stderr}");
     assert!(stderr.contains("±1.0 % от 3000.0 об/мин"), "{stderr}");
+    assert!(
+        stderr.contains("ближайшее стационарное плато 1500.0 об/мин (-50.00 %)"),
+        "{stderr}"
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("032 · опора 1"));
     assert!(!stdout.contains("Корректирующий груз"));
@@ -1954,6 +1962,10 @@ fn balance_cli_names_trial_recording_without_matching_rpm() {
     assert!(stderr.contains("запись 011.parquet"), "{stderr}");
     assert!(stderr.contains("нет стационарного участка"), "{stderr}");
     assert!(stderr.contains("±1.0 % от 1500.0 об/мин"), "{stderr}");
+    assert!(
+        stderr.contains("ближайшее стационарное плато 3000.0 об/мин (+100.00 %)"),
+        "{stderr}"
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(!stdout.contains("Корректирующий груз"));
 }
