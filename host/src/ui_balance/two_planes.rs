@@ -21,6 +21,7 @@ use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     TrialResponse,
     control_residual_spreads,
+    residual_prediction_spreads,
 };
 use vibro_receiver::balancing::{
     TwoPlaneBalance,
@@ -45,7 +46,6 @@ use super::controls::{
     installed_weights,
     new_session,
     residual_text,
-    residual_vector_text,
     show_residual_comparison,
 };
 use super::sessions::{
@@ -822,13 +822,24 @@ impl Report {
             return;
         }
         let predicted = loads.parse().and_then(|[first, second]| {
-            Ok(self.predict_residual([&installed_weights(&first)?, &installed_weights(&second)?])?)
+            let installed = [installed_weights(&first)?, installed_weights(&second)?];
+            let loads = installed.each_ref().map(Vec::as_slice);
+            let vectors = self.predict_residual(loads)?;
+            let spreads = residual_prediction_spreads(
+                &self.measurements.initial,
+                &self.measurements.trials,
+                self.weights,
+                loads,
+            );
+            Ok(vectors
+                .into_iter()
+                .zip(spreads)
+                .map(|(vector, spread)| ResidualPrediction { vector, spread }))
         });
         match predicted {
-            Ok(vectors) => {
-                for (i, (vector, initial)) in vectors.into_iter().zip(self.measurements.initial).enumerate() {
-                    let residual = residual_vector_text(vector, initial.vector.amplitude);
-                    ui.label(format!("Прогноз 1× · опора {} · {residual}", i + 1));
+            Ok(predictions) => {
+                for (i, (prediction, initial)) in predictions.zip(self.measurements.initial).enumerate() {
+                    prediction.show_preview(ui, Some(i + 1), initial.vector.amplitude);
                 }
             }
             Err(error) => {

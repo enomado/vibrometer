@@ -25,6 +25,7 @@ use vibro_receiver::balancing::uncertainty::{
     CorrectionUncertainty,
     TrialResponse,
     control_residual_spread,
+    residual_prediction_spreads,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
@@ -1243,17 +1244,23 @@ impl Report {
         let initial = self.initial.vector;
         let predicted = Load::parse(&load.mass, &load.angle)
             .and_then(Load::weight)
-            .and_then(|weight| Ok(self.balance.influence.predict_residual(initial, [weight])?));
+            .and_then(|weight| {
+                let vector = self.balance.influence.predict_residual(initial, [weight])?;
+                let [spread] = residual_prediction_spreads(
+                    &[self.initial],
+                    &[[self.with_trial]],
+                    [self.trial],
+                    [&[weight]],
+                );
+                Ok(ResidualPrediction { vector, spread })
+            });
         match predicted {
-            Ok(vector) => {
+            Ok(prediction) => {
                 ui.label(format!(
                     "Начальный 1× · {}",
                     residual_vector_text(initial, initial.amplitude)
                 ));
-                ui.label(format!(
-                    "Прогноз 1× · {}",
-                    residual_vector_text(vector, initial.amplitude)
-                ));
+                prediction.show_preview(ui, None, initial.amplitude);
             }
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
@@ -1511,6 +1518,25 @@ mod tests {
         for (amplitude, expected) in actual.into_iter().zip(expected) {
             assert!((amplitude - expected).abs() < 0.1, "{prefix} · {amplitude}");
         }
+    }
+
+    fn assert_prediction_interval(output: &egui::FullOutput, prefix: &str, amplitude: f64, radius: f64) {
+        let interval = text_shapes(output)
+            .find_map(|shape| shape.galley.text().strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("нет поля {prefix}"));
+        let (lower, upper) = interval
+            .strip_suffix(" LSB при PGA 1")
+            .unwrap()
+            .split_once('–')
+            .unwrap();
+        let lower: f64 = lower.parse().unwrap();
+        let upper: f64 = upper.parse().unwrap();
+        if amplitude < radius {
+            assert_eq!(lower, 0.0);
+        } else {
+            assert!((lower - (amplitude - radius)).abs() < 0.2, "{interval}");
+        }
+        assert!((upper - (amplitude + radius)).abs() < 0.2, "{interval}");
     }
 
     fn assert_residual_history<const N: usize>(
@@ -2879,21 +2905,30 @@ mod tests {
             angle_deg: 60.0,
         };
         let mut shared = Shared::new();
-        for (name, masses) in [
-            ("010.parquet", &[unbalance][..]),
-            ("011.parquet", &[unbalance, trial][..]),
+        for (name, masses, iq_amplitude) in [
+            ("010.parquet", &[unbalance][..], 24.0),
+            ("011.parquet", &[unbalance, trial][..], 12.0),
         ] {
             let path = dir.join(name);
-            let recording = phase_aligned_recording(8, name, 5, |psi| [rig.displacement(masses, psi), 0.0]);
+            let recording = phase_aligned_recording(8, name, 5, |psi| {
+                // Цикл отклонений −A, 0, +A повторяется каждые три оборота.
+                let turn = psi.div_euclid(TAU) as i64;
+                let delta = (turn.rem_euclid(3) - 1) as f64 * iq_amplitude;
+                [rig.displacement(masses, psi) + delta * psi.sin(), 0.0]
+            });
             write_parquet(&path, &recording);
             shared.recordings.push(load_recording(&path, None));
         }
 
         let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
         ui.click("Балансировка", 0);
-        ui.view_run(0, None);
+        let window = Selection {
+            t_from: 0.1,
+            t_to:   0.3,
+        };
+        ui.view_run(0, Some(window.clone()));
         ui.click("Назначить", 0);
-        ui.view_run(1, None);
+        ui.view_run(1, Some(window));
         ui.click("Назначить", 1);
         ui.fill("Масса", "3");
         ui.fill("Угол", "60");
@@ -2901,24 +2936,43 @@ mod tests {
         let report = ui.app.balance.report.as_ref().unwrap();
         assert_correction(report.balance.correction, 4.0, 20.0);
         assert!(report.control.is_none());
+        // В девяти полных оборотах два ненулевых отклонения в каждой тройке.
+        let sample_factor = (6.0_f64 / 8.0).sqrt();
+        let initial_iq = 24.0 * sample_factor;
+        let trial_iq = 12.0 * sample_factor;
+        assert_eq!(report.initial.revolutions, 9);
+        assert_eq!(report.with_trial.revolutions, 9);
+        assert!((report.initial.iq_std - initial_iq).abs() < 0.1);
+        assert!((report.with_trial.iq_std - trial_iq).abs() < 0.1);
 
         ui.click("Прогноз остатка 1×", 0);
         ui.fill("Масса", "3,5");
-        for (field, angle_deg) in [("Угол", 20.0), ("20", 40.0)] {
-            ui.fill(field, &angle_deg.to_string());
+        let interval_prefix = "Интервал амплитуды · ";
+        for (field, value, grams, angle_deg) in [
+            ("Угол", "20", 3.5, 20.0),
+            ("20", "40", 3.5, 40.0),
+            ("3,5", "4", 4.0, 40.0),
+            ("40", "20", 4.0, 20.0),
+            ("20", "60,0", 4.0, 60.0),
+            ("4", "3,0", 3.0, 60.0),
+        ] {
+            ui.fill(field, value);
             let output = ui.frame(Vec::new());
-            let masses = [
-                unbalance,
-                Mass {
-                    grams: 3.5,
-                    angle_deg,
-                },
-            ];
+            let masses = [unbalance, Mass { grams, angle_deg }];
             let x = rig.displacement(&masses, 0.0);
             let y = rig.displacement(&masses, TAU / 4.0);
             let amplitude = x.hypot(y);
             assert_shown_amplitudes(&output, "Начальный 1× · ", &[600.0]);
             assert_shown_amplitudes(&output, "Прогноз 1× · ", &[amplitude]);
+            // Модуль коэффициента начального пуска — расстояние от 1 до r.
+            let ratio = grams / trial.grams;
+            let angle = (angle_deg - trial.angle_deg).to_radians();
+            let radius =
+                initial_iq * (1.0 - ratio * angle.cos()).hypot(ratio * angle.sin()) + trial_iq * ratio;
+            assert_prediction_interval(&output, interval_prefix, amplitude, radius);
+            if amplitude < 1e-10 {
+                continue;
+            }
             let row = text_shapes(&output)
                 .find_map(|shape| shape.galley.text().strip_prefix("Прогноз 1× · "))
                 .unwrap();
@@ -2930,9 +2984,10 @@ mod tests {
                 "{row}"
             );
         }
-        ui.fill("3,5", "0");
+        ui.fill("3,0", "0");
         let output = ui.frame(Vec::new());
         assert_shown_amplitudes(&output, "Прогноз 1× · ", &[]);
+        assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with(interval_prefix)));
         assert!(text_shapes(&output).any(|shape| {
             shape.galley.text() == "масса груза должна быть конечной и больше нуля"
         }));
@@ -3936,11 +3991,16 @@ mod tests {
     #[test]
     fn two_plane_panel_predicts_candidate_weights_before_a_control_run() {
         let rig = TwoPlaneRig::new();
-        let check = |output: &egui::FullOutput, predicted: [(f64, f64); 2]| {
-            for (i, ((amplitude, phase), initial)) in predicted.into_iter().zip([434.63, 465.52]).enumerate()
+        let check = |output: &egui::FullOutput, predicted: [(f64, f64); 2], spreads: [f64; 2]| {
+            for (i, ((amplitude, phase), (initial, spread))) in predicted
+                .into_iter()
+                .zip([434.63, 465.52].into_iter().zip(spreads))
+                .enumerate()
             {
                 let prefix = format!("Прогноз 1× · опора {} · ", i + 1);
                 assert_shown_amplitudes(output, &prefix, &[amplitude]);
+                let prefix_interval = format!("Интервал амплитуды · опора {} · ", i + 1);
+                assert_prediction_interval(output, &prefix_interval, amplitude, spread);
                 let row = text_shapes(output)
                     .find_map(|shape| shape.galley.text().strip_prefix(&prefix))
                     .unwrap();
@@ -3960,7 +4020,17 @@ mod tests {
 
         for moved_sensor in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let mut ui = two_plane_panel(dir.path(), &rig, moved_sensor, [[0.0; 2]; 4]);
+            let scatter = [[50.0, 60.0], [60.0, 50.0], [80.0, 70.0], [0.0; 2]];
+            let mut ui = two_plane_panel(dir.path(), &rig, moved_sensor, scatter);
+            // Два оборота с отклонениями ±A среди 12 или 10 полных оборотов.
+            let first_factor = (2.0_f64 / 11.0).sqrt();
+            let second_factor = if moved_sensor {
+                (2.0_f64 / 9.0).sqrt()
+            } else {
+                first_factor
+            };
+            let iq_spreads = scatter.map(|[first, second]| [first * first_factor, second * second_factor]);
+            let spreads = |loads| two_plane_spreads(loads, iq_spreads);
             ui.scroll_down("Рассчитать");
             ui.click("Прогноз остатка 1×", 0);
             let output = ui.scroll_down("Прогноз остатка 1×");
@@ -3970,16 +4040,42 @@ mod tests {
                 ui.fill("Угол", angle);
             }
             // Сумма проекций сил стенда по каждой опоре. Фазы включают сдвиг метки на 9°.
-            check(&ui.frame(Vec::new()), [(45.00, -76.0), (80.92, -149.8)]);
+            check(
+                &ui.frame(Vec::new()),
+                [(45.00, -76.0), (80.92, -149.8)],
+                spreads(INSTALLED),
+            );
             ui.fill("2", "3");
             ui.fill("135", "150");
-            check(&ui.frame(Vec::new()), [(100.89, 1.1), (131.77, 120.5)]);
-
+            let [first, _] = INSTALLED;
+            let second = Mass {
+                grams:     3.0,
+                angle_deg: 150.0,
+            };
+            check(
+                &ui.frame(Vec::new()),
+                [(100.89, 1.1), (131.77, 120.5)],
+                spreads([first, second]),
+            );
+            ui.click("Убрать груз", 0);
+            check(
+                &ui.frame(Vec::new()),
+                [(598.28, -38.9), (302.01, 146.5)],
+                spreads([Mass { grams: 0.0, ..first }, second]),
+            );
+            ui.click("Ещё груз", 0);
+            ui.fill("Масса", "3.5");
+            ui.fill("Угол", "20");
             ui.click("Убрать груз", 1);
-            check(&ui.frame(Vec::new()), [(154.11, -179.1), (337.96, -136.2)]);
+            check(
+                &ui.frame(Vec::new()),
+                [(154.11, -179.1), (337.96, -136.2)],
+                spreads([first, Mass { grams: 0.0, ..second }]),
+            );
             ui.fill("3.5", "0");
             let output = ui.frame(Vec::new());
             assert_shown_amplitudes(&output, "Прогноз 1× · ", &[]);
+            assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with("Интервал амплитуды")));
             assert!(text_shapes(&output).any(|shape| {
                 shape
                     .galley
@@ -4104,10 +4200,12 @@ mod tests {
         spreads
     }
 
-    fn two_plane_spreads(second_mass: f64, [initial, trial1, trial2, control]: [[f64; 2]; 4]) -> [f64; 2] {
-        let [first, second] = INSTALLED;
+    fn two_plane_spreads(
+        [first, second]: [Mass; 2],
+        [initial, trial1, trial2, control]: [[f64; 2]; 4],
+    ) -> [f64; 2] {
         let r1 = first.grams / TRIALS[0].grams;
-        let r2 = second_mass / TRIALS[1].grams;
+        let r2 = second.grams / TRIALS[1].grams;
         let phase1 = (first.angle_deg - TRIALS[0].angle_deg).to_radians();
         let phase2 = (second.angle_deg - TRIALS[1].angle_deg).to_radians();
         let initial_factor =
@@ -4230,7 +4328,18 @@ mod tests {
             );
             assert_shown_amplitudes(&output, &format!("Расхождение 1× · опора {support} · "), &[0.0]);
         }
-        let spreads = |second_mass| two_plane_spreads(second_mass, iq_spreads);
+        let spreads = |grams| {
+            two_plane_spreads(
+                [
+                    INSTALLED[0],
+                    Mass {
+                        grams,
+                        ..INSTALLED[1]
+                    },
+                ],
+                iq_spreads,
+            )
+        };
         assert_support_spreads(&output, spreads(2.0), [false; 2], warning);
 
         ui.fill("2", "3");
@@ -4283,7 +4392,11 @@ mod tests {
             ui.fill("Угол", angle);
         }
         ui.click("Рассчитать", 0);
-        let spreads = two_plane_spreads(2.5, two_plane_iq_spreads(&ui, false));
+        let wrong_load = Mass {
+            grams: 2.5,
+            ..INSTALLED[1]
+        };
+        let spreads = two_plane_spreads([INSTALLED[0], wrong_load], two_plane_iq_spreads(&ui, false));
         let assert_comparison = |output: &egui::FullOutput| {
             // Лишние 0,5 г во второй плоскости дают отклики 42,5 и 65 LSB.
             assert_shown_amplitudes(output, "Расхождение 1× · опора 1 · ", &[42.5]);

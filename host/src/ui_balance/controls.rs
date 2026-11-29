@@ -9,7 +9,10 @@ use serde::{
 };
 use vibro_analysis::balance::influence::TrialWeight;
 use vibro_analysis::math::complex::VibroVector;
-use vibro_receiver::balancing::uncertainty::AmplitudeComparison;
+use vibro_receiver::balancing::uncertainty::{
+    AmplitudeComparison,
+    AmplitudeInterval,
+};
 use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::{
@@ -355,6 +358,17 @@ pub(super) fn amplitude_comparison_text(support: Option<usize>, comparison: &Amp
 pub(super) struct ResidualPrediction {
     pub vector: VibroVector,
     pub spread: f64,
+}
+
+impl ResidualPrediction {
+    pub(super) fn show_preview(self, ui: &mut egui::Ui, support: Option<usize>, initial_amplitude: f64) {
+        let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
+        let vector = residual_vector_text(self.vector, initial_amplitude);
+        ui.label(format!("Прогноз 1× · {support}{vector}"));
+        let interval = AmplitudeInterval::around(self.vector.amplitude, self.spread);
+        ui.label(format!("Интервал амплитуды · {support}{interval} LSB при PGA 1"))
+            .on_hover_text("Оценка по разбросу IQ отдельных оборотов начального и пробных пусков.");
+    }
 }
 
 pub(super) fn show_residual_comparison(

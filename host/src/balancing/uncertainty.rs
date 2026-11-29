@@ -51,46 +51,57 @@ impl TrialResponse {
     }
 }
 
+/// Интервал амплитуды 1× в LSB при PGA 1 по радиусу разброса IQ.
+pub struct AmplitudeInterval {
+    lower: f64,
+    upper: f64,
+}
+
+impl AmplitudeInterval {
+    pub fn around(amplitude: f64, iq_radius: f64) -> Self {
+        // Если диск разброса накрывает начало координат, нижняя граница равна нулю.
+        Self {
+            lower: (amplitude - iq_radius).max(0.0),
+            upper: amplitude + iq_radius,
+        }
+    }
+}
+
+impl fmt::Display for AmplitudeInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.2}–{:.2}", self.lower, self.upper)
+    }
+}
+
 /// Сравнение амплитуд 1× в LSB при PGA 1 по разбросу IQ отдельных оборотов.
 pub struct AmplitudeComparison {
-    initial: [f64; 2],
-    control: [f64; 2],
+    initial: AmplitudeInterval,
+    control: AmplitudeInterval,
 }
 
 impl AmplitudeComparison {
     pub fn between(initial: &RunMeasurement, control: &RunMeasurement) -> Self {
-        // Модули точек диска вокруг среднего IQ лежат в интервале A ± радиус.
-        // Если диск накрывает начало координат, нижняя граница равна нулю.
-        let interval = |run: &RunMeasurement| {
-            let amplitude = run.vector.amplitude;
-            [(amplitude - run.iq_std).max(0.0), amplitude + run.iq_std]
-        };
         Self {
-            initial: interval(initial),
-            control: interval(control),
+            initial: AmplitudeInterval::around(initial.vector.amplitude, initial.iq_std),
+            control: AmplitudeInterval::around(control.vector.amplitude, control.iq_std),
         }
     }
 
     pub fn is_decrease(&self) -> bool {
-        self.control[1] < self.initial[0]
+        self.control.upper < self.initial.lower
     }
 }
 
 impl fmt::Display for AmplitudeComparison {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [initial_lo, initial_hi] = self.initial;
-        let [control_lo, control_hi] = self.control;
         let verdict = if self.is_decrease() {
             "снижение различимо"
-        } else if initial_hi < control_lo {
+        } else if self.initial.upper < self.control.lower {
             "рост различим"
         } else {
             "интервалы перекрываются"
         };
-        write!(
-            f,
-            "{verdict} · {initial_lo:.2}–{initial_hi:.2} → {control_lo:.2}–{control_hi:.2} LSB при PGA 1"
-        )
+        write!(f, "{verdict} · {} → {} LSB при PGA 1", self.initial, self.control)
     }
 }
 
@@ -115,6 +126,18 @@ pub fn control_residual_spreads<const N: usize>(
     weights: [TrialWeight; N],
     installed: [&[TrialWeight]; N],
 ) -> [f64; N] {
+    let predicted = residual_prediction_spreads(initial, trials, weights, installed);
+    std::array::from_fn(|support| predicted[support] + control[support].iq_std)
+}
+
+/// Радиусы разброса прогноза 1× на каждой опоре, в LSB при PGA 1.
+/// Пробные пуски и грузы для прогноза упорядочены по плоскостям.
+pub fn residual_prediction_spreads<const N: usize>(
+    initial: &[RunMeasurement; N],
+    trials: &[[RunMeasurement; N]; N],
+    weights: [TrialWeight; N],
+    installed: [&[TrialWeight]; N],
+) -> [f64; N] {
     // При rⱼ = ΣWⱼ/Tⱼ прогноз равен (1 − Σrⱼ)·V₀ + Σrⱼ·Vⱼ.
     // Все столбцы используют один V₀ на опоре, поэтому складываем его веса до взятия модуля.
     let ratios = std::array::from_fn(|j| {
@@ -128,7 +151,7 @@ pub fn control_residual_spreads<const N: usize>(
     vibration_radii(
         initial,
         trials,
-        Some(control),
+        None,
         (1.0 - sum).norm(),
         ratios.map(|r| r.norm()),
     )
