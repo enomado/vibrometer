@@ -26,6 +26,8 @@ use super::{
 };
 
 pub(super) const PREDICTION_HINT: &str = "Для прогноза укажите установленные грузы и нажмите «Рассчитать».";
+pub(super) const TRANSFER_PREVIEW_LABEL: &str = "Перенести в черновик";
+pub(super) const TRANSFER_PREVIEW_STATUS: &str = "Грузы из прогноза перенесены в черновик.";
 
 pub(super) struct DraftControl<T, const N: usize> {
     pub(super) result:    T,
@@ -301,6 +303,20 @@ impl<const N: usize> Default for InstalledFields<N> {
 }
 
 impl<const N: usize> InstalledFields<N> {
+    pub(super) fn fill(&mut self, installed: &Installed<N>) {
+        self.0 = installed.each_ref().map(|loads| {
+            loads
+                .iter()
+                .map(|load| {
+                    LoadFields {
+                        mass:  load.mass_g.as_f64().to_string(),
+                        angle: load.angle_deg.as_f64().to_string(),
+                    }
+                })
+                .collect()
+        });
+    }
+
     pub(super) fn is_complete(&self) -> bool {
         self.0
             .iter()

@@ -38,6 +38,8 @@ use super::controls::{
     History,
     InstalledFields,
     PREDICTION_HINT,
+    TRANSFER_PREVIEW_LABEL,
+    TRANSFER_PREVIEW_STATUS,
     new_session,
     show_prediction_preview,
     show_residual_comparison,
@@ -82,6 +84,11 @@ struct RunSlots {
 }
 
 impl RunSlots {
+    fn is_ready(&self, acquisition: Acquisition) -> bool {
+        self.first.assigned.is_some()
+            && (acquisition == Acquisition::Together || self.second.assigned.is_some())
+    }
+
     fn measurements(&self, acquisition: Acquisition) -> [Option<&RunMeasurement>; 2] {
         match acquisition {
             Acquisition::Together => [Channel::Ch0, Channel::Ch1].map(|ch| self.first.measurement(ch)),
@@ -387,11 +394,14 @@ impl Panel {
             })
             .inner;
         rows.editable = true;
+        let had_control = self.control.is_ready(self.acquisition);
         if self
             .control
             .ui(ui, "Контрольный", self.acquisition, &mut rows, reference)
         {
-            self.installed = InstalledFields::default();
+            if had_control {
+                self.installed = InstalledFields::default();
+            }
             if let Some(report) = &mut self.report {
                 report.control = None;
             }
@@ -429,9 +439,7 @@ impl Panel {
             *self = Self::default();
             return;
         }
-        let control_ready = self.control.first.assigned.is_some()
-            && (self.acquisition == Acquisition::Together || self.control.second.assigned.is_some());
-        if control_ready {
+        if self.control.is_ready(self.acquisition) {
             let action = self.installed.ui(ui);
             if action.changed()
                 && let Some(control) = self.report.as_mut().and_then(|report| report.control.as_mut())
@@ -444,9 +452,11 @@ impl Panel {
             }
         }
         show_status(ui, &self.status);
-        if let Some(report) = &self.report {
+        if let Some(report) = &mut self.report {
             let acquisition = report.setup.acquisition;
-            report.show(ui, &self.history, &mut self.preview);
+            if report.show(ui, &self.history, &mut self.preview, &mut self.installed) {
+                self.status = Some(Ok(TRANSFER_PREVIEW_STATUS.into()));
+            }
             self.history.show(
                 ui,
                 |ui, runs, control| {
@@ -640,14 +650,14 @@ impl Report {
     }
 
     fn show(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         history: &History<RunRefs, Installed<2>, ControlResult>,
         preview: &mut ResidualPreview,
-    ) {
+        fields: &mut InstalledFields<2>,
+    ) -> bool {
         ui.separator();
         let selected = history.selected();
-        let draft = self.control.as_ref().map(|draft| &draft.result);
         let diag = self.balance.diagnostics;
         ui.horizontal_wrapped(|ui| {
             ui.label(self.matrix_conditioning_text());
@@ -667,11 +677,23 @@ impl Report {
             ui.label(self.balance.uncertainty[i].to_string());
         }
         ui.small("Снимите пробный груз перед установкой коррекции.");
-        if preview.open {
-            ui.push_id("candidate_loads", |ui| {
-                self.show_residual_preview(ui, &mut preview.loads)
-            });
-        }
+        let transferred = if preview.open
+            && let Some((installed, predictions)) = ui
+                .push_id("candidate_loads", |ui| {
+                    self.show_residual_preview(ui, &mut preview.loads)
+                })
+                .inner
+        {
+            fields.fill(&installed);
+            if let Some(draft) = &mut self.control {
+                draft.installed = Some(installed);
+                draft.result.expected = Some(predictions);
+            }
+            true
+        } else {
+            false
+        };
+        let draft = self.control.as_ref().map(|draft| &draft.result);
         if let Some(control) = draft {
             ui.strong("Черновик контрольного пуска");
             control.show_residuals(ui, self.measurements.initial);
@@ -715,32 +737,44 @@ impl Report {
             }
         });
         history.show_amplitudes(ui, self.measurements.initial, |control| control.measured.runs);
+        transferred
     }
 
-    fn show_residual_preview(&self, ui: &mut egui::Ui, loads: &mut InstalledFields<2>) {
+    fn show_residual_preview(
+        &self,
+        ui: &mut egui::Ui,
+        loads: &mut InstalledFields<2>,
+    ) -> Option<(Installed<2>, [ResidualPrediction; 2])> {
         loads.show_loads(ui, "Доступные грузы");
         ui.small("При оборотах начального пуска и радиусе установки пробного груза в каждой плоскости.");
         if !loads.is_complete() {
-            return;
+            return None;
         }
-        let predicted = loads.parse().and_then(|[first, second]| {
-            let installed = [installed_weights(&first)?, installed_weights(&second)?];
-            Ok(self.measurements.predict_control(
+        let predicted = loads.parse().and_then(|installed| {
+            let [first, second] = &installed;
+            let weights = [installed_weights(first)?, installed_weights(second)?];
+            let predictions = self.measurements.predict_control(
                 self.weights,
                 self.balance.influence,
-                installed.each_ref().map(Vec::as_slice),
-            )?)
+                weights.each_ref().map(Vec::as_slice),
+            )?;
+            Ok((installed, predictions))
         });
         match predicted {
-            Ok(predictions) => {
+            Ok((installed, predictions)) => {
                 for (i, (prediction, initial)) in
                     predictions.into_iter().zip(self.measurements.initial).enumerate()
                 {
                     show_prediction_preview(prediction, ui, Some(i + 1), initial.vector.amplitude);
                 }
+                ui.button(TRANSFER_PREVIEW_LABEL)
+                    .on_hover_text("Заменить грузы черновика списками из прогноза")
+                    .clicked()
+                    .then_some((installed, predictions))
             }
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
+                None
             }
         }
     }

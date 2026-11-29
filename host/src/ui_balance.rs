@@ -56,6 +56,8 @@ use self::controls::{
     History,
     InstalledFields,
     PREDICTION_HINT,
+    TRANSFER_PREVIEW_LABEL,
+    TRANSFER_PREVIEW_STATUS,
     new_session,
     residual_vector_text,
     show_prediction_preview,
@@ -602,6 +604,7 @@ impl BalancePanel {
             })
             .inner;
         rows.editable = true;
+        let had_control = self.control.assigned.is_some();
         if run_row(
             ui,
             "Контрольный",
@@ -610,7 +613,9 @@ impl BalancePanel {
             &mut rows,
             self.initial.rpm(),
         ) {
-            self.installed = InstalledFields::default();
+            if had_control {
+                self.installed = InstalledFields::default();
+            }
             if let Some(report) = &mut self.report {
                 report.control = None;
             }
@@ -665,9 +670,11 @@ impl BalancePanel {
             }
         }
         show_status(ui, &self.status);
-        if let Some(report) = &self.report {
+        if let Some(report) = &mut self.report {
             let channel = report.setup.channel;
-            report.show(ui, &self.history, &mut self.preview);
+            if report.show(ui, &self.history, &mut self.preview, &mut self.installed) {
+                self.status = Some(Ok(TRANSFER_PREVIEW_STATUS.into()));
+            }
             self.history.show(
                 ui,
                 |ui, run, control| {
@@ -1070,14 +1077,14 @@ impl Report {
     }
 
     fn show(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         history: &History<RunRef, Installed<1>, ControlResult>,
         preview: &mut ResidualPreview,
-    ) {
+        fields: &mut InstalledFields<1>,
+    ) -> bool {
         ui.separator();
         let selected = history.selected();
-        let draft = self.control.as_ref().map(|draft| &draft.result);
         let balance = self.balance;
         let ratio = if balance.trial_ratio.is_finite() {
             format!("{:.0} % начальной вибрации · ", balance.trial_ratio * 100.0)
@@ -1097,9 +1104,20 @@ impl Report {
         });
         ui.label(balance.uncertainty.to_string());
         ui.small("Снимите пробный груз и установите корректирующий перед контрольным пуском.");
-        if preview.open {
-            self.show_residual_preview(ui, &mut preview.load);
-        }
+        let transferred = if preview.open
+            && let Some((load, prediction)) = self.show_residual_preview(ui, &mut preview.load)
+        {
+            let installed = [vec![load]];
+            fields.fill(&installed);
+            if let Some(draft) = &mut self.control {
+                draft.installed = Some(installed);
+                draft.result.expected = Some(prediction);
+            }
+            true
+        } else {
+            false
+        };
+        let draft = self.control.as_ref().map(|draft| &draft.result);
         if let Some(control) = draft {
             ui.strong("Черновик контрольного пуска");
             control.show_residual(ui, &self.initial);
@@ -1115,32 +1133,44 @@ impl Report {
             draw_balance_polar(ui, &calibration, control, controls);
         });
         history.show_amplitudes(ui, [self.initial], |control| [control.run]);
+        transferred
     }
 
-    fn show_residual_preview(&self, ui: &mut egui::Ui, load: &mut LoadFields) {
+    fn show_residual_preview(
+        &self,
+        ui: &mut egui::Ui,
+        load: &mut LoadFields,
+    ) -> Option<(Load, ResidualPrediction)> {
         trial_fields(ui, "Доступный груз", &mut load.mass, &mut load.angle);
         ui.small("При оборотах начального пуска и радиусе установки пробного груза.");
         if load.mass.trim().is_empty() || load.angle.trim().is_empty() {
-            return;
+            return None;
         }
         let initial = self.initial.vector;
-        let predicted = Load::parse(&load.mass, &load.angle)
-            .and_then(Load::weight)
-            .and_then(|weight| {
-                Ok(self
-                    .balance
-                    .predict_control(&self.initial, &self.with_trial, self.trial, &[weight])?)
-            });
+        let predicted = Load::parse(&load.mass, &load.angle).and_then(|load| {
+            let prediction = self.balance.predict_control(
+                &self.initial,
+                &self.with_trial,
+                self.trial,
+                &[load.weight()?],
+            )?;
+            Ok((load, prediction))
+        });
         match predicted {
-            Ok(prediction) => {
+            Ok((load, prediction)) => {
                 ui.label(format!(
                     "Начальный 1× · {}",
                     residual_vector_text(initial, initial.amplitude)
                 ));
                 show_prediction_preview(prediction, ui, None, initial.amplitude);
+                ui.button(TRANSFER_PREVIEW_LABEL)
+                    .on_hover_text("Заменить грузы черновика грузом из прогноза")
+                    .clicked()
+                    .then_some((load, prediction))
             }
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                None
             }
         }
     }
@@ -3633,6 +3663,98 @@ mod tests {
         assert!(ui.app.balance.history.is_empty());
     }
 
+    fn previewed_residuals(output: &egui::FullOutput) -> Vec<String> {
+        text_shapes(output)
+            .filter_map(|shape| shape.galley.text().strip_prefix("Прогноз 1× · "))
+            .map(|row| row.split_once(" ±").unwrap().0.to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn transfer_preview_load_one_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mass = Mass {
+            grams:     3.5,
+            angle_deg: 20.0,
+        };
+        let mut session = session_rig::write_fixture_with_second_load(dir, Some(mass));
+        let next = session.history.entries.pop().unwrap().runs;
+        session_rig::write_session(dir, &session);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .chain([&next])
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        ui.click("Прогноз остатка 1×", 0);
+        ui.fill("Масса", "0");
+        ui.fill("Угол", "20,0");
+        assert!(text_shapes(&ui.frame(Vec::new())).all(|s| s.galley.text() != TRANSFER_PREVIEW_LABEL));
+        ui.fill("0", "3,5");
+        let output = ui.frame(Vec::new());
+        assert_shown_amplitudes(&output, "Прогноз 1× · ", &[75.0]);
+        let preview = previewed_residuals(&output);
+        assert!(ui.app.balance.installed.parse().is_err());
+        ui.click(TRANSFER_PREVIEW_LABEL, 0);
+        assert!(ui.app.balance.control.assigned.is_none());
+        assert_eq!(ui.app.balance.history.results().count(), 1);
+        ui.click("Прогноз остатка 1×", 0);
+
+        ui.view_run(3, Some(next.window));
+        ui.click("Назначить", 2);
+        ui.click("Рассчитать", 0);
+        let check_draft = |ui: &Harness| {
+            let report = ui.app.balance.report.as_ref().unwrap();
+            let draft = report.control.as_ref().unwrap();
+            let expected = draft.result.expected.unwrap();
+            assert_eq!(
+                [residual_vector_text(
+                    expected.vector,
+                    report.initial.vector.amplitude
+                )],
+                preview.as_slice(),
+            );
+        };
+        check_draft(&ui);
+        ui.fill("3.5", "3.25");
+        let report = ui.app.balance.report.as_ref().unwrap();
+        assert!(report.control.as_ref().unwrap().result.expected.is_none());
+        ui.click("Прогноз остатка 1×", 0);
+        ui.scroll("Прогноз остатка 1×", -220.0);
+        ui.click(TRANSFER_PREVIEW_LABEL, 0);
+        check_draft(&ui);
+        ui.scroll(TRANSFER_PREVIEW_LABEL, 600.0);
+        ui.click("Добавить контрольный пуск", 0);
+        ui.click("Обновить сеанс", 0);
+        let copied = ui.copy_balance_result();
+        assert!(
+            copied
+                .lines()
+                .any(|line| line.strip_prefix("Ожидаемый 1× · ") == Some(&preview[0]))
+        );
+        let saved: Session = serde_json::from_slice(&fs::read(dir.join(session_rig::FILE)).unwrap()).unwrap();
+        let [first, added] = saved.history.entries.as_slice() else {
+            panic!("ожидались прежний и новый контрольные пуски");
+        };
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(&session.history.entries[0]).unwrap()
+        );
+        assert_eq!(added.runs.filename, next.filename);
+        assert_eq!(
+            serde_json::to_value(&added.installed).unwrap(),
+            serde_json::json!([[{
+                "mass_g": 3.5, "angle_deg": 20.0,
+            }]])
+        );
+    }
+
     #[test]
     fn copied_control_prediction_comparison_and_run_iq_intervals_one_plane() {
         let dir = tempfile::tempdir().unwrap();
@@ -5597,6 +5719,79 @@ mod tests {
                     .text()
                     .contains("масса груза должна быть конечной и больше нуля")
             }));
+        }
+    }
+
+    #[test]
+    fn transfer_preview_loads_two_planes() {
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let rig = TwoPlaneRig::new();
+            let mut ui = two_plane_panel(dir, &rig, moved_sensor, TWO_PLANE_SCATTER);
+            let first_control = if moved_sensor { 6 } else { 3 };
+            let controls = rig.run([Some(INSTALLED[0]), None], moved_sensor, 36, TWO_PLANE_SCATTER[3]);
+            for (i, rec) in controls.iter().enumerate() {
+                let path = dir.join(&rec.filename);
+                write_parquet(&path, rec);
+                ui.app.shared.lock().unwrap().recordings[first_control + i] = load_recording(&path, None);
+            }
+
+            ui.scroll_down("Рассчитать");
+            ui.click("Прогноз остатка 1×", 0);
+            ui.scroll_down("Прогноз остатка 1×");
+            ui.fill("Масса", "1,25");
+            ui.fill("Угол", "20");
+            ui.click("Убрать груз", 1);
+            ui.click("Ещё груз", 0);
+            ui.fill("Масса", "2,25");
+            ui.fill("Угол", "20");
+            let output = ui.scroll("Ещё груз", -165.0);
+            assert_shown_amplitudes(&output, "Прогноз 1× · опора 1 · ", &[154.11]);
+            assert_shown_amplitudes(&output, "Прогноз 1× · опора 2 · ", &[337.96]);
+            let preview = previewed_residuals(&output);
+            ui.click(TRANSFER_PREVIEW_LABEL, 0);
+            ui.scroll(TRANSFER_PREVIEW_LABEL, 200.0);
+            ui.click("Прогноз остатка 1×", 0);
+            ui.scroll("Прогноз остатка 1×", 650.0);
+
+            for (i, rec) in controls.iter().enumerate() {
+                ui.view_run(first_control + i, rec.selection.clone());
+                ui.click("Назначить", first_control + i);
+            }
+            ui.click("Рассчитать", 0);
+            let check_prediction = |text: &str| {
+                let expected: Vec<_> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("Ожидаемый 1× · "))
+                    .collect();
+                assert_eq!(expected, preview);
+            };
+            ui.scroll("Рассчитать", -250.0);
+            check_prediction(&ui.copy_balance_result());
+            ui.click("Добавить контрольный пуск", 0);
+            let name = "Перенос грузов";
+            ui.name_session("Имя сеанса", name);
+            ui.click("Сохранить сеанс", 0);
+            ui.scroll("Рассчитать", -250.0);
+            check_prediction(&ui.copy_balance_result());
+
+            let path = dir.join(format!("balance-2planes-session--{name}.json"));
+            let saved: TwoPlaneSession = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let [added] = saved.history.entries.as_slice() else {
+                panic!("ожидался один контрольный пуск");
+            };
+            assert_eq!(
+                added.runs.refs().map(|run| &run.filename).collect::<Vec<_>>(),
+                controls.iter().map(|rec| &rec.filename).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                serde_json::to_value(&added.installed).unwrap(),
+                serde_json::json!([
+                    [{ "mass_g": 1.25, "angle_deg": 20.0 }, { "mass_g": 2.25, "angle_deg": 20.0 }],
+                    [],
+                ])
+            );
         }
     }
 
