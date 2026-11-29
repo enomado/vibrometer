@@ -3,6 +3,7 @@
 
 pub mod ads1256;
 pub mod ble;
+mod command_rx;
 pub mod isr_capture;
 pub mod network;
 pub mod stream;

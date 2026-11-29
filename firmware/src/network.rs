@@ -1,6 +1,7 @@
 /// WiFi подключение и TCP стриминг сэмплов на receiver.
 use core::sync::atomic::Ordering;
 
+use embassy_futures::yield_now;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{
     Runner,
@@ -18,7 +19,6 @@ use esp_radio::wifi::{
 use heapless::spsc::Consumer;
 use vibro_protocol::packing::pack_samples_ch0;
 use vibro_protocol::{
-    Command,
     Frame,
     HEADER_SIZE,
     KpEvent,
@@ -32,8 +32,12 @@ use vibro_types::{
     SampleRateHz,
 };
 
+use crate::command_rx::{
+    CommandFrameError,
+    CommandRx,
+};
 use crate::stream::{
-    CMD_SIGNAL,
+    CMD_QUEUE,
     CURRENT_PGA,
     CURRENT_SAMPLE_RATE,
     RECONFIG_IN_PROGRESS,
@@ -76,79 +80,37 @@ fn drain_samples(rx: &mut Consumer<'static, Sample>, buf: &mut heapless::Vec<Sam
     }
 }
 
-/// Попытаться прочитать и обработать одну команду из rx_buffer сокета.
-///
-/// Возвращает true если команда была обработана, false если данных нет.
-/// Framing: [4 байта BE длина] + postcard payload.
-///
-/// Важно: `can_recv()` у embassy-net означает только "в буфере есть хоть какие-то
-/// байты", а не "там уже лежит целый framed packet". Поэтому нельзя делать
-/// `read_exact()` после `can_recv()` — если пришёл только кусок заголовка/тела,
-/// stream_loop зависнет в ожидании остатка и перестанет отправлять data frames.
-///
-/// Здесь мы накапливаем байты в локальном parser-buffer и разбираем команду
-/// только когда в буфере уже есть весь framed packet.
-async fn try_recv_command(socket: &mut TcpSocket<'_>, buf: &mut [u8; 256], used: &mut usize) -> bool {
-    if !socket.can_recv() {
-        return false;
-    }
-
-    if *used >= buf.len() {
-        *used = 0;
-    }
-
-    let free = buf.len() - *used;
-    let read = match socket
-        .read_with(|chunk| {
-            let n = chunk.len().min(free);
-            if n > 0 {
-                buf[*used..*used + n].copy_from_slice(&chunk[..n]);
+/// Забрать доступные команды перед отправкой следующей порции сэмплов.
+async fn recv_commands(socket: &mut TcpSocket<'_>, commands: &mut CommandRx) {
+    while let Some(frame) = commands
+        .try_recv_command(async |free| {
+            // В сокете может лежать только часть кадра. Читаем доступный
+            // кусок, чтобы стриминг продолжался и без остатка команды.
+            if !socket.can_recv() {
+                return 0;
             }
-            (n, n)
+            socket
+                .read_with(|chunk| {
+                    let n = chunk.len().min(free.len());
+                    free[..n].copy_from_slice(&chunk[..n]);
+                    (n, n)
+                })
+                .await
+                .unwrap_or(0)
         })
         .await
     {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
-
-    *used += read;
-
-    if *used < HEADER_SIZE {
-        return false;
-    }
-
-    let payload_len = u32::from_be_bytes(buf[..HEADER_SIZE].try_into().unwrap()) as usize;
-    if payload_len == 0 || payload_len > buf.len() - HEADER_SIZE {
-        esp_println::println!("cmd recv: invalid payload_len={}", payload_len);
-        *used = 0;
-        return false;
-    }
-
-    let frame_len = HEADER_SIZE + payload_len;
-    if *used < frame_len {
-        return false;
-    }
-
-    let cmd = match postcard::from_bytes::<Command>(&buf[HEADER_SIZE..frame_len]) {
-        Ok(cmd) => {
-            println!("cmd recv: {:?}", cmd);
-            CMD_SIGNAL.signal(cmd);
+        match frame {
+            Ok(cmd) => {
+                println!("cmd recv: {:?}", cmd);
+                CMD_QUEUE.send(cmd).await;
+                // Даём задаче АЦП выполнить команду перед отправкой данных.
+                yield_now().await;
+            }
+            Err(CommandFrameError::InvalidLength(len)) => println!("cmd recv: invalid payload_len={}", len),
+            Err(CommandFrameError::Decode(err)) => println!("cmd recv: postcard decode failed: {:?}", err),
         }
-        Err(_) => {
-            esp_println::println!("cmd recv: postcard decode failed");
-            *used = 0;
-            return false;
-        }
-    };
-
-    let remaining = *used - frame_len;
-    if remaining > 0 {
-        buf.copy_within(frame_len..*used, 0);
     }
-    *used = remaining;
-    let _ = cmd;
-    true
 }
 
 async fn write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> Result<(), embassy_net::tcp::Error> {
@@ -202,21 +164,12 @@ pub async fn stream_loop(
         }
         println!("tcp: connected");
 
-        let mut cmd_buf = [0u8; 256];
-        let mut cmd_buf_used = 0usize;
+        let mut commands = CommandRx::new();
         let mut body_buf = [0u8; 4096];
         let mut packed_samples = [0; MAX_PACKED_BATCH_SIZE];
 
         'connected: loop {
-            let had_cmd = try_recv_command(&mut socket, &mut cmd_buf, &mut cmd_buf_used).await;
-            if had_cmd {
-                esp_println::println!("stream_loop: cmd dispatched, yielding to adc_command_task");
-                // Явный yield — даём adc_command_task выполниться до того, как
-                // stream_loop уйдёт в send_frame и начнёт монополизировать TCP write.
-                // Timer(0) = немедленный yield без реальной задержки.
-                Timer::after(Duration::from_millis(0)).await;
-            }
-            while try_recv_command(&mut socket, &mut cmd_buf, &mut cmd_buf_used).await {}
+            recv_commands(&mut socket, &mut commands).await;
 
             // Keyphasor-события — отправляем первыми (они привязаны ко времени).
             while let Some(kp) = kp_rx.dequeue() {

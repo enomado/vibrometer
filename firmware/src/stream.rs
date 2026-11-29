@@ -6,7 +6,7 @@ use core::sync::atomic::{
 };
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::signal::Signal;
+use embassy_sync::channel::Channel;
 use embassy_time::{
     Duration,
     Timer,
@@ -48,11 +48,9 @@ static SAMPLE_QUE: StaticCell<Queue<Sample, SAMPLE_QUE_SIZE>> = StaticCell::new(
 /// Lock-free SPSC очередь: keyphasor_task (producer) → stream_loop (consumer).
 static KP_QUE: StaticCell<Queue<KpEvent, KP_QUE_SIZE>> = StaticCell::new();
 
-/// Сигнал команды от network → adc_loop.
-/// Signal<_, Command> хранит последнее значение и будит задачу.
-/// Если несколько команд пришло до обработки — применяется только последняя.
-/// Это приемлемо: PGA/DataRate — идемпотентные настройки.
-pub static CMD_SIGNAL: Signal<CriticalSectionRawMutex, Command> = Signal::new();
+/// FIFO команд от network → adc_command_task. При заполнении отправитель ждёт
+/// освобождения места, чтобы каждая команда дошла до АЦП в порядке приёма.
+pub(crate) static CMD_QUEUE: Channel<CriticalSectionRawMutex, Command, 1> = Channel::new();
 pub static CURRENT_SAMPLE_RATE: AtomicU16 = AtomicU16::new(2000);
 pub static CURRENT_PGA: AtomicU8 = AtomicU8::new(1);
 
@@ -118,9 +116,7 @@ pub async fn adc_loop_stub(mut sample_tx: Producer<'static, Sample>, mut kp_tx: 
     let mut count: u32 = 0;
 
     loop {
-        if CMD_SIGNAL.signaled() {
-            let _cmd = CMD_SIGNAL.wait().await;
-        }
+        let _ = CMD_QUEUE.try_receive();
 
         CURRENT_SAMPLE_RATE.store(FS_HZ as u16, Ordering::Relaxed);
 
@@ -176,12 +172,12 @@ pub async fn isr_stats_task() {
 }
 
 /// Задача обработки команд (SetPga, SetDataRate).
-/// Ждёт CMD_SIGNAL, забирает периферию из ISR, выполняет команду, возвращает.
+/// Берёт следующую команду из очереди, забирает периферию из ISR, выполняет команду, возвращает.
 /// Сам захват семплов — в ISR (isr_capture), эта задача только для reconfig.
 #[embassy_executor::task]
 pub async fn adc_command_task() {
     loop {
-        let cmd = CMD_SIGNAL.wait().await;
+        let cmd = CMD_QUEUE.receive().await;
         esp_println::println!("adc_command_task: got cmd {:?}, taking peripherals...", cmd);
 
         // Сигнализируем stream_loop: начинаем reconfig, старые сэмплы из очереди — мусор.
