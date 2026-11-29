@@ -76,6 +76,51 @@ pub(super) fn recording_with_gain_change() -> Recording {
     }
 }
 
+pub(super) fn recording_with_capture_pauses() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let pause = BOUNDARY - 32_000;
+    rec.samples
+        .retain(|sample| sample.tick < pause || sample.tick >= BOUNDARY);
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=pause - 8_000;
+    capture.events = vec![
+        CaptureEvent::Transition {
+            tick:  pause,
+            state: CaptureState::Paused(CapturePause::Reconfiguration),
+        },
+        CaptureEvent::Transition {
+            tick:  BOUNDARY,
+            state: CaptureState::Armed {
+                epoch:       CaptureEpoch(2),
+                sample_rate: SampleRateHz(1000),
+                pga:         8,
+            },
+        },
+        CaptureEvent::Transition {
+            tick:  END - 8_000,
+            state: CaptureState::Paused(CapturePause::Reconfiguration),
+        },
+    ];
+    rec
+}
+
+pub(super) fn assert_capture_pause_duration_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    let pause = BOUNDARY - 32_000;
+    let tail = END - 8_000;
+    assert_eq!(
+        rows.collect::<Vec<_>>(),
+        [
+            format!(
+                "тики {pause}–{BOUNDARY} · 0.238000000–0.240000000 с · пауза захвата (смена настроек), тик {pause} · длительность 32000 тиков (0.002000000 с)"
+            ),
+            format!("0.240000000 с · Допуск DRDY · эпоха 2 · тик {BOUNDARY}"),
+            format!(
+                "тики {tail}–{END} · 0.479500000–0.480000000 с · пауза захвата (смена настроек), тик {tail} · длительность видимой части 8000 тиков (0.000500000 с)"
+            ),
+        ],
+    );
+}
+
 pub(super) fn window_between(from: u64, to: u64) -> Selection {
     Selection {
         t_from: (from - BASE) as f64 / SYSTIMER_HZ,

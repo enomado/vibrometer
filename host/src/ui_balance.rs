@@ -26,7 +26,6 @@ use vibro_receiver::balancing::session::{
     installed_weights,
 };
 use vibro_receiver::balancing::uncertainty::{
-    AmplitudeComparison,
     CorrectionUncertainty,
     RunIqIntervals,
     TrialResponse,
@@ -56,12 +55,11 @@ use self::controls::{
     History,
     InstalledFields,
     PREDICTION_HINT,
-    amplitude_comparison_text,
     new_session,
-    residual_text,
     residual_vector_text,
     show_prediction_preview,
     show_residual_comparison,
+    write_control_residual,
 };
 use self::sessions::{
     Action,
@@ -1026,15 +1024,11 @@ impl Report {
         writeln!(text, "{}", trial_response_text("Пробный", &response)).unwrap();
         if let Some((run, result)) = control {
             write_run_iq_intervals(&mut text, "Контрольный пуск", run, channel, &result.run);
-            let residual = residual_text(result.run.vector.amplitude, self.initial.vector.amplitude);
-            let comparison = AmplitudeComparison::between(&self.initial, &result.run);
-            let change = amplitude_comparison_text(None, &comparison);
-            writeln!(
-                text,
-                "Остаток 1× · {residual}\n{change}\nДокоррекция · {}°",
-                result.trim
-            )
-            .unwrap();
+            write_control_residual(&mut text, None, &self.initial, &result.run, result.expected);
+            if result.expected.is_none() {
+                writeln!(text, "{PREDICTION_HINT}").unwrap();
+            }
+            writeln!(text, "Докоррекция · {}°", result.trim).unwrap();
         }
         text
     }
@@ -1148,6 +1142,7 @@ mod rig;
 mod session_rig;
 
 #[cfg(test)]
+#[allow(dead_code)]
 #[path = "../tests/support/capture_rig.rs"]
 mod capture_rig;
 
@@ -1555,6 +1550,25 @@ mod tests {
             (amplitude.parse::<f64>().unwrap() - expected).abs() < 0.1,
             "{line}"
         );
+    }
+
+    const CONTROL_PREDICTION_PREFIXES: [&str; 3] =
+        ["Ожидаемый 1× · ", "Расхождение 1× · ", "Фазы остатка 1× · "];
+
+    fn assert_copied_control_prediction(text: &str, output: &egui::FullOutput, supports: usize) {
+        for prefix in CONTROL_PREDICTION_PREFIXES {
+            let copied: Vec<_> = text.lines().filter(|line| line.starts_with(prefix)).collect();
+            assert_eq!(copied.len(), supports, "{prefix}: {text}");
+            for (i, line) in copied.into_iter().enumerate() {
+                if supports == 2 {
+                    assert!(line.starts_with(&format!("{prefix}опора {} · ", i + 1)), "{line}");
+                }
+                assert!(
+                    text_shapes(output).any(|shape| shape.galley.text() == line),
+                    "{line}"
+                );
+            }
+        }
     }
 
     fn assert_copied_two_plane_calibration(text: &str, moved_sensor: bool) {
@@ -3082,7 +3096,7 @@ mod tests {
     }
 
     #[test]
-    fn copied_run_iq_intervals_follow_one_plane_session_history() {
+    fn copied_control_prediction_comparison_and_run_iq_intervals_one_plane() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let rig = Rig {
@@ -3340,6 +3354,8 @@ mod tests {
         assert!(draft.starts_with(&calibration_text));
         assert_copied_lines(&draft, &["Докоррекция · 0.50 г @ 20.0°"]);
         assert_copied_residual(&draft, "Остаток 1× · ", 75.0);
+        assert_copied_control_prediction(&draft, &output, 0);
+        assert_copied_lines(&draft, &[PREDICTION_HINT]);
 
         ui.click("Обновить сеанс", 0);
         let legacy = fs::read(&path).unwrap();
@@ -3495,6 +3511,9 @@ mod tests {
         assert!(!copied.contains("017.parquet"));
         let output = ui.scroll_down("Рассчитать");
         let comparisons = assert_copied_comparisons(&copied, &output, 1);
+        assert_copied_control_prediction(&copied, &output, 1);
+        assert_copied_residual(&copied, "Ожидаемый 1× · ", 30.0);
+        assert_copied_residual(&copied, "Расхождение 1× · ", 0.0);
         assert_shown_amplitudes(&output, "Остаток · ", &[75.0 + bias, 30.0]);
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0, 30.0]);
         assert_shown_amplitudes(&output, "Расхождение 1× · ", &[bias, 0.0]);
@@ -3526,6 +3545,9 @@ mod tests {
         );
         assert_copied_residual(&copied, "Остаток 1× · ", 75.0 + bias);
         assert_ne!(assert_copied_comparisons(&copied, &output, 1), comparisons);
+        assert_copied_control_prediction(&copied, &output, 1);
+        assert_copied_residual(&copied, "Ожидаемый 1× · ", 75.0);
+        assert_copied_residual(&copied, "Расхождение 1× · ", bias);
         assert!(!copied.contains("016.parquet"));
 
         fs::remove_file(dir.join("012.parquet")).unwrap();
@@ -5221,7 +5243,7 @@ mod tests {
     }
 
     #[test]
-    fn balance_panel_compares_spread_per_channel_and_restores_history() {
+    fn copied_control_prediction_comparison_per_channel() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let mut ui = two_plane_panel(dir, &TwoPlaneRig::new(), false, TWO_PLANE_SCATTER);
@@ -5233,6 +5255,10 @@ mod tests {
         let selection = ui.app.shared.lock().unwrap().recordings[3].selection.clone();
         ui.view_run(3, selection);
         ui.click("Назначить", 3);
+        ui.click("Рассчитать", 0);
+        let draft = ui.copy_balance_result();
+        assert_copied_control_prediction(&draft, &ui.frame(Vec::new()), 0);
+        assert_eq!(draft.matches(PREDICTION_HINT).count(), 1);
         for (mass, angle) in [("3,5", "20"), ("2,5", "135")] {
             ui.fill("Масса", mass);
             ui.fill("Угол", angle);
@@ -5282,6 +5308,7 @@ mod tests {
         let output = ui.scroll("Рассчитать", -500.0);
         assert_comparison(&output);
         assert_copied_comparisons(&copied, &output, 2);
+        assert_copied_control_prediction(&copied, &output, 2);
     }
 
     #[test]
@@ -5339,7 +5366,7 @@ mod tests {
     }
 
     #[test]
-    fn copied_run_iq_intervals_follow_two_plane_session_history() {
+    fn copied_control_prediction_comparison_and_run_iq_intervals_two_planes() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let rig = TwoPlaneRig::new();
@@ -5452,6 +5479,9 @@ mod tests {
         assert!(!copied.contains("036.parquet") && !copied.contains("037.parquet"));
         let output = ui.scroll("Контрольный пуск 1", -700.0);
         let comparisons = assert_copied_comparisons(&copied, &output, 2);
+        assert_copied_control_prediction(&copied, &output, 2);
+        assert_copied_residual(&copied, "Ожидаемый 1× · опора 1 · ", 23.23);
+        assert_copied_residual(&copied, "Ожидаемый 1× · опора 2 · ", 20.38);
         // Амплитуды из геометрии стенда для оставшихся 0,5/0,5 г и 0,2/0,1 г.
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0, 23.23]);
         assert_shown_amplitudes(&output, "Остаток · опора 2 · ", &[80.92, 20.38]);
@@ -5489,6 +5519,9 @@ mod tests {
         assert_copied_two_plane_trim(&copied, [0.5, 0.5]);
         assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 45.0);
         assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 80.92);
+        assert_copied_control_prediction(&copied, &output, 2);
+        assert_copied_residual(&copied, "Ожидаемый 1× · опора 1 · ", 45.0);
+        assert_copied_residual(&copied, "Ожидаемый 1× · опора 2 · ", 80.92);
         let selected = assert_copied_comparisons(&copied, &output, 2);
         for (old, new) in comparisons.into_iter().zip(selected) {
             assert_ne!(old, new);

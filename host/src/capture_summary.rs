@@ -113,9 +113,12 @@ impl<'a> CaptureSummary<'a> {
         journal_cuts(self.capture, self.recording_ticks.end)
             .into_iter()
             .filter_map(|cut| {
+                let ticks = clip_capture_ticks(&cut.ticks, &bounds)?;
                 Some(JournalEntry {
-                    ticks: clip_capture_ticks(&cut.ticks, &bounds)?,
+                    clipped: ticks != cut.ticks,
+                    ticks,
                     issue: cut.issue,
+                    recording_start: first.tick,
                 })
             })
             .collect()
@@ -296,18 +299,23 @@ impl fmt::Display for SampleGapRow {
     }
 }
 
+pub const JOURNAL_TIMELINE_TITLE: &str = "Хронология журнала захвата (секунды от начала записи)";
+
 pub struct JournalEntry {
-    pub ticks: Range<u64>,
-    pub issue: CaptureIssue,
+    ticks:           Range<u64>,
+    issue:           CaptureIssue,
+    recording_start: u64,
+    clipped:         bool,
 }
 
-impl fmt::Display for JournalEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl JournalEntry {
+    pub fn times(&self) -> Range<f64> {
+        let seconds = |tick| (tick - self.recording_start) as f64 / SYSTIMER_HZ;
+        seconds(self.ticks.start)..seconds(self.ticks.end)
+    }
+
+    fn write_issue(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.issue {
-            CaptureIssue::Transition {
-                tick,
-                state: CaptureState::Armed { epoch, .. },
-            } => write!(f, "Допуск DRDY · эпоха {} · тик {tick}", epoch.0),
             issue @ CaptureIssue::Transition {
                 state: CaptureState::Paused(CapturePause::Recovering(_)),
                 ..
@@ -321,6 +329,44 @@ impl fmt::Display for JournalEntry {
             }
             issue => write!(f, "{issue}"),
         }
+    }
+}
+
+impl fmt::Display for JournalEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let times = self.times();
+        if let CaptureIssue::Transition {
+            tick,
+            state: CaptureState::Armed { epoch, .. },
+        } = &self.issue
+        {
+            return write!(
+                f,
+                "{:.9} с · Допуск DRDY · эпоха {} · тик {tick}",
+                times.start, epoch.0
+            );
+        }
+        let (from, to) = (self.ticks.start, self.ticks.end);
+        write!(f, "тики {from}–{to} · {:.9}–{:.9} с · ", times.start, times.end)?;
+        self.write_issue(f)?;
+        let duration = to - from;
+        let label = if self.clipped
+            && matches!(
+                self.issue,
+                CaptureIssue::Transition {
+                    state: CaptureState::Paused(_),
+                    ..
+                }
+            ) {
+            "длительность видимой части"
+        } else {
+            "длительность"
+        };
+        write!(
+            f,
+            " · {label} {duration} тиков ({:.9} с)",
+            duration as f64 / SYSTIMER_HZ
+        )
     }
 }
 

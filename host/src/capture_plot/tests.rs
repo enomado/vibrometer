@@ -40,8 +40,10 @@ use capture_rig::{
     BOUNDARY,
     END,
     REV,
+    assert_capture_pause_duration_rows,
     assert_epoch_interval_rows,
     legacy_recording,
+    recording_with_capture_pauses,
     recording_with_epoch_interval_stats,
     recording_with_gain_change,
     window_between,
@@ -54,7 +56,7 @@ const PLL_COLOR: egui::Color32 = egui::Color32::from_rgb(50, 255, 150);
 const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(244, 178, 94);
 const SUMMARY_TITLE: &str = "Целостность всей записи";
 const VERIFIED_RANGES_TITLE: &str = "Непрерывные подтверждённые участки";
-const TIMELINE_TITLE: &str = "Хронология журнала захвата";
+const TIMELINE_TITLE: &str = "Хронология журнала захвата (секунды от начала записи)";
 
 fn render(rec: Recording, use_spline: bool, sections: &[&str]) -> (VibroApp, egui::FullOutput) {
     render_with_chart(rec, use_spline, sections, |_| {})
@@ -888,7 +890,7 @@ fn capture_plot_shows_recovery_timeline_in_tick_order() {
         let label = label.as_deref().unwrap_or(&mark);
         after += rendered[after..]
             .iter()
-            .position(|&text| text == label)
+            .position(|&text| text.contains(label))
             .unwrap_or_else(|| panic!("ожидался {label:?}, показано {rendered:?}"))
             + 1;
     }
@@ -930,13 +932,19 @@ fn capture_plot_navigates_from_journal_without_changing_run_window() {
     let window = window_between(BOUNDARY + 2 * REV, BOUNDARY + 8 * REV);
     for (label, from, to, expected_fraction) in [
         (
-            format!("пауза захвата (смена настроек), тик {pause}"),
+            format!(
+                "тики {pause}–{BOUNDARY} · 0.100000000–0.240000000 с · пауза захвата (смена настроек), тик {pause} · длительность 2240000 тиков (0.140000000 с)"
+            ),
             pause,
             BOUNDARY,
             1.0 / 1.2,
         ),
         (
-            format!("пропуск журнала на тиках {gap_from}–{gap_to}"),
+            format!(
+                "тики {BASE}–{} · 0.000000000–{duration:.9} с · пропуск журнала на тиках {gap_from}–{gap_to} · пропущено переходов 1 · длительность 320001 тиков ({duration:.9} с)",
+                gap_to + 1,
+                duration = seconds(gap_to + 1, BASE)
+            ),
             BASE,
             gap_to + 1,
             1.0 / 6.0,
@@ -970,6 +978,18 @@ fn capture_plot_navigates_from_journal_without_changing_run_window() {
         let width = (points[1].x - points[0].x - 3.0) / rect.width();
         assert!((width - expected_fraction).abs() < 0.01, "{label} · {width}");
     }
+}
+
+#[test]
+fn capture_pause_duration_panel() {
+    let rec = parquet_round_trip(&recording_with_capture_pauses());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE, TIMELINE_TITLE]);
+    let timeline = text_shapes(&output)
+        .map(|shape| shape.galley.text())
+        .filter(|line| {
+            (line.starts_with("тики ") && line.contains("· пауза захвата")) || line.contains("· Допуск DRDY")
+        });
+    assert_capture_pause_duration_rows(timeline);
 }
 
 #[test]

@@ -7,6 +7,7 @@ use eframe::egui;
 use vibro_receiver::capture_summary::{
     CaptureSummary,
     FrameGaps,
+    JOURNAL_TIMELINE_TITLE,
     LOSS_BOUNDARY_NOTE,
     LossCount,
     SAMPLE_GAPS_TITLE,
@@ -18,10 +19,7 @@ use vibro_receiver::capture_summary::{
 };
 use vibro_receiver::recording_file::Selection;
 
-use super::{
-    capture_mark_times,
-    seconds,
-};
+use super::capture_mark_times;
 use crate::ViewData;
 
 pub(crate) enum Action {
@@ -41,12 +39,8 @@ fn show_losses(ui: &mut egui::Ui, losses: &[LossCount]) {
     });
 }
 
-fn show_journal_timeline(
-    ui: &mut egui::Ui,
-    summary: &CaptureSummary<'_>,
-    start_tick: u64,
-) -> Option<Range<f64>> {
-    egui::CollapsingHeader::new("Хронология журнала захвата")
+fn show_journal_timeline(ui: &mut egui::Ui, summary: &CaptureSummary<'_>) -> Option<Range<f64>> {
+    egui::CollapsingHeader::new(JOURNAL_TIMELINE_TITLE)
         .show(ui, |ui| {
             let timeline = summary.journal_timeline();
             if timeline.is_empty() {
@@ -66,9 +60,7 @@ fn show_journal_timeline(
                             .on_hover_text("Показать событие на графике")
                             .clicked()
                         {
-                            let from = seconds(entry.ticks.start, start_tick);
-                            let to = seconds(entry.ticks.end, start_tick);
-                            show = Some(from..to);
+                            show = Some(entry.times());
                         }
                     }
                     show
@@ -269,7 +261,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
             if !view.samples.is_empty() {
                 let start = view.start_tick();
                 let frame_gap = show_frame_gaps(ui, summary.frame_gaps(), start..=view.end_tick());
-                let journal_event = show_journal_timeline(ui, &summary, start);
+                let journal_event = show_journal_timeline(ui, &summary);
                 let sample_gap = show_sample_gaps(ui, &summary);
                 if let Some(times) = frame_gap.or(journal_event).or(sample_gap) {
                     return Some(Action::ShowCaptureEvent(times));

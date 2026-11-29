@@ -4,9 +4,9 @@ use std::io::{
     Write,
 };
 
-use vibro_protocol::CaptureState;
 use vibro_receiver::capture_summary::{
     CaptureSummary,
+    JOURNAL_TIMELINE_TITLE,
     LOSS_BOUNDARY_NOTE,
     SAMPLE_GAPS_TITLE,
     UNKNOWN_FRAME_GAPS,
@@ -112,32 +112,12 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         writeln!(out, "  Запись прервана обрывом связи до первого сэмпла")?;
     }
     let timeline = summary.journal_timeline();
-    writeln!(out, "  Хронология журнала захвата (секунды от начала записи)")?;
+    writeln!(out, "  {JOURNAL_TIMELINE_TITLE}")?;
     if timeline.is_empty() {
         return writeln!(out, "    В границах записи нет событий журнала");
     }
-    let first = rec.samples[0].tick;
-    let seconds = |ticks: u64| ticks as f64 / SYSTIMER_HZ;
     for entry in timeline {
-        let (from, to) = (entry.ticks.start, entry.ticks.end);
-        let t_from = seconds(from - first);
-        if matches!(
-            entry.issue,
-            CaptureIssue::Transition {
-                state: CaptureState::Armed { .. },
-                ..
-            }
-        ) {
-            writeln!(out, "    {t_from:.9} с · {entry}")?;
-        } else {
-            let t_to = seconds(to - first);
-            let duration = to - from;
-            writeln!(
-                out,
-                "    тики {from}–{to} · {t_from:.9}–{t_to:.9} с · {entry} · длительность {duration} тиков ({:.9} с)",
-                seconds(duration)
-            )?;
-        }
+        writeln!(out, "    {entry}")?;
     }
     Ok(())
 }

@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::math::complex::VibroVector;
@@ -310,7 +312,7 @@ impl<const N: usize> InstalledFields<N> {
     }
 }
 
-pub(super) fn residual_text(amplitude: f64, initial_amplitude: f64) -> String {
+fn residual_text(amplitude: f64, initial_amplitude: f64) -> String {
     let ratio = (initial_amplitude > 1e-10).then(|| amplitude / initial_amplitude);
     let ratio = ratio.map_or_else(String::new, |ratio| {
         format!(" ({:.2} % начальной)", ratio * 100.0)
@@ -327,7 +329,7 @@ pub(super) fn residual_vector_text(vector: VibroVector, initial_amplitude: f64) 
     }
 }
 
-pub(super) fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeComparison) -> String {
+fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeComparison) -> String {
     let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
     format!("Изменение 1× · {support}{comparison}")
 }
@@ -370,6 +372,63 @@ pub(super) fn show_prediction_preview(
         .on_hover_text("Оценка по разбросу IQ отдельных оборотов начального и пробных пусков.");
 }
 
+struct PredictionComparisonText {
+    expected:       String,
+    difference:     String,
+    phase:          String,
+    exceeds_spread: bool,
+}
+
+impl PredictionComparisonText {
+    fn new(
+        support_label: &str,
+        initial_amplitude: f64,
+        control: &RunMeasurement,
+        expected: ResidualPrediction,
+    ) -> Self {
+        let vector = residual_vector_text(expected.vector, initial_amplitude);
+        let comparison = ResidualComparison::between(control, expected);
+        let difference = residual_text(comparison.difference, initial_amplitude);
+        Self {
+            expected:       format!("Ожидаемый 1× · {support_label}{vector}"),
+            difference:     format!(
+                "Расхождение 1× · {support_label}{difference} · разброс по оборотам {:.2} LSB при PGA 1 · {}",
+                comparison.spread,
+                comparison.verdict(),
+            ),
+            phase:          format!(
+                "Фазы остатка 1× · {support_label}прогноз → измерение · {}",
+                comparison.phase,
+            ),
+            exceeds_spread: comparison.exceeds_spread(),
+        }
+    }
+}
+
+pub(super) fn write_control_residual(
+    text: &mut String,
+    support: Option<usize>,
+    initial: &RunMeasurement,
+    control: &RunMeasurement,
+    expected: Option<ResidualPrediction>,
+) {
+    let support_label = support.map_or_else(String::new, |support| format!("опора {support} · "));
+    let initial_amplitude = initial.vector.amplitude;
+    let measured = residual_text(control.vector.amplitude, initial_amplitude);
+    writeln!(text, "Остаток 1× · {support_label}{measured}").unwrap();
+    if let Some(expected) = expected {
+        let prediction = PredictionComparisonText::new(&support_label, initial_amplitude, control, expected);
+        writeln!(
+            text,
+            "{}\n{}\n{}",
+            prediction.expected, prediction.difference, prediction.phase
+        )
+        .unwrap();
+    }
+    let comparison = AmplitudeComparison::between(initial, control);
+    writeln!(text, "{}", amplitude_comparison_text(support, &comparison)).unwrap();
+}
+
 pub(super) fn show_residual_comparison(
     ui: &mut egui::Ui,
     support: Option<usize>,
@@ -378,35 +437,22 @@ pub(super) fn show_residual_comparison(
     expected: Option<ResidualPrediction>,
 ) {
     let initial_amplitude = initial.vector.amplitude;
-    let measured = control.vector;
-    let text = |amplitude| residual_text(amplitude, initial_amplitude);
-    let vector_text = |vector| residual_vector_text(vector, initial_amplitude);
+    let measured = residual_vector_text(control.vector, initial_amplitude);
     let support_label = support.map_or_else(String::new, |support| format!("опора {support} · "));
-    ui.label(format!("Остаток · {support_label}{}", vector_text(measured)));
+    ui.label(format!("Остаток · {support_label}{measured}"));
     if let Some(expected) = expected {
-        ui.label(format!(
-            "Ожидаемый 1× · {support_label}{}",
-            vector_text(expected.vector)
-        ));
-        let comparison = ResidualComparison::between(control, expected);
-        let label = egui::RichText::new(format!(
-            "Расхождение 1× · {support_label}{} · разброс по оборотам {:.2} LSB при PGA 1 · {}",
-            text(comparison.difference),
-            comparison.spread,
-            comparison.verdict(),
-        ));
-        let label = if comparison.exceeds_spread() {
+        let prediction = PredictionComparisonText::new(&support_label, initial_amplitude, control, expected);
+        ui.label(prediction.expected);
+        let label = egui::RichText::new(prediction.difference);
+        let label = if prediction.exceeds_spread {
             label.color(ui.visuals().warn_fg_color)
         } else {
             label
         };
         ui.label(label)
             .on_hover_text("Модуль разности векторов 1× и оценка её разброса по IQ отдельных оборотов.");
-        ui.label(format!(
-            "Фазы остатка 1× · {support_label}прогноз → измерение · {}",
-            comparison.phase,
-        ))
-        .on_hover_text("Интервал прогноза по разбросу IQ калибровочных пусков, интервал измерения по разбросу IQ контрольного пуска.");
+        ui.label(prediction.phase)
+            .on_hover_text("Интервал прогноза по разбросу IQ калибровочных пусков, интервал измерения по разбросу IQ контрольного пуска.");
     }
     let comparison = AmplitudeComparison::between(initial, control);
     show_amplitude_comparison(ui, amplitude_comparison_text(support, &comparison), &comparison);

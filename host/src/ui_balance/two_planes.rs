@@ -23,10 +23,7 @@ use vibro_receiver::balancing::session::{
     check_distinct,
     installed_weights,
 };
-use vibro_receiver::balancing::uncertainty::{
-    AmplitudeComparison,
-    TrialResponse,
-};
+use vibro_receiver::balancing::uncertainty::TrialResponse;
 use vibro_receiver::balancing::{
     ResidualPrediction,
     TwoPlaneBalance,
@@ -40,11 +37,10 @@ use super::controls::{
     History,
     InstalledFields,
     PREDICTION_HINT,
-    amplitude_comparison_text,
     new_session,
-    residual_text,
     show_prediction_preview,
     show_residual_comparison,
+    write_control_residual,
 };
 use super::sessions::{
     Action,
@@ -585,18 +581,24 @@ impl Report {
             for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
                 let support = i + 1;
                 let initial = &self.measurements.initial[i];
-                let measured = &result.measured.runs[i];
+                let vectors = result.vectors(i);
                 write_run_iq_intervals(
                     &mut text,
                     &format!("Контрольный пуск · опора {support}"),
                     run,
                     channel,
-                    measured,
+                    vectors.measured,
                 );
-                let residual = residual_text(measured.vector.amplitude, initial.vector.amplitude);
-                let comparison = AmplitudeComparison::between(initial, measured);
-                let change = amplitude_comparison_text(Some(support), &comparison);
-                writeln!(text, "Остаток 1× · опора {support} · {residual}\n{change}").unwrap();
+                write_control_residual(
+                    &mut text,
+                    Some(support),
+                    initial,
+                    vectors.measured,
+                    vectors.expected,
+                );
+            }
+            if result.expected.is_none() {
+                writeln!(text, "{PREDICTION_HINT}").unwrap();
             }
             for (i, trim) in result.measured.trim.into_iter().enumerate() {
                 writeln!(text, "Докоррекция в плоскости {} · {trim}°", i + 1).unwrap();
