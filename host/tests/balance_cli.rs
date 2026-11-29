@@ -360,7 +360,142 @@ fn balance_cli_keeps_legacy_one_plane_arguments() {
     }
     let stdout = assert_success(one_plane_cli(dir.path(), "11", &[]));
     assert!(stdout.contains("4.00 г @ 20.0"));
-    assert!(stdout.contains("Оценка погрешности по оборотам"));
+    assert_eq!(stdout.matches("Оценка погрешности по оборотам").count(), 1);
+    assert!(!stdout.contains("Докоррекция"));
+}
+
+#[test]
+fn balance_cli_reports_one_plane_residual_trim_and_uncertainty() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig {
+        gain:       150.0,
+        sensor_deg: 70.0,
+        lag_deg:    35.0,
+    };
+    let unbalance = Mass {
+        grams:     4.0,
+        angle_deg: 200.0,
+    };
+    let trial = Mass {
+        grams:     3.0,
+        angle_deg: 60.0,
+    };
+    let installed = Mass {
+        grams:     3.5,
+        angle_deg: 20.0,
+    };
+    for (name, masses, scatter) in [
+        ("010.parquet", &[unbalance][..], 24.0),
+        ("011.parquet", &[unbalance, trial][..], 36.0),
+        ("012.parquet", &[unbalance, installed][..], 60.0),
+    ] {
+        let mut rec = recording(8, name, 5, |psi| {
+            [rig.displacement(masses, psi) + iq_perturbation(psi, scatter), 0.0]
+        });
+        rec.selection = Some(Selection {
+            t_from: 0.30,
+            t_to:   0.56,
+        });
+        write_parquet(&dir.path().join(name), &rec);
+    }
+
+    let stdout = assert_success(one_plane_cli(dir.path(), "11", &["--control", "12"]));
+    assert!(
+        stdout.contains("012 · контрольный пуск · окно 0.30–0.56 с"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Измеренный остаток 1× · 75.00 LSB при PGA 1 · 12.50 %"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Докоррекция · 0.50 г @ 20.0°"), "{stdout}");
+    let (_, control) = stdout.split_once("Докоррекция").unwrap();
+    let uncertainty = control
+        .lines()
+        .find_map(|line| line.strip_prefix("Оценка погрешности по оборотам · ±"))
+        .unwrap();
+    let (grams, degrees) = uncertainty.split_once(" г · ±").unwrap();
+    // Два противоположных отклонения на 12 оборотах. Разброс калибровки
+    // входит с весом 0,5/3, разброс контрольного пуска входит целиком.
+    let radius = (60.0 + (24.0 + 36.0) * 0.5 / 3.0) * (2.0_f64 / 11.0).sqrt() / rig.gain;
+    assert!((grams.parse::<f64>().unwrap() - radius).abs() < 0.006, "{stdout}");
+    let degrees: f64 = degrees.trim_end_matches('°').parse().unwrap();
+    assert!(
+        (degrees - (radius / 0.5).asin().to_degrees()).abs() < 0.1,
+        "{stdout}"
+    );
+}
+
+#[test]
+fn balance_cli_applies_window_rules_to_one_plane_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = steady_rig::recording_with_two_plateaus();
+    let [_, slow] = steady_rig::plateau_windows();
+    initial.selection = Some(slow);
+    write_parquet(&dir.path().join("010.parquet"), &initial);
+
+    let mut trial = steady_rig::recording_with_continuous_plateaus();
+    let fast = Selection {
+        t_from: 0.4,
+        t_to:   1.2,
+    };
+    // Пробный пуск на других оборотах проверяет, что эталоном остаётся начальный.
+    trial.selection = Some(fast.clone());
+    write_parquet(&dir.path().join("011.parquet"), &trial);
+
+    let mut control = steady_rig::recording_with_continuous_plateaus();
+    let control_path = dir.path().join("012.parquet");
+    write_parquet(&control_path, &control);
+    let default = one_plane_cli(dir.path(), "11", &["--control", "12"]);
+    assert!(!default.status.success());
+    let stderr = String::from_utf8(default.stderr).unwrap();
+    assert!(
+        stderr.contains("запись 012.parquet") && stderr.contains("нестационарное окно"),
+        "{stderr}"
+    );
+
+    let matched = || one_plane_cli(dir.path(), "11", &["--control", "12", "--match-rpm"]);
+    let stdout = assert_success(matched());
+    let run = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("012 · контрольный пуск · окно "))
+        .unwrap();
+    let (bounds, measured) = run.split_once(" с · ").unwrap();
+    let (from, to) = bounds.split_once('–').unwrap();
+    assert!(
+        from.parse::<f64>().unwrap() >= 2.5 && to.parse::<f64>().unwrap() > 5.6,
+        "{stdout}"
+    );
+    let (rpm_field, _) = measured.split_once(" об/мин").unwrap();
+    let (_, rpm) = rpm_field.rsplit_once(" · ").unwrap();
+    assert!((rpm.parse::<f64>().unwrap() - 1500.0).abs() <= 15.0, "{stdout}");
+    assert!(
+        !stdout.contains("обороты контрольного пуска отличаются"),
+        "{stdout}"
+    );
+
+    control.selection = Some(fast);
+    write_parquet(&control_path, &control);
+    let stdout = assert_success(matched());
+    assert!(
+        stdout.contains("012 · контрольный пуск · окно 0.40–1.20 с"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("обороты контрольного пуска отличаются от начальных на +100.0 %"),
+        "{stdout}"
+    );
+
+    let control = recording(8, "012.parquet", 5, |psi| [100.0 * psi.cos(), 0.0]);
+    write_parquet(&control_path, &control);
+    let refused = matched();
+    assert!(!refused.status.success());
+    assert!(!String::from_utf8_lossy(&refused.stdout).contains("Докоррекция"));
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        stderr.contains("запись 012.parquet") && stderr.contains("±1.0 % от 1500.0 об/мин"),
+        "{stderr}"
+    );
 }
 
 #[test]

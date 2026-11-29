@@ -22,6 +22,7 @@ use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
     TwoPlaneMeasurements,
     balance_1plane,
+    relative_rpm_change,
     whole_recording,
 };
 use vibro_receiver::order_tracking::Channel;
@@ -84,6 +85,10 @@ struct OnePlaneArgs {
     #[arg(required = true)]
     with_trial: Option<u32>,
 
+    /// Номер записи контрольного пуска с установленной коррекцией.
+    #[arg(long)]
+    control: Option<u32>,
+
     /// Масса пробного груза, г.
     #[arg(long, required = true)]
     trial_mass: Option<f64>,
@@ -96,7 +101,7 @@ struct OnePlaneArgs {
     #[arg(long, value_enum, default_value_t = ChannelArg::Ch0)]
     channel: ChannelArg,
 
-    /// Без сохранённого выделения подобрать окно пробного пуска по начальным оборотам.
+    /// Без сохранённых выделений подобрать окна пробного и контрольного пусков по начальным оборотам.
     #[arg(long)]
     match_rpm: bool,
 }
@@ -290,6 +295,18 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
     )?;
     print_trial_response(format_args!("Пробный пуск · опора 1"), &initial, &with_trial);
     let result = balance_1plane(&initial, &with_trial, trial)?;
+    let control = args
+        .control
+        .map(|num| {
+            measure(
+                dir,
+                num,
+                channel,
+                reference_rpm,
+                format_args!("{num:03} · контрольный пуск"),
+            )
+        })
+        .transpose()?;
 
     println!(
         "Отклик на пробный груз: {:.0} % начальной вибрации — {}",
@@ -307,6 +324,29 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         result.correction
     );
     println!("{}", result.uncertainty);
+    if let Some(control) = control {
+        let change = relative_rpm_change(initial.rpm, control.rpm);
+        if change.abs() > MAX_BALANCE_RPM_CHANGE {
+            println!(
+                "ВНИМАНИЕ: обороты контрольного пуска отличаются от начальных на {:+.1} %, докоррекция неточна",
+                change * 100.0
+            );
+        }
+        let amplitude = control.vector.amplitude;
+        let initial_amplitude = initial.vector.amplitude;
+        let ratio = if initial_amplitude > 1e-10 {
+            format!(
+                "{:.2} % начальной амплитуды",
+                100.0 * amplitude / initial_amplitude
+            )
+        } else {
+            "начальная амплитуда ≈ 0".into()
+        };
+        println!("Измеренный остаток 1× · {amplitude:.2} LSB при PGA 1 · {ratio}");
+        let (trim, uncertainty) = result.trim(&initial, &with_trial, &control, trial)?;
+        println!("Докоррекция · {trim}° (добавить к установленному грузу, угол от метки против вращения)");
+        println!("{uncertainty}");
+    }
     Ok(())
 }
 
