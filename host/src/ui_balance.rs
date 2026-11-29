@@ -56,9 +56,11 @@ use self::controls::{
     History,
     InstalledFields,
     PREDICTION_HINT,
+    PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
     TRANSFER_PREVIEW_STATUS,
     new_session,
+    recommended_load,
     residual_vector_text,
     show_prediction_preview,
     show_residual_comparison,
@@ -293,6 +295,15 @@ struct RunSource<'a> {
 struct LoadFields {
     mass:  String,
     angle: String,
+}
+
+impl From<&Load> for LoadFields {
+    fn from(load: &Load) -> Self {
+        Self {
+            mass:  load.mass_g.as_f64().to_string(),
+            angle: load.angle_deg.as_f64().to_string(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1150,6 +1161,11 @@ impl Report {
         ui: &mut egui::Ui,
         load: &mut LoadFields,
     ) -> Option<(Load, ResidualPrediction)> {
+        if let Some(recommended) = recommended_load(self.balance.correction)
+            && ui.button(PREFILL_PREVIEW_LABEL).clicked()
+        {
+            *load = LoadFields::from(&recommended);
+        }
         trial_fields(ui, "Доступный груз", &mut load.mass, &mut load.angle);
         ui.small("При оборотах начального пуска и радиусе установки пробного груза.");
         if load.mass.trim().is_empty() || load.angle.trim().is_empty() {
@@ -3748,6 +3764,57 @@ mod tests {
             .collect()
     }
 
+    fn assert_preview_fields(output: &egui::FullOutput, expected: &[(f64, f64)]) {
+        let values = text_shapes(output)
+            .filter_map(|shape| shape.galley.text().parse::<f64>().ok())
+            .collect::<Vec<_>>();
+        let mut fields = values.iter().copied();
+        for &(mass, angle) in expected {
+            assert!(fields.any(|value| (value - mass).abs() < 0.02), "{values:?}");
+            assert!(fields.any(|value| (value - angle).abs() < 0.5), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn prefill_recommended_load_preview_one_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut session = session_rig::write_fixture(dir);
+        let draft = session.history.entries.pop().unwrap().runs;
+        session.history = SavedHistory::default();
+        session_rig::write_session(dir, &session);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain([&draft])
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        ui.view_run(2, Some(draft.window));
+        ui.click("Назначить", 2);
+        let installed = [vec![Load::parse("3.5", "25").unwrap()]];
+        ui.app.balance.installed.fill(&installed);
+        ui.click("Рассчитать", 0);
+        let draft_before = ui.copy_balance_result();
+        assert!(
+            draft_before.contains("Установлено · 3.50 г @ 25.0°"),
+            "{draft_before}"
+        );
+
+        ui.click("Прогноз остатка 1×", 0);
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_shown_amplitudes(&output, "Прогноз 1× · ", &[0.0]);
+        assert_preview_fields(&output, &[(4.0, 20.0)]);
+        assert_eq!(ui.copy_balance_result(), draft_before);
+        assert_eq!(
+            serde_json::to_value(ui.app.balance.installed.parse().unwrap()).unwrap(),
+            serde_json::to_value(installed).unwrap(),
+        );
+    }
+
     #[test]
     fn transfer_preview_load_one_plane() {
         let dir = tempfile::tempdir().unwrap();
@@ -5797,6 +5864,44 @@ mod tests {
                     .text()
                     .contains("масса груза должна быть конечной и больше нуля")
             }));
+        }
+    }
+
+    #[test]
+    fn prefill_recommended_load_preview_two_planes() {
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = TwoPlaneRig::new();
+            let mut ui = two_plane_panel(dir.path(), &rig, moved_sensor, [[0.0; 2]; 4]);
+            let first_control = if moved_sensor { 6 } else { 3 };
+            for i in first_control..first_control + if moved_sensor { 2 } else { 1 } {
+                let selection = ui.app.shared.lock().unwrap().recordings[i].selection.clone();
+                ui.view_run(i, selection);
+                ui.click("Назначить", i);
+            }
+            ui.scroll_down("Рассчитать");
+            for (mass, angle) in [("3.5", "25"), ("2", "140")] {
+                ui.fill("Масса", mass);
+                ui.fill("Угол", angle);
+            }
+            ui.click("Рассчитать", 0);
+            let draft_before = ui.copy_balance_result();
+            assert!(
+                draft_before.contains("Установлено в плоскости 1 · 3.50 г @ 25.0°"),
+                "{draft_before}"
+            );
+            assert!(
+                draft_before.contains("Установлено в плоскости 2 · 2.00 г @ 140.0°"),
+                "{draft_before}"
+            );
+
+            ui.click("Прогноз остатка 1×", 0);
+            ui.scroll_down("Прогноз остатка 1×");
+            let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+            assert_shown_amplitudes(&output, "Прогноз 1× · опора 1 · ", &[0.0]);
+            assert_shown_amplitudes(&output, "Прогноз 1× · опора 2 · ", &[0.0]);
+            assert_preview_fields(&output, &[(4.0, 20.0), (2.5, 135.0)]);
+            assert_eq!(ui.copy_balance_result(), draft_before);
         }
     }
 

@@ -270,7 +270,7 @@ fn read_run<const N: usize>(
             find_steady_windows(&rec, limits).map(|windows| {
                 let used = SteadyWindow::best_rpm_match(&windows, search.reference)
                     .expect("поиск вернул хотя бы одно окно");
-                print_matched_windows(num, &windows, used, &channels);
+                print_matched_windows(num, &windows, used, &channels, search.reference);
                 (
                     channels.map(|channel| *used.measurement(channel)),
                     used.bounds.clone(),
@@ -295,17 +295,30 @@ fn read_run<const N: usize>(
     Ok((runs, window))
 }
 
-fn print_matched_windows(num: u32, windows: &[SteadyWindow], used: &SteadyWindow, channels: &[Channel]) {
+fn print_matched_windows(
+    num: u32,
+    windows: &[SteadyWindow],
+    used: &SteadyWindow,
+    channels: &[Channel],
+    reference: Rpm,
+) {
     for window in windows {
+        // Обороты общие для обоих каналов окна.
+        let speed = window.measurement(Channel::Ch0);
+        let change = relative_rpm_change(reference, speed.rpm) * 100.0;
         let mark = if std::ptr::eq(window, used) {
             " · использовано"
         } else {
             ""
         };
-        println!(
-            "{num:03} · подходящее окно {:.3}–{:.3} с{mark}",
+        print!(
+            "{num:03} · подходящее окно {:.3}–{:.3} с · от начальных оборотов {change:+.2} %{mark}",
             window.bounds.t_from, window.bounds.t_to
         );
+        if let Some(warning) = speed.rpm_range_warning(reference) {
+            print!(" · {warning}");
+        }
+        println!();
         for &channel in channels {
             let label = match channel {
                 Channel::Ch0 => "ch0",

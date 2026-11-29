@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 
 use anyhow::Context as _;
 use eframe::egui;
+use vibro_analysis::balance::influence::Correction;
 use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::ResidualPrediction;
 use vibro_receiver::balancing::session::{
@@ -26,6 +27,7 @@ use super::{
 };
 
 pub(super) const PREDICTION_HINT: &str = "Для прогноза укажите установленные грузы и нажмите «Рассчитать».";
+pub(super) const PREFILL_PREVIEW_LABEL: &str = "Подставить рекомендованные грузы";
 pub(super) const TRANSFER_PREVIEW_LABEL: &str = "Перенести в черновик";
 pub(super) const TRANSFER_PREVIEW_STATUS: &str = "Грузы из прогноза перенесены в черновик.";
 
@@ -296,6 +298,15 @@ pub(super) fn write_installed_loads<const N: usize>(text: &mut String, installed
 
 pub(super) struct InstalledFields<const N: usize>([Vec<LoadFields>; N]);
 
+pub(super) fn recommended_load(correction: Correction) -> Option<Load> {
+    (correction.mass_g.as_f64() > 0.0).then(|| {
+        Load {
+            mass_g:    correction.mass_g,
+            angle_deg: correction.angle_deg(),
+        }
+    })
+}
+
 impl<const N: usize> Default for InstalledFields<N> {
     fn default() -> Self {
         Self(std::array::from_fn(|_| vec![LoadFields::default()]))
@@ -304,17 +315,9 @@ impl<const N: usize> Default for InstalledFields<N> {
 
 impl<const N: usize> InstalledFields<N> {
     pub(super) fn fill(&mut self, installed: &Installed<N>) {
-        self.0 = installed.each_ref().map(|loads| {
-            loads
-                .iter()
-                .map(|load| {
-                    LoadFields {
-                        mass:  load.mass_g.as_f64().to_string(),
-                        angle: load.angle_deg.as_f64().to_string(),
-                    }
-                })
-                .collect()
-        });
+        self.0 = installed
+            .each_ref()
+            .map(|loads| loads.iter().map(LoadFields::from).collect());
     }
 
     pub(super) fn is_complete(&self) -> bool {

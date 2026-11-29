@@ -38,9 +38,11 @@ use super::controls::{
     History,
     InstalledFields,
     PREDICTION_HINT,
+    PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
     TRANSFER_PREVIEW_STATUS,
     new_session,
+    recommended_load,
     show_prediction_preview,
     show_residual_comparison,
     write_control_residual,
@@ -745,6 +747,13 @@ impl Report {
         ui: &mut egui::Ui,
         loads: &mut InstalledFields<2>,
     ) -> Option<(Installed<2>, [ResidualPrediction; 2])> {
+        if ui.button(PREFILL_PREVIEW_LABEL).clicked() {
+            let installed = self
+                .balance
+                .correction
+                .map(|correction| recommended_load(correction).into_iter().collect());
+            loads.fill(&installed);
+        }
         loads.show_loads(ui, "Доступные грузы");
         ui.small("При оборотах начального пуска и радиусе установки пробного груза в каждой плоскости.");
         if !loads.is_complete() {

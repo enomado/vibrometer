@@ -1886,8 +1886,8 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
     assert_eq!(
         windows,
         [
-            "011 · подходящее окно 0.020–0.220 с · использовано",
-            "011 · подходящее окно 0.560–0.680 с",
+            "011 · подходящее окно 0.020–0.220 с · от начальных оборотов +0.00 % · использовано",
+            "011 · подходящее окно 0.560–0.680 с · от начальных оборотов +0.00 %",
         ],
         "{stdout}"
     );
@@ -1922,8 +1922,8 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
     assert_eq!(
         windows,
         [
-            "011 · подходящее окно 0.020–0.220 с · использовано",
-            "011 · подходящее окно 0.560–0.680 с",
+            "011 · подходящее окно 0.020–0.220 с · от начальных оборотов +0.00 % · использовано",
+            "011 · подходящее окно 0.560–0.680 с · от начальных оборотов +0.00 %",
         ],
         "{stdout}"
     );
@@ -1944,6 +1944,45 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
     let stdout = list();
     assert!(stdout.contains("011 · окно 0.28–0.52 с"), "{stdout}");
     assert!(!stdout.contains("подходящее окно"), "{stdout}");
+}
+
+#[test]
+fn matched_windows_cli_show_range_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = steady_rig::recording_with_two_plateaus();
+    initial.selection = Some(steady_rig::plateau_windows()[0].clone());
+    write_parquet(&dir.path().join("010.parquet"), &initial);
+
+    // На коротком плато 3015,1 об/мин, длинное пересекает нижнюю границу 2970 об/мин.
+    let trial = steady_rig::recording_with_speed_excursion_and_short_plateau_at(318_400);
+    write_parquet(&dir.path().join("011.parquet"), &trial);
+
+    let stdout = assert_success(one_plane_cli(
+        dir.path(),
+        "11",
+        &["--match-rpm", "--list-windows"],
+    ));
+    let windows = stdout
+        .lines()
+        .filter(|line| line.starts_with("011 · подходящее окно "))
+        .collect::<Vec<_>>();
+    let [excursion, steady] = windows.as_slice() else {
+        panic!("ожидались два окна: {stdout}");
+    };
+    let (_, change) = excursion.split_once(" · от начальных оборотов ").unwrap();
+    let (change, warning) = change.split_once(" % · ").unwrap();
+    let change = change.parse::<f64>().unwrap();
+    assert!((-1.0..0.0).contains(&change), "{excursion}");
+    let range = warning
+        .strip_prefix("часть оборотов вне допуска ±1.0 % от 3000.0 об/мин · диапазон ")
+        .unwrap();
+    let (min, _) = range.split_once('–').unwrap();
+    assert!(min.parse::<f64>().unwrap() < 2970.0, "{excursion}");
+    assert!(
+        steady.ends_with(" · от начальных оборотов +0.50 % · использовано"),
+        "{steady}"
+    );
+    assert_eq!(stdout.matches(" · использовано").count(), 1, "{stdout}");
 }
 
 #[test]

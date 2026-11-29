@@ -133,8 +133,12 @@ pub(super) fn recording_with_speed_excursion() -> Recording {
 
 #[allow(dead_code)] // Сценарий для тестов общего оценщика.
 pub(super) fn recording_with_speed_excursion_and_short_plateau() -> Recording {
+    recording_with_speed_excursion_and_short_plateau_at(FAST_REV)
+}
+
+pub(super) fn recording_with_speed_excursion_and_short_plateau_at(short_period: u64) -> Recording {
     let mut plateaus = Vec::from(SPEED_EXCURSION);
-    plateaus.push((71, FAST_REV, 900.0, -0.4));
+    plateaus.push((71, short_period, 900.0, -0.4));
     let mut rec = continuous_plateaus(&plateaus);
     let plateau_start = SPEED_EXCURSION
         .iter()
