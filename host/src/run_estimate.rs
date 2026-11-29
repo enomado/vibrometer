@@ -677,6 +677,11 @@ mod tests {
     };
 
     use super::*;
+    use crate::recording_file::{
+        ReceivedFrameGap,
+        load_recording,
+        write_parquet,
+    };
 
     #[test]
     fn selection_round_trip_preserves_sample_tick_and_fractional_edge() {
@@ -716,6 +721,79 @@ mod tests {
         assert_eq!(auto.revolutions, windows[0].revolutions);
         assert_eq!(auto.rpm, windows[0].rpm);
         assert_eq!(auto.rpm_cv, windows[0].rpm_cv);
+    }
+
+    #[test]
+    fn parquet_frame_gap_splits_stationary_run_at_nominal_sample_step() {
+        const REV: u64 = 320_000;
+        const SAMPLE_STEP: u64 = 8_000;
+        let mut rec = steady_rig::recording_with_continuous_plateaus();
+        // Оставляем только плато на 3000 об/мин, чтобы скорость не разбивала окно.
+        let start = rec.samples[0].tick;
+        let end = start + 25 * REV;
+        rec.samples.retain(|sample| sample.tick <= end);
+        rec.kp_ticks.retain(|&tick| tick <= end);
+        let capture = rec.capture.as_mut().unwrap();
+        capture.periods[0].ticks = start..=end;
+        capture.journal_coverage = Some(start..end + 1);
+        let after_tick = start + 12 * REV;
+        let before_tick = after_tick - SAMPLE_STEP;
+        let gap = ReceivedFrameGap {
+            missing_frames: 3,
+            before_tick,
+            after_tick,
+        };
+        capture.frame_gaps = Some(vec![gap.clone()]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame-gap.parquet");
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        assert!(
+            rec.samples
+                .windows(2)
+                .any(|w| [w[0].tick, w[1].tick] == [before_tick, after_tick])
+        );
+
+        let window = |from, to| {
+            Selection {
+                t_from: (from - start) as f64 / SYSTIMER_HZ,
+                t_to:   (to - start) as f64 / SYSTIMER_HZ,
+            }
+        };
+        let limits = RunLimits::default();
+        // Полные обороты заканчиваются слева от пропуска, но выделение доходит до него.
+        let crossing = window(start + REV, before_tick + 1);
+        let error = measure_recording(&rec, Some(&crossing), limits, [Channel::Ch0]).unwrap_err();
+        assert!(
+            matches!(&error, RunError::Capture { issue: CaptureIssue::FrameGap(actual), .. } if actual == &gap)
+        );
+        assert!(error.to_string().contains(&format!(
+            "пропуск кадров данных (3), тики соседних сэмплов {before_tick}–{after_tick}"
+        )));
+
+        let windows = find_steady_windows(&rec, limits).unwrap();
+        assert_eq!(windows.len(), 2);
+        for (candidate, (selection, expected, revolutions)) in windows.iter().zip([
+            (
+                window(start + REV, before_tick),
+                window(start + REV, start + 11 * REV),
+                10,
+            ),
+            (window(after_tick, end), window(after_tick + REV, end), 12),
+        ]) {
+            assert_eq!(candidate.bounds, expected);
+            assert_eq!(candidate.revolutions, revolutions);
+            assert!((candidate.rpm.as_f64() - 3000.0).abs() < 0.01);
+            let ([manual], used) = measure_recording(&rec, Some(&selection), limits, [Channel::Ch0]).unwrap();
+            assert_eq!(used, expected);
+            assert_eq!(manual.capture_integrity, CaptureIntegrity::Verified);
+            assert_eq!(manual.revolutions, revolutions);
+            assert!((manual.vector.amplitude - 1200.0).abs() < 0.2);
+            assert!((manual.vector.phase - 0.6).abs() < 0.001);
+        }
+        let ([auto], used) = measure_recording(&rec, None, limits, [Channel::Ch0]).unwrap();
+        assert_eq!(used, windows[1].bounds);
+        assert_eq!(auto.revolutions, windows[1].revolutions);
     }
 
     #[test]

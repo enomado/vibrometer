@@ -407,35 +407,75 @@ fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
 #[test]
 fn capture_plot_shows_frame_gaps_separately_from_adc_losses() {
     let mut rec = recording_with_gain_change();
-    let before_tick = BASE + 32_000;
-    let after_tick = BASE + 56_000;
-    rec.samples
-        .retain(|sample| sample.tick <= before_tick || sample.tick >= after_tick);
+    let after_tick = BASE + 8 * REV;
+    let before_tick = after_tick - 8000;
+    let lost_sample = BASE + 3 * REV + 8000;
+    rec.samples.retain(|sample| sample.tick != lost_sample);
     let capture = rec.capture.as_mut().unwrap();
     capture.events.push(CaptureEvent::Loss(CaptureLoss {
         kind:       CaptureLossKind::SampleQueue,
-        first_tick: BASE + 16_000,
-        last_tick:  BASE + 16_000,
+        first_tick: lost_sample,
+        last_tick:  lost_sample,
         count:      1,
     }));
-    // Две независимые потери в синтетической записи.
-    rec.samples.retain(|sample| sample.tick != BASE + 16_000);
+    // Потеря кадров внутри эпохи может оставить обычный интервал DRDY.
     capture.frame_gaps = Some(vec![ReceivedFrameGap {
         missing_frames: 2,
         before_tick,
         after_tick,
     }]);
-    let (_, output) = render(
-        parquet_round_trip(&rec),
-        false,
-        &[SUMMARY_TITLE, "Пропущено кадров данных"],
-    );
-    assert_shown(&output, "Очередь сэмплов · 1");
-    assert_shown(&output, "Пропущено кадров данных · 2");
-    assert_shown(
-        &output,
-        &format!("Кадров 2 · тики соседних сэмплов {before_tick}–{after_tick}"),
-    );
+    let saved = parquet_round_trip(&rec);
+    for use_spline in [false, true] {
+        let (app, output) = render(
+            saved.clone(),
+            use_spline,
+            &[SUMMARY_TITLE, "Пропущено кадров данных"],
+        );
+        assert_shown(&output, "Очередь сэмплов · 1");
+        assert_shown(&output, "Пропущено кадров данных · 2");
+        assert_shown(
+            &output,
+            &format!("Кадров 2 · тики соседних сэмплов {before_tick}–{after_tick}"),
+        );
+
+        let view = app.view_data().unwrap();
+        let plot = CapturePlot::new(&view, true);
+        let from = seconds(before_tick, BASE);
+        let to = seconds(after_tick, BASE);
+        assert!(plot.marks.iter().any(|mark| {
+            mark.is_warning
+                && (mark.from, mark.to) == (from, to)
+                && mark.label
+                    == format!("пропуск кадров данных (2), тики соседних сэмплов {before_tick}–{after_tick}")
+        }));
+        let left = plot
+            .spans
+            .iter()
+            .find(|span| span.samples.last().unwrap().tick == before_tick)
+            .unwrap();
+        let right = plot
+            .spans
+            .iter()
+            .find(|span| span.samples[0].tick == after_tick)
+            .unwrap();
+        for span in [left, right] {
+            assert!(span.has_continuous_capture);
+            assert_eq!(span.pga, 2);
+            let pll = app.compute_phase_points(span.keyphasor_ticks(&view.kp_ticks));
+            let points = app.compute_order_points(span, &pll, BASE);
+            assert!(points.len() >= 2);
+            for point in &points {
+                assert!(point.t_to <= from || point.t_from >= to);
+                assert!((point.rpm - 3000.0).abs() < 0.01);
+                assert!((point.vv_ch0_1x.amplitude - 1200.0).abs() < 0.1);
+                assert!((point.vv_ch0_1x.phase - 0.6).abs() < 0.001);
+            }
+        }
+        let breaks = [seconds(lost_sample, BASE), (from + to) / 2.0];
+        for color in [CH0_COLOR, RPM_COLOR, PLL_COLOR, AMP_COLOR] {
+            assert_disconnected_lines(&output, color, seconds(END, BASE), &breaks);
+        }
+    }
 
     for (gaps, expected) in [
         (None, "Число пропущенных кадров данных неизвестно"),

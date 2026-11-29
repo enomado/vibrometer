@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::{
     Range,
     RangeInclusive,
@@ -14,7 +15,7 @@ use vibro_receiver::recording_file::{
 };
 use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
-    journal_cuts,
+    capture_cuts,
     journal_spans,
     period_spans,
     sample_chunks,
@@ -98,7 +99,7 @@ impl<'a> CapturePlot<'a> {
 
         let recording_ticks = start..=end;
         let bounds = start..end.saturating_add(1);
-        let cuts = journal_cuts(capture, bounds.end);
+        let cuts = capture_cuts(capture, bounds.end);
         // В живом потоке подтверждение журнала приходит следом за данными.
         // Для сохранённой записи границы уже окончательны.
         let analysis_bounds = if saved_recording {
@@ -121,8 +122,15 @@ impl<'a> CapturePlot<'a> {
             bounds
         };
         let spans = journal_spans(&cuts, analysis_bounds);
+        let mut frame_resumes = HashSet::new();
         for cut in cuts {
-            let ticks = cut.ticks;
+            let ticks = match &cut.issue {
+                CaptureIssue::FrameGap(gap) => {
+                    frame_resumes.insert(gap.after_tick);
+                    gap.before_tick..gap.after_tick
+                }
+                _ => cut.ticks,
+            };
             if !cut_intersects_recording(&ticks, &recording_ticks) {
                 continue;
             }
@@ -151,7 +159,11 @@ impl<'a> CapturePlot<'a> {
                     is_warning: false,
                 });
             }
-            plot.add_period(samples, start, period.sample_rate, period.pga, &spans);
+            // Осциллограмма видна и за пределами покрытия журнала. Её там
+            // тоже нужно разрезать, а пропуск кадров уже отмечен на шкале.
+            for chunk in samples.chunk_by(|_, next| !frame_resumes.contains(&next.tick)) {
+                plot.add_period(chunk, start, period.sample_rate, period.pga, &spans);
+            }
         }
         if capture.ended_by_disconnect {
             let t = seconds(end, start);

@@ -14,6 +14,7 @@ use vibro_protocol::{
 use vibro_types::SampleRateHz;
 
 use crate::recording_file::{
+    ReceivedFrameGap,
     ReceivedPeriod,
     Recording,
     RecordingCapture,
@@ -63,6 +64,7 @@ pub enum CaptureIssue {
     },
     MissingPeriod,
     Loss(CaptureLoss),
+    FrameGap(ReceivedFrameGap),
     JournalGap(CaptureJournalGap),
     IncompleteJournal {
         coverage: Option<Range<u64>>,
@@ -119,6 +121,13 @@ impl fmt::Display for CaptureIssue {
                     f,
                     "{kind} ({}) на тиках {}–{}",
                     loss.count, loss.first_tick, loss.last_tick,
+                )
+            }
+            Self::FrameGap(gap) => {
+                write!(
+                    f,
+                    "пропуск кадров данных ({}), тики соседних сэмплов {}–{}",
+                    gap.missing_frames, gap.before_tick, gap.after_tick
                 )
             }
             Self::JournalGap(gap) => {
@@ -225,6 +234,11 @@ impl CaptureIssue {
                 previous_tick,
                 next_tick,
             }
+            | Self::FrameGap(ReceivedFrameGap {
+                before_tick: previous_tick,
+                after_tick: next_tick,
+                ..
+            })
             | Self::PeriodBoundary {
                 previous_sample_tick: previous_tick,
                 next_sample_tick: next_tick,
@@ -256,6 +270,12 @@ pub(super) fn validate_capture(
         return Ok((rec.pga, CaptureIntegrity::Unknown));
     };
 
+    // Крайние сэмплы приняты. Разрыв находится строго между ними.
+    if let Some(gap) =
+        frame_gaps(capture).find(|gap| (gap.before_tick as f64) < to && gap.after_tick as f64 > from)
+    {
+        return Err(CaptureIssue::FrameGap(gap.clone()));
+    }
     check_events(capture, from, to)?;
     let mut periods = capture
         .periods
@@ -312,7 +332,7 @@ pub(super) fn validate_capture(
 fn max_sample_step(sample_rate: SampleRateHz) -> Option<f64> {
     let rate = sample_rate.as_f64();
     // При регулярном DRDY пропуск удваивает интервал. Половина периода
-    // оставляет запас на джиттер. Причину разрыва берём только из журнала.
+    // оставляет запас на джиттер. По одному интервалу причину не определить.
     (rate > 0.0).then(|| 1.5 * SYSTIMER_HZ / rate)
 }
 
@@ -362,16 +382,16 @@ pub(super) fn verified_segments<'a>(
         last_tick.saturating_add(1)
     };
     let bounds = coverage.start.max(rec.samples[0].tick)..coverage.end.min(search_end);
-    let cuts = journal_cuts(capture, bounds.end);
-    let journal_spans = journal_spans(&cuts, bounds);
+    let cuts = capture_cuts(capture, bounds.end);
+    let continuous_spans = journal_spans(&cuts, bounds);
 
     let mut segments = Vec::new();
     for (period, bounds) in period_spans(&capture.periods) {
         if max_sample_step(period.sample_rate).is_none() {
             continue;
         }
-        let first_span = journal_spans.partition_point(|span| span.end <= bounds.start);
-        for span in journal_spans[first_span..]
+        let first_span = continuous_spans.partition_point(|span| span.end <= bounds.start);
+        for span in continuous_spans[first_span..]
             .iter()
             .take_while(|span| span.start < bounds.end)
         {
@@ -411,6 +431,29 @@ pub struct CaptureCut {
     /// Пустой диапазон означает переход в одном тике.
     pub ticks: Range<u64>,
     pub issue: CaptureIssue,
+}
+
+fn frame_gaps(capture: &RecordingCapture) -> impl Iterator<Item = &ReceivedFrameGap> {
+    capture
+        .frame_gaps
+        .iter()
+        .flatten()
+        .filter(|gap| gap.before_tick < gap.after_tick)
+}
+
+/// Границы непрерывного захвата по журналу прошивки и счётчику кадров приёмника.
+pub fn capture_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut> {
+    let mut cuts = journal_cuts(capture, end_tick);
+    cuts.extend(frame_gaps(capture).map(|gap| {
+        CaptureCut {
+            // journal_spans оперирует целыми тиками и исключает правую границу.
+            // Оба сэмпла по краям пропуска остаются в своих участках.
+            ticks: gap.before_tick + 1..gap.after_tick,
+            issue: CaptureIssue::FrameGap(gap.clone()),
+        }
+    }));
+    cuts.sort_unstable_by_key(|cut| cut.ticks.start);
+    cuts
 }
 
 /// Известные разрывы и паузы, упорядоченные по начальному тику.
