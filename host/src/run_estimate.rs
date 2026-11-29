@@ -236,7 +236,27 @@ pub struct RunRevolution {
     pub bounds:            Selection,
     pub rpm:               Rpm,
     pub vector:            VibroVector,
+    pub iq_distance:       IqDistance,
     pub saturated_samples: SampleCount,
+}
+
+/// Евклидово расстояние до среднего IQ-вектора окна в LSB при PGA 1.
+pub struct IqDistance(f64);
+
+impl std::fmt::Display for IqDistance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.6} LSB при PGA 1", self.0)
+    }
+}
+
+impl RunRevolution {
+    pub fn farthest_from_mean(revolutions: &[Self]) -> Option<&Self> {
+        // max_by выбирает последний из равных. В обратном обходе это первый оборот окна.
+        revolutions
+            .iter()
+            .rev()
+            .max_by(|a, b| a.iq_distance.0.total_cmp(&b.iq_distance.0))
+    }
 }
 
 impl std::fmt::Display for RunRevolution {
@@ -513,7 +533,7 @@ pub fn measure_recording<const N: usize>(
     limits: RunLimits,
     channels: [Channel; N],
 ) -> Result<([RunMeasurement; N], Selection), RunError> {
-    let (measurements, bounds, ()) = measure_recording_impl(rec, selection, limits, channels, |_| ())?;
+    let (measurements, bounds, ()) = measure_recording_impl(rec, selection, limits, channels, |_, _| ())?;
     Ok((measurements, bounds))
 }
 
@@ -525,17 +545,20 @@ pub fn measure_recording_with_revolutions(
     channel: Channel,
 ) -> Result<(RunMeasurement, Selection, Vec<RunRevolution>), RunError> {
     let ([measurement], bounds, revolutions) =
-        measure_recording_impl(rec, selection, limits, [channel], |points| {
+        measure_recording_impl(rec, selection, limits, [channel], |[run], points| {
+            let mean = run.vector.to_complex();
             points
                 .iter()
                 .map(|p| {
+                    let vector = p.vv_1x(channel);
                     RunRevolution {
-                        bounds:            Selection {
+                        bounds: Selection {
                             t_from: p.t_from,
                             t_to:   p.t_to,
                         },
-                        rpm:               Rpm::new(p.rpm),
-                        vector:            p.vv_1x(channel),
+                        rpm: Rpm::new(p.rpm),
+                        vector,
+                        iq_distance: IqDistance((vector.to_complex() - mean).norm()),
                         saturated_samples: p.saturated_samples(channel),
                     }
                 })
@@ -549,7 +572,7 @@ fn measure_recording_impl<const N: usize, D>(
     selection: Option<&Selection>,
     limits: RunLimits,
     channels: [Channel; N],
-    details: impl Fn(&[OrderPoint]) -> D,
+    details: impl Fn(&[RunMeasurement; N], &[OrderPoint]) -> D,
 ) -> Result<([RunMeasurement; N], Selection, D), RunError> {
     let start = rec.samples.first().ok_or(RunError::EmptyRecording)?.tick;
     let last = rec.samples.last().unwrap().tick;
@@ -633,11 +656,8 @@ fn measure_recording_impl<const N: usize, D>(
     } else {
         capture_window
     };
-    Ok((
-        window.measure_channels(&rec.samples, channels, integrity, capture_window),
-        bounds,
-        details(window.points),
-    ))
+    let measurements = window.measure_channels(&rec.samples, channels, integrity, capture_window);
+    Ok((measurements, bounds, details(&measurements, window.points)))
 }
 
 fn measure_longest_verified<const N: usize, D>(
@@ -646,7 +666,7 @@ fn measure_longest_verified<const N: usize, D>(
     full_window: CaptureWindow,
     limits: RunLimits,
     channels: [Channel; N],
-    details: impl Fn(&[OrderPoint]) -> D,
+    details: impl Fn(&[RunMeasurement; N], &[OrderPoint]) -> D,
 ) -> Result<([RunMeasurement; N], Selection, D), RunError> {
     let start = full_window.recording_start_tick;
     let mut best = None;
@@ -674,7 +694,10 @@ fn measure_longest_verified<const N: usize, D>(
                     *min_revs = window.speed.n + 1;
                 }
                 let (measurements, bounds) = window.measure_verified(&rec.samples, start, channels);
-                best = Some((rank, (measurements, bounds, details(window.points))));
+                best = Some((
+                    rank,
+                    (measurements, bounds, details(&measurements, window.points)),
+                ));
             } else if best.is_none() {
                 nearest = limits.nearest_rpm(
                     nearest

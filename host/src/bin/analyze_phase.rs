@@ -83,7 +83,7 @@ struct Cli {
     #[arg(long)]
     list_windows: bool,
 
-    /// Показать 1× каждого полного оборота, вошедшего в оценку.
+    /// Показать 1× каждого полного оборота и его расстояние до среднего IQ окна.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
 
@@ -378,8 +378,18 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 for segment in analysis.rejected_segments {
                     writeln!(out, "{num:>3}  {comment:<16}  {segment}")?;
                 }
-                for revolution in analysis.revolutions {
-                    writeln!(out, "{num:>3}  {revolution}")?;
+                let farthest = RunRevolution::farthest_from_mean(&analysis.revolutions);
+                for revolution in &analysis.revolutions {
+                    let marker = if farthest.is_some_and(|farthest| std::ptr::eq(revolution, farthest)) {
+                        " · максимум"
+                    } else {
+                        ""
+                    };
+                    writeln!(
+                        out,
+                        "{num:>3}  {revolution} · расстояние до среднего IQ {}{marker}",
+                        revolution.iq_distance
+                    )?;
                 }
             }
             Err(e) => writeln!(out, "{num:>3}  {comment:<16}  ОШИБКА: {e}")?,
@@ -796,6 +806,51 @@ mod tests {
     }
 
     #[test]
+    fn revolution_iq_distance_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_revolution_iq_outlier();
+        write_parquet(&dir.path().join(&rec.filename), &rec);
+
+        for (channel, farthest) in [("ch1", 3), ("ch0", 2)] {
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--list-revolutions",
+                "--channel",
+                channel,
+                "1",
+            ])
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            let rows: Vec<_> = out.lines().filter(|line| line.contains("  оборот ")).collect();
+            assert_eq!(rows.len(), 8, "{out}");
+            for (rev, row) in (2..10).zip(rows) {
+                let seconds = |index| f64::from(index) / 50.0;
+                assert!(row.starts_with(&format!(
+                    "  1  оборот {:.6}–{:.6} с",
+                    seconds(rev),
+                    seconds(rev + 1)
+                )));
+                let (_, distance) = row.split_once(" · расстояние до среднего IQ ").unwrap();
+                let expected = match (channel, rev == farthest) {
+                    ("ch1", true) => steady_rig::OUTLIER_IQ_DISTANCE,
+                    ("ch1", false) => "225.003196 LSB при PGA 1",
+                    _ => "0.000000 LSB при PGA 1",
+                };
+                let marker = if rev == farthest {
+                    " · максимум"
+                } else {
+                    ""
+                };
+                assert_eq!(distance, format!("{expected}{marker}"), "{row}");
+            }
+        }
+    }
+
+    #[test]
     fn revolution_saturation_reports_only_the_selected_channels_samples_in_each_revolution() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = steady_rig::recording_with_two_channel_plateaus();
@@ -853,7 +908,10 @@ mod tests {
                     "{row}"
                 );
                 let measurement = row.split_once(" · насыщение ADS1256 · число предельных отсчётов ");
-                let count = measurement.map(|(_, count)| count.parse::<usize>().unwrap());
+                let count = measurement.map(|(_, suffix)| {
+                    let (count, _) = suffix.split_once(" · ").unwrap();
+                    count.parse::<usize>().unwrap()
+                });
                 let expected = saturated_revolutions
                     .iter()
                     .find_map(|&(r, count)| (r == revolution).then_some(count));

@@ -68,6 +68,33 @@ pub(super) fn recording_with_two_channel_plateaus() -> Recording {
     rec
 }
 
+// ДПФ 40 квантованных отсчётов даёт 900,012783768 LSB при PGA 1.
+// Семь прямых векторов и один противоположный дают средний ¾ амплитуды.
+#[allow(dead_code)] // Сценарий используется приёмником и analyze_phase.
+pub(super) const OUTLIER_IQ_DISTANCE: &str = "1575.022372 LSB при PGA 1";
+
+#[allow(dead_code)] // Сценарий используется приёмником и analyze_phase.
+pub(super) fn recording_with_revolution_iq_outlier() -> Recording {
+    let mut rec = continuous_plateaus(&[(11, FAST_REV, 3600.0, 0.6)]);
+    rec.filename = "001.parquet".into();
+    rec.pga = 4;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    rec.selection = Some(Selection {
+        t_from: 0.025,
+        t_to:   0.215,
+    });
+    for sample in &mut rec.samples {
+        let outlier = (sample.tick - BASE) / FAST_REV == 3;
+        sample.ch1 = if outlier {
+            AdcCount(-sample.ch0.0)
+        } else {
+            sample.ch0
+        };
+        sample.ch0 = AdcCount(0);
+    }
+    rec
+}
+
 // Границы рассчитаны по гармонике квантованных отсчётов и выборочному
 // разбросу десяти оборотов на первом плато.
 #[allow(dead_code)] // Сценарий используется приёмником и analyze_phase.

@@ -21,6 +21,7 @@ use vibro_receiver::recording_file::{
     self,
     ReceivedFrameGap,
     Recording,
+    Selection,
     keyphasor_ticks,
     load_recording,
     write_parquet,
@@ -34,6 +35,10 @@ use crate::strip::StripChart;
 #[allow(dead_code)]
 #[path = "../../tests/support/capture_rig.rs"]
 mod capture_rig;
+
+#[allow(dead_code)]
+#[path = "../../tests/support/steady_rig.rs"]
+mod steady_rig;
 
 use capture_rig::{
     BASE,
@@ -1199,6 +1204,55 @@ fn run_rpm_extrema_navigation() {
                 .all(|(rect, [top, _])| rect.x_range().contains(top.x))
         );
     }
+}
+
+#[test]
+fn revolution_iq_distance_navigation() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_revolution_iq_outlier());
+    let selection = rec.selection.clone().unwrap();
+    // Сместить неполные края, сохранив тот же набор оборотов, что и в CLI.
+    let window = Selection {
+        t_from: 0.026,
+        t_to:   0.214,
+    };
+    let duration = (rec.samples.last().unwrap().tick - rec.samples[0].tick) as f64 / SYSTIMER_HZ;
+    let bounds = Selection {
+        t_from: 0.06,
+        t_to:   0.08,
+    };
+    let link = format!(
+        "Макс. расстояние до среднего IQ · {}",
+        steady_rig::OUTLIER_IQ_DISTANCE
+    );
+    let (app, output) = render_with_chart(
+        rec,
+        false,
+        &["Обороты в оценке 1× · CH1 · 8", &link],
+        |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                duration,
+            );
+        },
+    );
+    assert_shown(&output, &link);
+    assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+    assert_eq!(app.chart.visible_selection(), Some(&window));
+    let estimate = app.run_estimate.as_ref().unwrap();
+    assert_eq!(estimate.window, window);
+    assert_eq!(estimate.channel, Channel::Ch1);
+    assert_eq!(estimate.focused_revolution.as_ref(), Some(&bounds));
+    assert_eq!(
+        app.chart.locked_cursor_t,
+        Some(bounds.t_from.midpoint(bounds.t_to))
+    );
+    assert_eq!(
+        graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).count(),
+        2
+    );
 }
 
 #[test]

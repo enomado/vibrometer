@@ -320,6 +320,17 @@ impl ViewedRunEstimate {
                         focused = Some(revolution.bounds.clone());
                     }
                 }
+                if let Some(revolution) = RunRevolution::farthest_from_mean(revolutions)
+                    && ui
+                        .link(format!(
+                            "Макс. расстояние до среднего IQ · {}",
+                            revolution.iq_distance
+                        ))
+                        .on_hover_text("Показать оборот на графике")
+                        .clicked()
+                {
+                    focused = Some(revolution.bounds.clone());
+                }
             });
             ui.small("Амплитуда в LSB при PGA 1");
             let row_height = ui.text_style_height(&egui::TextStyle::Body);
