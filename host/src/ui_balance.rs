@@ -70,7 +70,10 @@ use self::sessions::{
 };
 use crate::recording::Shared;
 use crate::strip::RunPreview;
-use crate::ui_polar::draw_balance_polar;
+use crate::ui_polar::{
+    ControlVectors,
+    draw_balance_polar,
+};
 
 mod controls;
 mod sessions;
@@ -947,17 +950,24 @@ impl Report {
             let controls = history
                 .results()
                 .chain(self.control.as_ref())
-                .map(|control| control.run.vector);
+                .map(ControlResult::vectors);
             let control = history
                 .selected_result()
                 .or(self.control.as_ref())
-                .map(|control| control.run.vector);
+                .map(ControlResult::vectors);
             draw_balance_polar(ui, &calibration, control, controls);
         });
     }
 }
 
 impl ControlResult {
+    fn vectors(&self) -> ControlVectors {
+        ControlVectors {
+            measured: self.run.vector,
+            expected: self.expected.map(|prediction| prediction.vector),
+        }
+    }
+
     fn show_residual(&self, ui: &mut egui::Ui, initial_amplitude: f64) {
         show_residual_comparison(ui, None, self.run.vector, self.expected, initial_amplitude);
         if self.expected.is_none() {
@@ -2024,8 +2034,98 @@ mod tests {
         );
     }
 
+    fn phase_aligned_recording(
+        pga: u8,
+        name: &str,
+        offset: usize,
+        signal: impl Fn(f64) -> [f64; 2],
+    ) -> Recording {
+        let mut rec = super::rig::recording(pga, name, offset, signal);
+        // Совмещаем метку с нулём фазы синтетического сигнала.
+        let sample_step = rec.samples[1].tick - rec.samples[0].tick;
+        for tick in &mut rec.kp_ticks {
+            *tick += sample_step;
+        }
+        rec
+    }
+
+    fn vector_with_response(initial: VibroVector, re: f64, im: f64) -> VibroVector {
+        let x = initial.amplitude * initial.phase.cos() + re;
+        let y = initial.amplitude * initial.phase.sin() + im;
+        VibroVector::new(x.hypot(y), y.atan2(x))
+    }
+
+    fn assert_balance_rays<const N: usize>(
+        output: &egui::FullOutput,
+        scales: [f64; N],
+        vectors: &[(&str, [VibroVector; N], f32)],
+    ) {
+        assert_shown_amplitudes(output, "Шкала до ", &scales);
+        let direction = |phase: f64| egui::vec2(phase.sin() as f32, -phase.cos() as f32);
+        for &(role, runs, width) in vectors {
+            let prefix = format!("{role} · ");
+            let legends = text_shapes(output)
+                .filter(|shape| {
+                    let text = &shape.galley.job.text;
+                    text.starts_with(&prefix) && text.contains(" LSB · фаза ")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(legends.len(), N, "{role}");
+            for (support, (run, legend)) in runs.into_iter().zip(legends).enumerate() {
+                let label = &legend.galley.job.text;
+                let (amplitude, phase) = label
+                    .strip_prefix(&prefix)
+                    .unwrap()
+                    .split_once(" LSB · фаза ")
+                    .unwrap();
+                assert!(
+                    (amplitude.parse::<f64>().unwrap() - run.amplitude).abs() < 0.15,
+                    "{label}"
+                );
+                let phase = phase.trim_end_matches('°').parse::<f64>().unwrap().to_radians();
+                let expected = direction(run.phase);
+                assert!((direction(phase) - expected).length() < 0.002, "{label}");
+
+                // Цвет легенды связывает подпись с лучом. У каждой опоры своё внешнее кольцо.
+                let color = legend.galley.job.sections[0].format.color;
+                let points = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| {
+                        match &clipped.shape {
+                            egui::Shape::LineSegment { points, stroke }
+                                if stroke.color == color && stroke.width == width =>
+                            {
+                                Some(points)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .nth(support)
+                    .unwrap_or_else(|| panic!("нет луча {label}"));
+                let radius = output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| {
+                        match &clipped.shape {
+                            egui::Shape::Circle(circle)
+                                if circle.center == points[0] && circle.stroke.width == 1.5 =>
+                            {
+                                Some(circle.radius)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .unwrap();
+                let relative_ray = (points[1] - points[0]) / radius;
+                let expected_ray = expected * (run.amplitude / scales[support]) as f32;
+                assert!((relative_ray - expected_ray).length() < 0.001, "{label}");
+            }
+        }
+    }
+
     #[test]
-    fn balance_polar_keeps_scale_when_selecting_control_from_history() {
+    fn balance_polar_compares_selected_control_with_prediction() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let window = Selection {
@@ -2033,24 +2133,20 @@ mod tests {
             t_to:   0.56,
         };
         let mut shared = Shared::new();
-        let [initial, with_trial, first, second] = [
-            ("010.parquet", 600.0, 0.5),
-            ("011.parquet", 700.0, 1.4),
-            ("012.parquet", 120.0, -0.8),
-            ("013.parquet", 1100.0, 2.2),
-        ]
-        .map(|(name, amplitude, phase)| {
-            let rec = super::rig::recording(8, name, 5, |psi| [amplitude * (psi - phase).cos(), 0.0]);
+        let vectors = [(600.0, 0.5), (700.0, 1.4), (120.0, -0.8), (1100.0, 2.2)]
+            .map(|(amplitude, phase)| VibroVector::new(amplitude, phase));
+        let mut names = ["010.parquet", "011.parquet", "012.parquet", "013.parquet"].into_iter();
+        let [initial, with_trial, first, second] = vectors.map(|vector| {
+            let name = names.next().unwrap();
+            let rec = phase_aligned_recording(8, name, 5, |psi| {
+                [vector.amplitude * (psi - vector.phase).cos(), 0.0]
+            });
             let path = dir.join(name);
             write_parquet(&path, &rec);
             shared.recordings.push(load_recording(&path, None));
             RunRef::capture(&rec, Some(&window)).unwrap()
         });
-        let shared = Arc::new(Mutex::new(shared));
-        let [initial_vector, trial_vector, first_vector, second_vector] =
-            [&initial, &with_trial, &first, &second]
-                .map(|run| run.measure(dir, &shared, Channel::Ch0).unwrap().vector);
-        let mut ui = Harness::new(dir, shared);
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
         let session = serde_json::json!({
             "setup": {
                 "initial": initial,
@@ -2058,11 +2154,11 @@ mod tests {
                 "channel": Channel::Ch0,
                 "trial": { "mass_g": 3.0, "angle_deg": 60.0 },
             },
-            "influence": [150.0, 0.0],
+            "influence": [90.0, 120.0],
             "history": {
                 "entries": [
-                    { "runs": first, "installed": [[]] },
-                    { "runs": second, "installed": [[]] },
+                    { "runs": first, "installed": [[{ "mass_g": 2.0, "angle_deg": 90.0 }]] },
+                    { "runs": second, "installed": [[{ "mass_g": 9.0, "angle_deg": 0.0 }]] },
                 ],
                 "selected": 1,
             },
@@ -2072,56 +2168,28 @@ mod tests {
         ui.open_legacy(LEGACY_ONE_PLANE);
         ui.click("Векторы пусков 1×", 0);
 
-        let scale = format!("Шкала до {:.2} LSB при PGA 1", second_vector.amplitude);
-        let read_rays = |output: &egui::FullOutput, control| {
-            assert!(text_shapes(output).any(|shape| shape.galley.job.text == scale));
-            [
-                ("Начальный", initial_vector),
-                ("Пробный", trial_vector),
-                ("Контрольный", control),
-            ]
-            .map(|(role, vector)| {
-                let phase = vector.phase.to_degrees().rem_euclid(360.0);
-                let label = format!("{role} · {:.2} LSB · фаза {phase:.1}°", vector.amplitude);
-                let color = text_shapes(output)
-                    .find(|shape| shape.galley.job.text == label)
-                    .unwrap_or_else(|| panic!("нет подписи {label}"))
-                    .galley
-                    .job
-                    .sections[0]
-                    .format
-                    .color;
-                let ray = output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| {
-                        match &shape.shape {
-                            egui::Shape::LineSegment { points, stroke }
-                                if stroke.color == color && stroke.width == 3.0 =>
-                            {
-                                Some(points[1] - points[0])
-                            }
-                            _ => None,
-                        }
-                    })
-                    .unwrap_or_else(|| panic!("нет луча {label}"));
-                let direction = egui::vec2(vector.phase.sin() as f32, -vector.phase.cos() as f32);
-                assert!((ray.normalized() - direction).length() < 0.001, "{label}");
-                ray
-            })
+        // Грузы направлены вдоль мнимой и действительной осей соответственно.
+        let first_expected = vector_with_response(vectors[0], -240.0, 180.0);
+        let second_expected = vector_with_response(vectors[0], 810.0, 1080.0);
+        let check = |output: &egui::FullOutput, measured, expected| {
+            assert_balance_rays(
+                output,
+                [second_expected.amplitude],
+                &[
+                    ("Начальный", [vectors[0]], 3.0),
+                    ("Пробный", [vectors[1]], 3.0),
+                    ("Контрольный · измерение", [measured], 3.0),
+                    ("Контрольный · прогноз", [expected], 6.0),
+                ],
+            );
         };
-        let large = read_rays(&ui.frame(Vec::new()), second_vector);
+        check(&ui.scroll_down("Векторы пусков 1×"), vectors[3], second_expected);
         ui.click("Контрольный пуск 1", 0);
-        let small = read_rays(&ui.frame(Vec::new()), first_vector);
-        for (large, small) in large[..2].iter().zip(&small[..2]) {
-            assert!((*large - *small).length() < 0.01);
-        }
-        let length_ratio = small[2].length() / large[2].length();
-        assert!((f64::from(length_ratio) - first_vector.amplitude / second_vector.amplitude).abs() < 0.001);
+        check(&ui.frame(Vec::new()), vectors[2], first_expected);
     }
 
     #[test]
-    fn two_plane_polar_keeps_each_support_scale_when_selecting_control() {
+    fn two_plane_polar_compares_selected_control_with_each_support_prediction() {
         let vectors = [
             [(600.0, 0.5), (350.0, -1.0)],
             [(700.0, 1.4), (280.0, 1.3)],
@@ -2131,7 +2199,17 @@ mod tests {
         ]
         .map(|pair| pair.map(|(amplitude, phase)| VibroVector::new(amplitude, phase)));
         let signal = |vector: VibroVector, psi: f64| vector.amplitude * (psi - vector.phase).cos();
-        let scales = [vectors[3][0].amplitude, vectors[4][1].amplitude];
+        let [initial_first, initial_second] = vectors[0];
+        // Суммы вкладов от обеих плоскостей по действительной и мнимой осям.
+        let first_expected = [
+            vector_with_response(initial_first, 1522.5, 327.5),
+            vector_with_response(initial_second, 490.0, -105.0),
+        ];
+        let second_expected = [
+            vector_with_response(initial_first, 340.0, 1400.0),
+            vector_with_response(initial_second, -860.0, 2490.0),
+        ];
+        let scales = [first_expected[0].amplitude, second_expected[1].amplitude];
 
         for moved_sensor in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -2141,19 +2219,13 @@ mod tests {
                 .into_iter()
                 .zip([30, 32, 34, 36, 38])
                 .map(|([first, second], number)| {
-                    let mut save = |mut rec: Recording, t_from| {
-                        // Общая заготовка ставит метку на один шаг раньше нуля ψ.
-                        // Для проверки абсолютного угла совмещаем метку с ψ = 0.
-                        let sample_step = rec.samples[1].tick - rec.samples[0].tick;
-                        for tick in &mut rec.kp_ticks {
-                            *tick += sample_step;
-                        }
+                    let mut save = |rec: Recording, t_from| {
                         let path = dir.join(&rec.filename);
                         write_parquet(&path, &rec);
                         shared.recordings.push(load_recording(&path, None));
                         RunRef::capture(&rec, Some(&Selection { t_from, t_to: 0.56 })).unwrap()
                     };
-                    let rec = super::rig::recording(8, &format!("{number:03}.parquet"), 5, |psi| {
+                    let rec = phase_aligned_recording(8, &format!("{number:03}.parquet"), 5, |psi| {
                         [
                             signal(first, psi),
                             if moved_sensor { 0.0 } else { signal(second, psi) },
@@ -2162,7 +2234,7 @@ mod tests {
                     let first = save(rec, 0.30);
                     let second = moved_sensor.then(|| {
                         let name = format!("{:03}.parquet", number + 1);
-                        let rec = super::rig::recording(4, &name, 16, |psi| [signal(second, psi), 0.0]);
+                        let rec = phase_aligned_recording(4, &name, 16, |psi| [signal(second, psi), 0.0]);
                         save(rec, 0.34)
                     });
                     serde_json::json!({ "first": first, "second": second })
@@ -2181,11 +2253,17 @@ mod tests {
                     "calibration": [initial, trial1, trial2],
                     "trials": [{ "mass_g": 3.0, "angle_deg": 60.0 }, { "mass_g": 3.5, "angle_deg": 110.0 }],
                 },
-                "influence": [[[150.0, 0.0], [85.0, 0.0]], [[55.0, 0.0], [130.0, 0.0]]],
+                "influence": [[[150.0, 20.0], [85.0, -15.0]], [[55.0, -30.0], [130.0, 40.0]]],
                 "history": {
                     "entries": [
-                        { "runs": first, "installed": [[], []] },
-                        { "runs": second, "installed": [[], []] },
+                        { "runs": first, "installed": [
+                            [{ "mass_g": 10.0, "angle_deg": 0.0 }],
+                            [{ "mass_g": 1.5, "angle_deg": 90.0 }],
+                        ] },
+                        { "runs": second, "installed": [
+                            [{ "mass_g": 2.0, "angle_deg": 270.0 }],
+                            [{ "mass_g": 20.0, "angle_deg": 90.0 }],
+                        ] },
                     ],
                     "selected": 1,
                 },
@@ -2198,78 +2276,22 @@ mod tests {
             ui.scroll_down("Рассчитать");
             ui.click("Векторы пусков 1×", 0);
 
-            let check = |output: &egui::FullOutput, control: [VibroVector; 2]| {
-                assert_shown_amplitudes(output, "Шкала до ", &scales);
-                for (role, runs) in [
-                    ("Начальный", vectors[0]),
-                    ("Пробный 1", vectors[1]),
-                    ("Пробный 2", vectors[2]),
-                    ("Контрольный", control),
-                ] {
-                    let prefix = format!("{role} · ");
-                    let legends = text_shapes(output)
-                        .filter(|shape| {
-                            let text = &shape.galley.job.text;
-                            text.starts_with(&prefix) && text.contains(" LSB · фаза ")
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(legends.len(), 2, "{role}");
-                    for (support, (run, legend)) in runs.into_iter().zip(legends).enumerate() {
-                        let label = &legend.galley.job.text;
-                        let (amplitude, phase) = label
-                            .strip_prefix(&prefix)
-                            .unwrap()
-                            .split_once(" LSB · фаза ")
-                            .unwrap();
-                        assert!(
-                            (amplitude.parse::<f64>().unwrap() - run.amplitude).abs() < 0.15,
-                            "{label}"
-                        );
-                        let phase = phase.trim_end_matches('°').parse::<f64>().unwrap().to_radians();
-                        let direction = |phase: f64| egui::vec2(phase.sin() as f32, -phase.cos() as f32);
-                        let expected = direction(run.phase);
-                        assert!((direction(phase) - expected).length() < 0.002, "{label}");
-
-                        // Цвет легенды связывает подпись с лучом. У каждой опоры своё внешнее кольцо.
-                        let color = legend.galley.job.sections[0].format.color;
-                        let points = output
-                            .shapes
-                            .iter()
-                            .filter_map(|clipped| {
-                                match &clipped.shape {
-                                    egui::Shape::LineSegment { points, stroke }
-                                        if stroke.color == color && stroke.width == 3.0 =>
-                                    {
-                                        Some(points)
-                                    }
-                                    _ => None,
-                                }
-                            })
-                            .nth(support)
-                            .unwrap();
-                        let radius = output
-                            .shapes
-                            .iter()
-                            .find_map(|clipped| {
-                                match &clipped.shape {
-                                    egui::Shape::Circle(circle)
-                                        if circle.center == points[0] && circle.stroke.width == 1.5 =>
-                                    {
-                                        Some(circle.radius)
-                                    }
-                                    _ => None,
-                                }
-                            })
-                            .unwrap();
-                        let relative_ray = (points[1] - points[0]) / radius;
-                        let expected_ray = expected * (run.amplitude / scales[support]) as f32;
-                        assert!((relative_ray - expected_ray).length() < 0.001, "{label}");
-                    }
-                }
+            let check = |output: &egui::FullOutput, measured, expected| {
+                assert_balance_rays(
+                    output,
+                    scales,
+                    &[
+                        ("Начальный", vectors[0], 3.0),
+                        ("Пробный 1", vectors[1], 3.0),
+                        ("Пробный 2", vectors[2], 3.0),
+                        ("Контрольный · измерение", measured, 3.0),
+                        ("Контрольный · прогноз", expected, 6.0),
+                    ],
+                );
             };
-            check(&ui.scroll_down("Векторы пусков 1×"), vectors[4]);
+            check(&ui.scroll_down("Векторы пусков 1×"), vectors[4], second_expected);
             ui.click("Контрольный пуск 1", 0);
-            check(&ui.frame(Vec::new()), vectors[3]);
+            check(&ui.frame(Vec::new()), vectors[3], first_expected);
         }
     }
 

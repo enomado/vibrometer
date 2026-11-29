@@ -58,7 +58,10 @@ use super::{
     trial_fields,
 };
 use crate::recording::Shared;
-use crate::ui_polar::draw_balance_polar;
+use crate::ui_polar::{
+    ControlVectors,
+    draw_balance_polar,
+};
 
 const CALIBRATION_LABELS: [&str; 3] = ["Начальный", "Пробный 1", "Пробный 2"];
 
@@ -641,17 +644,20 @@ impl Report {
             let [initial, trial1, trial2] = CALIBRATION_LABELS;
             let selected = history.selected_result().or(self.control.as_ref());
             for (support, initial_run) in self.measurements.initial.iter().enumerate() {
+                let vectors = |control: &ControlResult| {
+                    ControlVectors {
+                        measured: control.measured.runs[support].vector,
+                        expected: control.expected.map(|predictions| predictions[support].vector),
+                    }
+                };
                 ui.strong(format!("Опора {}", support + 1));
                 let calibration = [
                     (initial, initial_run.vector),
                     (trial1, self.measurements.trials[0][support].vector),
                     (trial2, self.measurements.trials[1][support].vector),
                 ];
-                let controls = history
-                    .results()
-                    .chain(self.control.as_ref())
-                    .map(|control| control.measured.runs[support].vector);
-                let control = selected.map(|control| control.measured.runs[support].vector);
+                let controls = history.results().chain(self.control.as_ref()).map(vectors);
+                let control = selected.map(vectors);
                 draw_balance_polar(ui, &calibration, control, controls);
             }
         });

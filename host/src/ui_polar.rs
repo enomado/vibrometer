@@ -130,50 +130,82 @@ pub(crate) fn draw_polar_view(
     });
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ControlVectors {
+    pub measured: VibroVector,
+    pub expected: Option<VibroVector>,
+}
+
 pub(crate) fn draw_balance_polar(
     ui: &mut egui::Ui,
     calibration: &[(&str, VibroVector)],
-    control: Option<VibroVector>,
-    control_history: impl Iterator<Item = VibroVector>,
+    control: Option<ControlVectors>,
+    all_controls: impl Iterator<Item = ControlVectors>,
 ) {
     let calibration_colors = [
         egui::Color32::from_rgb(100, 200, 100),
         egui::Color32::from_rgb(100, 150, 255),
         egui::Color32::from_rgb(210, 140, 240),
     ];
-    let control_color = egui::Color32::from_rgb(255, 174, 105);
-    // Масштаб учитывает всю историю. Выбор пуска меняет только контрольный вектор.
+    let measured_color = egui::Color32::from_rgb(255, 174, 105);
+    let expected_color = egui::Color32::from_rgb(90, 215, 215);
+    let measured = control.map(|control| control.measured);
+    let expected = control.and_then(|control| control.expected);
+    // Прогноз любого пуска может задать масштаб, даже когда выбран другой пуск.
     let max_amp = calibration
         .iter()
         .map(|&(_, vector)| vector)
-        .chain(control_history)
-        .chain(control)
+        .chain(all_controls.flat_map(|control| std::iter::once(control.measured).chain(control.expected)))
         .map(|vector| vector.amplitude)
         .fold(1.0_f64, f64::max);
     let vectors = calibration
         .iter()
         .enumerate()
         .map(|(i, &(label, vector))| (label, vector, calibration_colors[i]))
-        .chain(control.map(|vector| ("Контрольный", vector, control_color)));
+        .chain(measured.map(|vector| ("Контрольный · измерение", vector, measured_color)));
     ui.horizontal_wrapped(|ui| {
         let side = ui.available_width().min(220.0);
         let (painter, center, radius) = draw_polar_axes(ui, side, 0.0, false);
+        let endpoint = |vector: VibroVector| {
+            vector_endpoint(
+                center,
+                radius * (vector.amplitude / max_amp) as f32,
+                vector,
+                0.0,
+                false,
+            )
+        };
+        if let Some(vector) = expected.filter(|vector| vector.amplitude > 0.0) {
+            let end = endpoint(vector);
+            // Широкий луч и полое кольцо остаются видны при совпадении с измерением.
+            painter.line_segment([center, end], egui::Stroke::new(6.0, expected_color));
+            painter.circle_stroke(end, 7.0, egui::Stroke::new(1.5, expected_color));
+        }
         ui.vertical(|ui| {
             ui.small(format!("Шкала до {max_amp:.2} LSB при PGA 1"));
             for (label, vector, color) in vectors {
-                let amplitude = vector.amplitude;
-                let phase = if amplitude > 0.0 {
-                    let end =
-                        vector_endpoint(center, radius * (amplitude / max_amp) as f32, vector, 0.0, false);
-                    draw_ray(&painter, center, end, color);
-                    format!("фаза {:.1}°", vector.phase.to_degrees().rem_euclid(360.0))
-                } else {
-                    "фаза неопределённа".into()
-                };
-                ui.colored_label(color, format!("{label} · {amplitude:.2} LSB · {phase}"));
+                if vector.amplitude > 0.0 {
+                    draw_ray(&painter, center, endpoint(vector), color);
+                }
+                ui.colored_label(color, balance_vector_label(label, vector));
+            }
+            if let Some(vector) = expected {
+                ui.colored_label(
+                    expected_color,
+                    balance_vector_label("Контрольный · прогноз", vector),
+                );
             }
         });
     });
+}
+
+fn balance_vector_label(label: &str, vector: VibroVector) -> String {
+    let phase = if vector.amplitude > 0.0 {
+        format!("фаза {:.1}°", vector.phase.to_degrees().rem_euclid(360.0))
+    } else {
+        "фаза неопределённа".into()
+    };
+    format!("{label} · {:.2} LSB · {phase}", vector.amplitude)
 }
 
 fn draw_ray(painter: &egui::Painter, center: egui::Pos2, end: egui::Pos2, color: egui::Color32) {
