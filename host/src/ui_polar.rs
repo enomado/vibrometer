@@ -168,41 +168,6 @@ pub(crate) fn draw_polar_view(
     });
 }
 
-pub(crate) fn draw_balance_hint(
-    ui: &mut egui::Ui,
-    vectors: [VibroVector; 2],
-    channel_mode: usize,
-    mass_g: f64,
-    radius_mm: f64,
-) {
-    let colors = [
-        egui::Color32::from_rgb(100, 200, 100),
-        egui::Color32::from_rgb(100, 150, 255),
-    ];
-
-    ui.add_space(6.0);
-    ui.label("Балансировочная подсказка:");
-    ui.small("Фазовая оценка по текущему 1x-вектору, без influence coefficient.");
-
-    let correction_moment = mass_g * radius_mm;
-    for channel in 0..2 {
-        if !(channel_mode == channel || channel_mode == 2) || vectors[channel].amplitude <= 0.0 {
-            continue;
-        }
-
-        let suggested_deg = (vectors[channel].phase.to_degrees() + 180.0).rem_euclid(360.0);
-        let line = format!(
-            "CH{}  груз {} г @ R {:.0} мм -> ставить около {:.1}° KP  ({})",
-            channel + 1,
-            format_compact_value(mass_g),
-            radius_mm,
-            suggested_deg,
-            format!("{} g*mm", format_compact_value(correction_moment)),
-        );
-        ui.colored_label(colors[channel], line);
-    }
-}
-
 /// Choose egui text alignment based on which direction a label extends from center.
 fn dir_to_align(dir: egui::Vec2) -> egui::Align2 {
     let horiz = if dir.x > 0.3 {

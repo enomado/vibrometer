@@ -35,6 +35,7 @@ pub struct Selection {
 }
 
 /// Запись одного оборота (между двумя keyphasor-фронтами) или непрерывный буфер.
+#[derive(Clone)]
 pub struct Recording {
     pub samples:     Vec<Sample>,
     pub sample_rate: SampleRateHz,

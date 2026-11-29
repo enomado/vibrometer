@@ -200,7 +200,8 @@ pub fn smooth_order_points(pts: Vec<OrderPoint>, window: usize) -> Vec<OrderPoin
 }
 
 /// Канал АЦП в сэмпле: `ch0` = AIN0–AIN1, `ch1` = AIN2–AIN3.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Channel {
     Ch0,
     Ch1,

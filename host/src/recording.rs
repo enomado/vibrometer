@@ -53,7 +53,7 @@ pub(crate) const REV_TREND_SIZE: usize = 200;
 // ---------------------------------------------------------------------------
 
 /// Директория для хранения записей (рядом с бинарником).
-fn recordings_dir() -> PathBuf {
+pub(crate) fn recordings_dir() -> PathBuf {
     PathBuf::from("recordings")
 }
 

@@ -21,10 +21,10 @@
 use vibro_analysis::balance::influence::{
     BalanceError,
     Correction,
+    InfluenceCoefficient,
     TrialQuality,
     TrialWeight,
     check_trial_response,
-    solve_1plane,
 };
 use vibro_analysis::math::complex::VibroVector;
 use vibro_analysis::signal::pll::{
@@ -147,6 +147,7 @@ pub fn measure_run(
 pub struct OnePlaneBalance {
     /// Корректирующий груз; угол — от метки против вращения.
     pub correction:    Correction,
+    pub influence:     InfluenceCoefficient,
     /// |V1 − V0| / |V0|.
     pub trial_ratio:   f64,
     pub trial_quality: TrialQuality,
@@ -164,11 +165,22 @@ pub fn balance_1plane(
     with_trial: &RunMeasurement,
     trial: TrialWeight,
 ) -> Result<OnePlaneBalance, BalanceError> {
-    let correction = solve_1plane(initial.vector, with_trial.vector, trial)?;
+    let influence = InfluenceCoefficient::from_trial(initial.vector, with_trial.vector, trial)?;
+    balance_with_influence(initial, with_trial, influence)
+}
+
+/// Восстановить расчёт по сохранённому коэффициенту влияния того же стенда и пусков.
+pub fn balance_with_influence(
+    initial: &RunMeasurement,
+    with_trial: &RunMeasurement,
+    influence: InfluenceCoefficient,
+) -> Result<OnePlaneBalance, BalanceError> {
+    let correction = influence.correction(initial.vector)?;
     let (trial_ratio, trial_quality) = check_trial_response(initial.vector, with_trial.vector);
     let rpm_change = (with_trial.rpm.as_f64() - initial.rpm.as_f64()) / initial.rpm.as_f64();
     Ok(OnePlaneBalance {
         correction,
+        influence,
         trial_ratio,
         trial_quality,
         rpm_change,
@@ -176,87 +188,22 @@ pub fn balance_1plane(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/balancing_rig.rs"]
+mod rig;
+
+#[cfg(test)]
 mod tests {
-    use std::f64::consts::TAU;
+    use vibro_types::AngleDeg;
 
-    use vibro_protocol::Sample;
-    use vibro_types::{
-        AdcCount,
-        AngleDeg,
-        SampleRateHz,
+    use super::rig::{
+        Mass,
+        Rig,
     };
-
     use super::*;
     use crate::recording_file::{
         load_recording,
         write_parquet,
     };
-
-    /// Груз на роторе: масса и угол от метки против вращения.
-    #[derive(Clone, Copy)]
-    struct Mass {
-        grams:     f64,
-        angle_deg: f64,
-    }
-
-    /// Стенд из геометрии, без формул приёмника.
-    ///
-    /// Метка проходит датчик keyphasor в момент, когда угол поворота ротора ψ
-    /// кратен 2π; ψ растёт по вращению. Точка ротора на угле β против вращения
-    /// находится в пространстве на ψ − β, центробежная сила груза направлена туда же.
-    /// Датчик вибрации стоит на угле `sensor_deg` и видит проекцию силы
-    /// с коэффициентом `gain` и запаздыванием системы `lag_deg`.
-    struct Rig {
-        gain:       f64,
-        sensor_deg: f64,
-        lag_deg:    f64,
-    }
-
-    impl Rig {
-        fn displacement(&self, masses: &[Mass], psi: f64) -> f64 {
-            masses
-                .iter()
-                .map(|m| {
-                    let force_dir = psi - m.angle_deg.to_radians();
-                    self.gain
-                        * m.grams
-                        * (force_dir - self.sensor_deg.to_radians() - self.lag_deg.to_radians()).cos()
-                })
-                .sum()
-        }
-
-        /// Запись пуска с постоянными оборотами: `revs` оборотов по `spr` сэмплов,
-        /// метка оборота в середине интервала между сэмплами.
-        fn recording(&self, masses: &[Mass], pga: u8, name: &str) -> Recording {
-            let base = u64::from(u32::MAX) + 1000;
-            let step = 8_000; // 2 кГц при 16 МГц
-            let spr = 40; // 3000 об/мин
-            let revs = 30;
-            let offset = 5;
-            let samples = (0..offset + revs * spr)
-                .map(|i| {
-                    let psi = TAU * (i as f64 - offset as f64 - 0.5) / spr as f64;
-                    let value = self.displacement(masses, psi) * f64::from(pga);
-                    Sample {
-                        ch0:   AdcCount(value.round() as i32),
-                        ch1:   AdcCount(0),
-                        flags: 0,
-                        tick:  base + i as u64 * step,
-                    }
-                })
-                .collect();
-            Recording {
-                samples,
-                sample_rate: SampleRateHz(2000),
-                pga,
-                kp_ticks: (0..revs)
-                    .map(|r| base + (offset + r * spr) as u64 * step - step / 2)
-                    .collect(),
-                filename: name.into(),
-                selection: None,
-            }
-        }
-    }
 
     fn through_parquet(rec: &Recording) -> Recording {
         let dir = tempfile::tempdir().unwrap();

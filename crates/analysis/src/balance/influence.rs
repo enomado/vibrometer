@@ -39,6 +39,8 @@ use crate::math::linalg::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BalanceError {
     TrialResponseTooWeak,
+    InvalidInfluenceCoefficient,
+    NonFiniteCorrection,
     SingularMatrix,
 }
 
@@ -51,6 +53,10 @@ impl std::fmt::Display for BalanceError {
                     "пробный груз не дал заметного изменения вибрации: груз слишком мал или обороты нестабильны"
                 )
             }
+            BalanceError::InvalidInfluenceCoefficient => {
+                write!(f, "коэффициент влияния должен быть конечным и ненулевым")
+            }
+            BalanceError::NonFiniteCorrection => write!(f, "не удалось получить конечную массу коррекции"),
             BalanceError::SingularMatrix => {
                 write!(
                     f,
@@ -135,17 +141,47 @@ pub fn solve_1plane(
     v1: VibroVector,
     trial: TrialWeight,
 ) -> Result<Correction, BalanceError> {
-    let dv = v1 - v0;
-    if dv.amplitude <= 1e-10 {
-        return Err(BalanceError::TrialResponseTooWeak);
+    InfluenceCoefficient::from_trial(v0, v1, trial)?.correction(v0)
+}
+
+/// Комплексный отклик на грамм груза в одной плоскости.
+#[derive(Debug, Clone, Copy)]
+pub struct InfluenceCoefficient(Complex64);
+
+impl InfluenceCoefficient {
+    pub fn from_trial(v0: VibroVector, v1: VibroVector, trial: TrialWeight) -> Result<Self, BalanceError> {
+        let dv = v1 - v0;
+        if dv.amplitude <= 1e-10 {
+            return Err(BalanceError::TrialResponseTooWeak);
+        }
+        // α = ΔV / T.
+        let alpha = dv.to_complex() / trial.to_complex();
+        Self::from_components([alpha.re, alpha.im])
     }
 
-    // Коэффициент влияния: alpha = ΔV / T (комплексное деление)
-    let alpha: Complex64 = dv / VibroVector::from_complex(trial.to_complex());
+    /// Восстановить сохранённый коэффициент [Re α, Im α].
+    pub fn from_components([re, im]: [f64; 2]) -> Result<Self, BalanceError> {
+        if !re.is_finite() || !im.is_finite() || (re == 0.0 && im == 0.0) {
+            return Err(BalanceError::InvalidInfluenceCoefficient);
+        }
+        Ok(Self(Complex64::new(re, im)))
+    }
 
-    // Корректирующий груз: W = -V0 / alpha
-    let w = -v0.to_complex() / alpha;
-    Ok(Correction::from_complex(w))
+    pub fn components(self) -> [f64; 2] {
+        [self.0.re, self.0.im]
+    }
+
+    /// W = −V / α, где V — начальная или остаточная вибрация.
+    pub fn correction(self, vibration: VibroVector) -> Result<Correction, BalanceError> {
+        // Масштабируем знаменатель вещественным модулем, чтобы деление не возводило α в квадрат.
+        let scale = self.0.re.abs().max(self.0.im.abs());
+        let w = (-vibration.to_complex() / (self.0 / scale)) / scale;
+        let correction = Correction::from_complex(w);
+        if !correction.mass_g.as_f64().is_finite() {
+            return Err(BalanceError::NonFiniteCorrection);
+        }
+        Ok(correction)
+    }
 }
 
 /// Данные трёх пусков для двухплоскостной балансировки.
@@ -294,8 +330,7 @@ pub fn diagnose_2planes(runs: &TwoPlaneRuns) -> TwoPlaneDiagnostics {
     }
 }
 
-/// Проверка адекватности пробного пуска: изменение вибрации
-/// должно составлять 30-200% от начальной.
+/// Оценка пробного пуска по изменению вибрации относительно начальной.
 ///
 /// Возвращает (отношение |ΔV|/|V0|, рекомендация).
 pub fn check_trial_response(v0: VibroVector, v_trial: VibroVector) -> (f64, TrialQuality) {
@@ -318,7 +353,7 @@ pub fn check_trial_response(v0: VibroVector, v_trial: VibroVector) -> (f64, Tria
 /// Качество отклика на пробный груз.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrialQuality {
-    /// Хороший отклик (30-200% от начальной вибрации).
+    /// Отклик в пределах порогов проверки (15–300 % начальной вибрации).
     Good,
     /// Слишком слабый отклик: увеличить массу пробного груза.
     TooWeak,

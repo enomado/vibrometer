@@ -4,6 +4,7 @@ mod recording;
 mod sound;
 mod strip;
 mod tcp;
+mod ui_balance;
 mod ui_polar;
 
 use std::sync::{
@@ -256,8 +257,7 @@ struct VibroApp {
     invert_ch0:          bool,
     /// Velocity transducer: зеркало фазы + 90° (velocity опережает displacement на π/2).
     velocity_sensor:     bool,
-    balance_mass_g:      f64,
-    balance_radius_mm:   f64,
+    balance:             ui_balance::BalancePanel,
     /// Видимость lane'ов: [Tacho, CH0, 1xA, 1xΦ, 2xA, 2xΦ].
     lane_visible:        [bool; 6],
     /// Collapse-стейт секций side panel (сохраняется между сессиями).
@@ -338,8 +338,7 @@ impl VibroApp {
             polar_mirror: false,
             invert_ch0: false,
             velocity_sensor: false,
-            balance_mass_g: 1.0,
-            balance_radius_mm: 50.0,
+            balance: ui_balance::BalancePanel::new(recording::recordings_dir()),
             lane_visible: [true; 6],
             sections,
             rec_comments,
@@ -502,6 +501,9 @@ impl eframe::App for VibroApp {
                     "rate: {}Hz | samples: {} | kp: {} | seq: {} | {}",
                     sh.sample_rate, sh.total_samples, sh.keyphasor_count, sh.last_seq, stream_status
                 ));
+                if ui.button("Балансировка").clicked() {
+                    self.balance.open = true;
+                }
             });
         });
 
@@ -895,33 +897,11 @@ impl eframe::App for VibroApp {
                                     None,               // max_amp_override
                                     cursor_rotor,
                                 );
-
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("Mass:");
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.balance_mass_g)
-                                            .range(0.1..=10_000.0)
-                                            .speed(0.1)
-                                            .suffix(" g"),
-                                    );
-                                    ui.label("R:");
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.balance_radius_mm)
-                                            .range(1.0..=10_000.0)
-                                            .speed(1.0)
-                                            .suffix(" mm"),
-                                    );
-                                });
-                                ui_polar::draw_balance_hint(
-                                    ui,
-                                    vectors,
-                                    2,
-                                    self.balance_mass_g,
-                                    self.balance_radius_mm,
-                                );
                             } else {
                                 ui.small("Наведите курсор на график или кликните, чтобы зафиксировать вертикальную линию.");
+                            }
+                            if ui.link("Рассчитать груз по пускам").clicked() {
+                                self.balance.open = true;
                             }
                         });
                     if hdr.header_response.clicked() {
@@ -1211,6 +1191,7 @@ impl eframe::App for VibroApp {
                 .collect();
             show_strip_chart(ui, &mut self.chart, visible_lanes);
         });
+        self.balance.show(ui.ctx(), &self.shared, self.view_recording, self.chart.selection.as_ref());
     }
 }
 
