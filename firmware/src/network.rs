@@ -24,6 +24,7 @@ use vibro_protocol::{
     MAX_PACKED_BATCH_SIZE,
 };
 
+use crate::capture_control::CaptureJournalItem;
 use crate::capture_stream::{
     CapturePackets,
     CapturedSample,
@@ -66,6 +67,7 @@ async fn recv_commands(
     commands: &mut CommandRx,
     status_subscribed: &mut bool,
     timeline_subscribed: &mut bool,
+    boundaries_subscribed: &mut bool,
 ) {
     // Единственный отправитель CMD_QUEUE. При занятом слоте команды ждут
     // в CommandRx/сокете, пока сеть продолжает отправлять накопленные данные.
@@ -93,6 +95,10 @@ async fn recv_commands(
         match frame {
             Ok(Command::SubscribeCaptureStatus) => *status_subscribed = true,
             Ok(Command::SubscribeCaptureTimeline) => *timeline_subscribed = true,
+            Ok(Command::SubscribeCaptureJournalBoundaries) => {
+                *timeline_subscribed = true;
+                *boundaries_subscribed = true;
+            }
             Ok(cmd) => {
                 println!("cmd recv: {:?}", cmd);
                 CMD_QUEUE
@@ -164,19 +170,30 @@ pub async fn stream_loop(
         let mut packed_samples = [0; MAX_PACKED_BATCH_SIZE];
         let mut status_subscribed = false;
         let mut timeline_subscribed = false;
+        let mut boundaries_subscribed = false;
         let mut last_status = None;
+        let mut last_boundary_at = None;
 
         'connected: loop {
             if !socket.may_send() {
                 break 'connected;
             }
+            let was_subscribed = boundaries_subscribed;
             recv_commands(
                 &mut socket,
                 &mut commands,
                 &mut status_subscribed,
                 &mut timeline_subscribed,
+                &mut boundaries_subscribed,
             )
             .await;
+            if boundaries_subscribed
+                && !was_subscribed
+                && let Err(e) = send_frame(&mut socket, &Frame::CaptureJournalSubscribed, &mut body_buf).await
+            {
+                println!("tcp: write error {:?}", e);
+                break 'connected;
+            }
 
             if status_subscribed && let Some(status) = crate::isr_capture::capture_status() {
                 let now = Instant::now();
@@ -196,17 +213,38 @@ pub async fn stream_loop(
             if timeline_subscribed {
                 // Ограничиваем порцию журнала, чтобы после паузы TCP
                 // следующие команды и очереди данных тоже получили время.
+                let boundary_due = boundaries_subscribed
+                    && last_boundary_at.is_none_or(|at| Instant::now() - at >= Duration::from_millis(250));
                 for _ in 0..8 {
-                    let Some(event) = pending_event.or_else(crate::isr_capture::take_capture_event) else {
+                    let Some(item) = pending_event
+                        .map(CaptureJournalItem::Event)
+                        .or_else(|| crate::isr_capture::take_capture_journal_item(boundary_due))
+                    else {
                         break;
                     };
-                    if let Err(e) = send_frame(&mut socket, &Frame::CaptureEvent(event), &mut body_buf).await
-                    {
-                        pending_event = Some(event);
-                        println!("tcp: write error {:?}", e);
-                        break 'connected;
+                    match item {
+                        CaptureJournalItem::Event(event) => {
+                            if let Err(e) =
+                                send_frame(&mut socket, &Frame::CaptureEvent(event), &mut body_buf).await
+                            {
+                                pending_event = Some(event);
+                                println!("tcp: write error {:?}", e);
+                                break 'connected;
+                            }
+                            pending_event = None;
+                        }
+                        CaptureJournalItem::Boundary(tick) => {
+                            if let Err(e) =
+                                send_frame(&mut socket, &Frame::CaptureJournalBefore(tick), &mut body_buf)
+                                    .await
+                            {
+                                println!("tcp: write error {:?}", e);
+                                break 'connected;
+                            }
+                            last_boundary_at = Some(Instant::now());
+                            break;
+                        }
                     }
-                    pending_event = None;
                 }
             }
 

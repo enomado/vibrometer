@@ -51,6 +51,7 @@ use crate::recording::{
     RecordMode,
     Shared,
     finish_recording,
+    flush_stopped_recordings,
     load_all_recordings,
 };
 use crate::strip::{
@@ -466,6 +467,10 @@ impl VibroApp {
 }
 
 impl eframe::App for VibroApp {
+    fn on_exit(&mut self) {
+        flush_stopped_recordings(&mut self.shared.lock().unwrap());
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let json = serde_json::to_string(&self.sections).unwrap();
         storage.set_string("section_state", json);
@@ -1396,7 +1401,6 @@ mod tests {
     #[test]
     fn revolution_recording_waits_for_keyphasor_and_stops_after_target() {
         let mut shared = Shared::new();
-        shared.sample_rate = SampleRateHz(2000);
         shared.recording = true;
         shared.record_mode = RecordMode::Revolutions;
         shared.record_revs = 1;
@@ -1410,8 +1414,14 @@ mod tests {
         // Keyphasor-фронт (приходит как отдельное событие) → начинаем запись.
         crate::recording::process_keyphasor(&mut shared);
         // Сэмплы оборота.
-        crate::recording::process_recording_sample(&mut shared, sample(11, 21, false));
-        crate::recording::process_recording_sample(&mut shared, sample(12, 22, false));
+        crate::tcp::receive_samples(
+            &mut shared,
+            SampleRateHz(2000),
+            1,
+            vibro_types::PacketSeq(1),
+            None,
+            [sample(11, 21, false), sample(12, 22, false)].into_iter(),
+        );
         // Следующий keyphasor-фронт → оборот завершён.
         crate::recording::process_keyphasor(&mut shared);
 

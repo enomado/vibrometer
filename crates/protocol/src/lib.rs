@@ -230,6 +230,11 @@ pub enum Frame<'a> {
     CaptureEvent(CaptureEvent),
     /// Тот же формат сэмплов и счётчик seq, с идентификатором периода захвата.
     CaptureData(CaptureEpoch, PackedPacket<'a>),
+    /// До указанного тика (не включая его) прошивка выгрузила журнал.
+    /// В самом журнале могут быть записи о переполнении; очереди данных независимы.
+    CaptureJournalBefore(u64),
+    /// Подтверждение подписки на границы до отправки накопленного журнала.
+    CaptureJournalSubscribed,
 }
 
 /// Owned-версия Frame для десериализации на receiver.
@@ -242,6 +247,8 @@ pub enum FrameOwned {
     CaptureStatus(CaptureStatus),
     CaptureEvent(CaptureEvent),
     CaptureData(CaptureEpoch, PackedPacketOwned),
+    CaptureJournalBefore(u64),
+    CaptureJournalSubscribed,
 }
 
 #[cfg(feature = "alloc")]
@@ -265,6 +272,8 @@ pub enum Command {
     RetryCapture,
     /// Посылать журнал захвата и маркировать пакеты эпохой на этом соединении.
     SubscribeCaptureTimeline,
+    /// Дополнительно посылать границы выгруженного журнала на этом соединении.
+    SubscribeCaptureJournalBoundaries,
 }
 
 /// Формат на проводе: [4 байта BE длина payload] + [postcard payload]

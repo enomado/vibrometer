@@ -49,6 +49,10 @@ fn commands() {
         postcard::to_slice(&Command::SubscribeCaptureTimeline, &mut buf).unwrap(),
         [4]
     );
+    assert_eq!(
+        postcard::to_slice(&Command::SubscribeCaptureJournalBoundaries, &mut buf).unwrap(),
+        [5]
+    );
 }
 
 #[cfg(feature = "alloc")]
@@ -132,5 +136,27 @@ fn keyphasor_frame() {
     assert!(matches!(
         postcard::from_bytes(&payload).unwrap(),
         FrameOwned::Keyphasor(KpEvent { tick: 128 })
+    ));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn journal_subscription_and_boundary_frames() {
+    let mut buf = [0; 16];
+    assert_eq!(
+        postcard::to_slice(&Frame::CaptureJournalBefore(128), &mut buf).unwrap(),
+        [6, 0x80, 1]
+    );
+    assert!(matches!(
+        postcard::from_bytes(&[6, 0x80, 1]).unwrap(),
+        FrameOwned::CaptureJournalBefore(128)
+    ));
+    assert_eq!(
+        postcard::to_slice(&Frame::CaptureJournalSubscribed, &mut buf).unwrap(),
+        [7]
+    );
+    assert!(matches!(
+        postcard::from_bytes(&[7]).unwrap(),
+        FrameOwned::CaptureJournalSubscribed
     ));
 }

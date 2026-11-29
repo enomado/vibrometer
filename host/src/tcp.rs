@@ -25,6 +25,10 @@ use vibro_protocol::{
     PackedPacketOwned,
     Sample,
 };
+use vibro_receiver::recording_file::{
+    ReceivedPeriod,
+    RecordingCapture,
+};
 use vibro_types::{
     AdcCount,
     PacketSeq,
@@ -36,7 +40,9 @@ use crate::recording::{
     ConnStatus,
     LIVE_BUF_SIZE,
     Shared,
+    finish_disconnected_recording,
     finish_recording,
+    flush_ready_recordings,
     process_keyphasor,
     process_recording_sample,
 };
@@ -53,22 +59,17 @@ const REPAINT_PERIOD: std::time::Duration = std::time::Duration::from_millis(33)
 /// эпохи и абсолютные тики. В журнале возможны периоды без сэмплов.
 #[derive(Default)]
 pub(crate) struct CaptureTimeline {
-    pub(crate) events:  Vec<CaptureEvent>,
-    pub(crate) periods: Vec<ReceivedPeriod>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ReceivedPeriod {
-    pub(crate) epoch:       CaptureEpoch,
-    pub(crate) sample_rate: SampleRateHz,
-    pub(crate) pga:         u8,
-    pub(crate) ticks:       RangeInclusive<u64>,
+    pub(crate) events:             Vec<CaptureEvent>,
+    pub(crate) periods:            Vec<ReceivedPeriod>,
+    pub(crate) journal_subscribed: bool,
+    first_boundary:                Option<u64>,
+    last_boundary:                 Option<u64>,
 }
 
 impl CaptureTimeline {
     fn note_samples(
         &mut self,
-        epoch: CaptureEpoch,
+        epoch: Option<CaptureEpoch>,
         sample_rate: SampleRateHz,
         pga: u8,
         ticks: RangeInclusive<u64>,
@@ -84,6 +85,72 @@ impl CaptureTimeline {
                 pga,
                 ticks,
             });
+        }
+    }
+
+    fn note_boundary(&mut self, tick: u64) {
+        self.first_boundary.get_or_insert(tick);
+        self.last_boundary = Some(tick);
+    }
+
+    pub(crate) fn journal_covers_end(&self, last_tick: u64) -> bool {
+        self.last_boundary.is_some_and(|tick| tick > last_tick)
+    }
+
+    pub(crate) fn recording_window(
+        &self,
+        ticks: RangeInclusive<u64>,
+        ended_by_disconnect: bool,
+    ) -> RecordingCapture {
+        let periods = self
+            .periods
+            .iter()
+            .filter_map(|period| {
+                let first = (*ticks.start()).max(*period.ticks.start());
+                let last = (*ticks.end()).min(*period.ticks.end());
+                (first <= last).then(|| {
+                    ReceivedPeriod {
+                        ticks: first..=last,
+                        ..period.clone()
+                    }
+                })
+            })
+            .collect();
+
+        let mut preceding_transition = None;
+        let mut events = Vec::new();
+        for &event in &self.events {
+            let (first, last) = match event {
+                CaptureEvent::Transition { tick, .. } => {
+                    if tick < *ticks.start() {
+                        preceding_transition = Some(event);
+                    }
+                    (tick, tick)
+                }
+                CaptureEvent::Loss(loss) => (loss.first_tick, loss.last_tick),
+                CaptureEvent::JournalGap(gap) => {
+                    if gap.first_tick < *ticks.start() && gap.omitted_transitions > 0 {
+                        // Между переходом и началом записи могла измениться фаза захвата.
+                        preceding_transition = None;
+                    }
+                    (gap.first_tick, gap.last_tick)
+                }
+            };
+            if first <= *ticks.end() && last >= *ticks.start() {
+                events.push(event);
+            }
+        }
+        if let Some(event) = preceding_transition {
+            events.insert(0, event);
+        }
+        RecordingCapture {
+            periods,
+            events,
+            journal_coverage: self
+                .first_boundary
+                .zip(self.last_boundary)
+                .map(|(first, last)| first..last),
+            ended_by_disconnect,
         }
     }
 }
@@ -215,7 +282,7 @@ fn unpack_samples_ch0(mut tick: u64, packed: &[u8]) -> impl ExactSizeIterator<It
     })
 }
 
-fn receive_samples(
+pub(super) fn receive_samples(
     sh: &mut Shared,
     rate: SampleRateHz,
     pga: u8,
@@ -245,7 +312,7 @@ fn receive_samples(
         sh.live_buf.push_back(sample);
         process_recording_sample(sh, sample);
     }
-    if let (Some(epoch), Some(first), Some(last)) = (epoch, first_tick, last_tick) {
+    if let (Some(first), Some(last)) = (first_tick, last_tick) {
         sh.capture_timeline.note_samples(epoch, rate, pga, first..=last);
     }
 
@@ -281,6 +348,17 @@ fn receive_session(
     ctx: &egui::Context,
     peer: &str,
 ) -> anyhow::Result<()> {
+    let result = receive_frames(stream, shared, ctx, peer);
+    finish_disconnected_recording(&mut shared.lock().unwrap());
+    result
+}
+
+fn receive_frames(
+    stream: &mut TcpStream,
+    shared: &Mutex<Shared>,
+    ctx: &egui::Context,
+    peer: &str,
+) -> anyhow::Result<()> {
     // Без FIN обрыв Wi-Fi иначе обнаружится только после TCP retransmit timeout.
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
@@ -291,12 +369,17 @@ fn receive_session(
         sh.status = ConnStatus::Connected(peer.to_owned());
         sh.capture_status = None;
         sh.capture_timeline = CaptureTimeline::default();
+        sh.kp_ticks.clear();
+        sh.live_buf.clear();
+        sh.last_keyphasor_at = None;
+        sh.last_packet_at = None;
         (sh.desired_pga, sh.desired_rate)
     };
     ctx.request_repaint();
 
     send_command(stream, Command::SubscribeCaptureStatus)?;
     send_command(stream, Command::SubscribeCaptureTimeline)?;
+    send_command(stream, Command::SubscribeCaptureJournalBoundaries)?;
     send_command(stream, Command::SetPga(pga))?;
     if rate != SampleRateHz::ZERO {
         send_command(stream, Command::SetDataRate(rate))?;
@@ -339,7 +422,10 @@ fn receive_session(
                 }
                 FrameOwned::CaptureStatus(status) => sh.note_capture_status(status),
                 FrameOwned::CaptureEvent(event) => sh.capture_timeline.events.push(event),
+                FrameOwned::CaptureJournalBefore(tick) => sh.capture_timeline.note_boundary(tick),
+                FrameOwned::CaptureJournalSubscribed => sh.capture_timeline.journal_subscribed = true,
             }
+            flush_ready_recordings(&mut sh);
             // Статус АЦП приходит и при пустых очередях данных и keyphasor.
             std::mem::take(&mut sh.cmd_queue)
         };
@@ -548,6 +634,10 @@ mod tests {
                 read_command(&mut firmware),
                 Command::SubscribeCaptureTimeline
             ));
+            assert!(matches!(
+                read_command(&mut firmware),
+                Command::SubscribeCaptureJournalBoundaries
+            ));
             assert!(matches!(read_command(&mut firmware), Command::SetPga(1)));
 
             {
@@ -591,7 +681,15 @@ mod tests {
             assert_eq!(sh.kp_ticks, [2_000_000]);
             assert_eq!(sh.live_buf[0].tick, 2_032_000);
             assert_eq!(sh.live_buf[0].ch0, AdcCount(17));
-            assert!(sh.capture_timeline.periods.is_empty());
+            assert_eq!(
+                sh.capture_timeline.periods,
+                [ReceivedPeriod {
+                    epoch:       None,
+                    sample_rate: SampleRateHz(500),
+                    pga:         1,
+                    ticks:       2_032_000..=2_032_000,
+                }]
+            );
             assert!(sh.capture_timeline.events.is_empty());
         });
     }

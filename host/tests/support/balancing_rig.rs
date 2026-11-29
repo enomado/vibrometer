@@ -70,6 +70,7 @@ pub(super) fn recording(pga: u8, name: &str, offset: usize, signal: impl Fn(f64)
         samples,
         sample_rate: SampleRateHz(2000),
         pga,
+        capture: None,
         kp_ticks: (0..revs)
             .map(|r| base + (offset + r * spr) as u64 * step - step / 2)
             .collect(),

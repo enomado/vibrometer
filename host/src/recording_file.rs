@@ -1,5 +1,9 @@
 use std::borrow::Cow;
 use std::fs::File;
+use std::ops::{
+    Range,
+    RangeInclusive,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,7 +24,11 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use vibro_protocol::Sample;
+use vibro_protocol::{
+    CaptureEpoch,
+    CaptureEvent,
+    Sample,
+};
 use vibro_types::{
     AdcCount,
     SampleRateHz,
@@ -59,13 +67,40 @@ pub struct Selection {
     pub t_to:   f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReceivedPeriod {
+    /// Старые прошивки передают настройки пакета без номера эпохи.
+    pub epoch:       Option<CaptureEpoch>,
+    pub sample_rate: SampleRateHz,
+    pub pga:         u8,
+    /// Тики первого и последнего сохранённого сэмпла периода.
+    pub ticks:       RangeInclusive<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecordingCapture {
+    pub periods:             Vec<ReceivedPeriod>,
+    /// События в окне сэмплов и последний достоверный переход перед окном.
+    /// Диапазоны потерь сохраняются целиком: счётчики относятся ко всему диапазону.
+    pub events:              Vec<CaptureEvent>,
+    /// Полуоткрытый интервал между первой и последней подтверждёнными
+    /// границами выгрузки журнала в этом TCP-сеансе. Потери самого журнала
+    /// внутри интервала обозначены событиями JournalGap.
+    pub journal_coverage:    Option<Range<u64>>,
+    /// Поток прервался, пока запись ещё принимала сэмплы.
+    pub ended_by_disconnect: bool,
+}
+
 /// Запись одного оборота (между двумя keyphasor-фронтами) или непрерывный буфер.
 #[derive(Clone)]
 pub struct Recording {
     pub samples:     Vec<Sample>,
+    /// Частота первого сэмпла. Смены настроек перечислены в capture.periods.
     pub sample_rate: SampleRateHz,
-    /// PGA при записи (для нормализации: raw / pga → LSB при PGA=1).
+    /// PGA первого сэмпла (для старых файлов — общее значение из метаданных).
     pub pga:         u8,
+    /// Старые Parquet не содержат сведений о периодах и журнале захвата.
+    pub capture:     Option<RecordingCapture>,
     /// Keyphasor-тики, попавшие в эту запись.
     pub kp_ticks:    Vec<u64>,
     /// Имя файла (без пути), например "019.parquet".
@@ -103,6 +138,12 @@ pub fn write_parquet(path: &Path, rec: &Recording) {
         meta.push(KeyValue::new(
             "selection".into(),
             serde_json::to_string(sel).unwrap(),
+        ));
+    }
+    if let Some(capture) = &rec.capture {
+        meta.push(KeyValue::new(
+            "capture_v1".into(),
+            serde_json::to_string(capture).unwrap(),
         ));
     }
     let props = WriterProperties::builder()
@@ -144,6 +185,10 @@ fn read_recording(path: &Path, default_rate: Option<SampleRateHz>) -> anyhow::Re
         .unwrap_or_default();
     let pga = meta("pga").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
     let selection = meta("selection").and_then(|s| serde_json::from_str(s).ok());
+    let capture = meta("capture_v1")
+        .map(serde_json::from_str)
+        .transpose()
+        .context("некорректные метаданные захвата")?;
 
     // В старых записях без колонки tick используем начало записи и её частоту.
     let legacy_start_tick = meta("start_tick")
@@ -201,6 +246,7 @@ fn read_recording(path: &Path, default_rate: Option<SampleRateHz>) -> anyhow::Re
         samples,
         sample_rate,
         pga,
+        capture,
         kp_ticks,
         filename,
         selection,

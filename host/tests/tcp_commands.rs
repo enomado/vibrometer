@@ -46,6 +46,7 @@ use ads1256_settings::{
 };
 use capture_control::{
     CaptureControl,
+    CaptureJournalItem,
     CaptureWork,
 };
 use capture_stream::{
@@ -575,13 +576,13 @@ fn readback_alone_does_not_renew_the_retry_budget() {
     assert_eq!(adc.resets, 2);
     assert_eq!(capture.status().losses.sample_spi, 3);
     // Отказ на первом RDATA закрывает период даже при том же статусе Recovering.
-    let pauses: Vec<_> = std::iter::from_fn(|| capture.take_event())
-        .filter_map(|event| {
-            match event {
-                CaptureEvent::Transition {
+    let pauses: Vec<_> = std::iter::from_fn(|| capture.take_journal_item(false, || unreachable!()))
+        .filter_map(|item| {
+            match item {
+                CaptureJournalItem::Event(CaptureEvent::Transition {
                     tick,
                     state: CaptureState::Paused(reason),
-                } => Some((tick, reason)),
+                }) => Some((tick, reason)),
                 _ => None,
             }
         })
@@ -595,6 +596,10 @@ fn readback_alone_does_not_renew_the_retry_budget() {
             (310, CapturePause::Stopped(CaptureFault::Spi)),
         ]
     );
+    assert!(matches!(
+        capture.take_journal_item(true, || 311),
+        Some(CaptureJournalItem::Boundary(311))
+    ));
 }
 
 #[test]

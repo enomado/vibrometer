@@ -13,6 +13,12 @@ use vibro_protocol::{
     Frame,
     KpEvent,
     MAX_PACKED_BATCH_SIZE,
+    PackedPacket,
+};
+use vibro_receiver::recording_file::{
+    Recording,
+    load_recording,
+    write_parquet,
 };
 
 use super::tests::{
@@ -34,12 +40,41 @@ mod capture_stream;
 
 use self::capture_control::{
     CaptureControl,
+    CaptureJournalItem,
     CaptureWork,
 };
 use self::capture_stream::CapturePackets;
 
+fn wait_for_receiver(shared: &Mutex<Shared>, ready: impl Fn(&Shared) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !ready(&shared.lock().unwrap()) {
+        assert!(Instant::now() < deadline, "TCP-приёмник не обработал кадр");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn read_subscription(firmware: &mut TcpStream) {
+    assert!(matches!(read_command(firmware), Command::SubscribeCaptureStatus));
+    assert!(matches!(
+        read_command(firmware),
+        Command::SubscribeCaptureTimeline
+    ));
+    assert!(matches!(
+        read_command(firmware),
+        Command::SubscribeCaptureJournalBoundaries
+    ));
+    assert!(matches!(read_command(firmware), Command::SetPga(1)));
+}
+
+fn through_parquet(recording: &Recording) -> Recording {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture.parquet");
+    write_parquet(&path, recording);
+    load_recording(&path, None)
+}
+
 #[test]
-fn timeline_keeps_periods_and_both_queue_losses_with_tcp_backlog() {
+fn parquet_keeps_capture_boundaries_and_losses_with_tcp_backlog() {
     const OLD_COUNT: usize = MAX_BATCH_SIZE + 6;
     const BASE: u64 = 1 << 32;
     let mut sample_queue = Queue::<_, { OLD_COUNT + 1 }>::new();
@@ -47,6 +82,12 @@ fn timeline_keeps_periods_and_both_queue_losses_with_tcp_backlog() {
     let (mut sample_tx, mut sample_rx) = sample_queue.split();
     let (mut kp_tx, mut kp_rx) = kp_queue.split();
     let mut control = CaptureControl::new(BASE);
+    let startup = control.take_event().unwrap();
+    let first_boundary = BASE + 1;
+    assert!(matches!(
+        control.take_journal_item(true, || first_boundary),
+        Some(CaptureJournalItem::Boundary(tick)) if tick == first_boundary
+    ));
     control.complete(CaptureWork::STARTUP, Ok(false), BASE + 100);
 
     let old_tick = |index: usize| BASE + (index as u64 + 1) * 32_000;
@@ -78,6 +119,7 @@ fn timeline_keeps_periods_and_both_queue_losses_with_tcp_backlog() {
     let (old_epoch, old_batch) = packets
         .next_packet(|| sample_rx.dequeue(), &mut old_packed)
         .unwrap();
+    let skipped_samples = old_batch.samples.len() / PACKED_CH0_SAMPLE_SIZE;
     let first_mark = kp_rx.dequeue().unwrap();
 
     let work = control.command(Command::SetPga(8), change_tick).unwrap();
@@ -113,15 +155,22 @@ fn timeline_keeps_periods_and_both_queue_losses_with_tcp_backlog() {
             .unwrap();
         control.sample_read(true, tick);
     }
+    // Один свёрнутый диапазон потерь пересекает правую границу записи.
+    let late_loss_ticks = [after_reset[0] + 4_000, after_reset[1] + 4_000];
+    for tick in late_loss_ticks {
+        control.keyphasor_received(false, tick);
+    }
+    let next_tick = after_reset[1] + 8_000;
+    control.discard_edge(next_tick - 1);
     let status = control.status();
     assert_eq!(status.phase, CapturePhase::Running);
     assert_eq!(
         status.losses,
         CaptureLosses {
             sample_queue:    2,
-            keyphasor_queue: 2,
+            keyphasor_queue: 4,
             sample_spi:      1,
-            sample_untimed:  1,
+            sample_untimed:  2,
             drdy_timeouts:   0,
         }
     );
@@ -131,69 +180,100 @@ fn timeline_keeps_periods_and_both_queue_losses_with_tcp_backlog() {
     firmware.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let (mut stream, _) = listener.accept().unwrap();
     let shared = Mutex::new(Shared::new());
-    shared.lock().unwrap().recording = true;
 
     std::thread::scope(|scope| {
         let session =
             scope.spawn(|| receive_session(&mut stream, &shared, &egui::Context::default(), "test"));
-        assert!(matches!(
-            read_command(&mut firmware),
-            Command::SubscribeCaptureStatus
-        ));
-        assert!(matches!(
-            read_command(&mut firmware),
-            Command::SubscribeCaptureTimeline
-        ));
-        assert!(matches!(read_command(&mut firmware), Command::SetPga(1)));
+        read_subscription(&mut firmware);
+        send_frame(&mut firmware, Frame::CaptureJournalSubscribed);
+        send_frame(&mut firmware, Frame::CaptureEvent(startup));
+        send_frame(&mut firmware, Frame::CaptureJournalBefore(first_boundary));
         // Все паузы прошли между снимками статуса, а новые события
         // могут прийти до кадра с прежней конфигурацией.
         send_frame(&mut firmware, Frame::CaptureStatus(status));
-        for event in std::iter::from_fn(|| control.take_event()).take(8) {
+        for event in std::iter::from_fn(|| control.take_event()).take(7) {
             send_frame(&mut firmware, Frame::CaptureEvent(event));
-        }
-        for kp in std::iter::once(first_mark).chain(std::iter::from_fn(|| kp_rx.dequeue())) {
-            send_frame(&mut firmware, Frame::Keyphasor(kp));
         }
         send_frame(&mut firmware, Frame::CaptureData(old_epoch, old_batch));
-        for event in std::iter::from_fn(|| control.take_event()) {
-            send_frame(&mut firmware, Frame::CaptureEvent(event));
+        wait_for_receiver(&shared, |sh| sh.total_samples == skipped_samples as u64);
+        shared.lock().unwrap().recording = true;
+        for kp in std::iter::once(first_mark).chain(std::iter::from_fn(|| kp_rx.dequeue())) {
+            send_frame(&mut firmware, Frame::Keyphasor(kp));
         }
         let mut packed = [0; MAX_PACKED_BATCH_SIZE];
         while let Some((epoch, packet)) = packets.next_packet(|| sample_rx.dequeue(), &mut packed) {
             send_frame(&mut firmware, Frame::CaptureData(epoch, packet));
         }
+        wait_for_receiver(&shared, |sh| sh.total_samples == (OLD_COUNT + 4) as u64);
+        finish_recording(&mut shared.lock().unwrap());
+        assert!(shared.lock().unwrap().recordings.is_empty());
+
+        // До границы может оставаться журнал, в том числе о паузе внутри записи.
+        let CaptureJournalItem::Event(event) = control.take_journal_item(true, || next_tick).unwrap() else {
+            panic!("ожидалось событие перед подтверждением журнала");
+        };
+        send_frame(&mut firmware, Frame::CaptureEvent(event));
+        for event in std::iter::from_fn(|| control.take_event()) {
+            send_frame(&mut firmware, Frame::CaptureEvent(event));
+        }
+        let config = control.config().unwrap();
+        sample_tx
+            .enqueue(config.sample(next_tick, AdcCount(19), 0))
+            .ok()
+            .unwrap();
+        let (epoch, packet) = packets.next_packet(|| sample_rx.dequeue(), &mut packed).unwrap();
+        send_frame(&mut firmware, Frame::CaptureJournalBefore(after_reset[1]));
+        send_frame(&mut firmware, Frame::CaptureData(epoch, packet));
+        wait_for_receiver(&shared, |sh| sh.total_samples == (OLD_COUNT + 5) as u64);
+        assert!(shared.lock().unwrap().recordings.is_empty());
+        let CaptureJournalItem::Boundary(tick) = control.take_journal_item(true, || next_tick + 1).unwrap()
+        else {
+            panic!("пустой журнал должен подтвердить границу");
+        };
+        send_frame(&mut firmware, Frame::CaptureJournalBefore(tick));
+        wait_for_receiver(&shared, |sh| sh.recordings.len() == 1);
         drop(firmware);
         assert!(session.join().unwrap().is_err()); // EOF после кадров.
     });
 
     let sh = shared.into_inner().unwrap();
     assert_eq!(sh.capture_status, Some(status));
+    let recording = through_parquet(&sh.recordings[0]);
+    assert_eq!((recording.sample_rate, recording.pga), (SampleRateHz(500), 1));
     assert_eq!(
-        sh.rec_buf.iter().map(|sample| sample.tick).collect::<Vec<_>>(),
-        (0..OLD_COUNT)
+        recording
+            .samples
+            .iter()
+            .map(|sample| sample.tick)
+            .collect::<Vec<_>>(),
+        (skipped_samples..OLD_COUNT)
             .map(old_tick)
             .chain(before_reset)
             .chain(after_reset)
             .collect::<Vec<_>>(),
     );
     assert_eq!(sh.kp_ticks, [old_marks.as_slice(), &[mark_during_pause]].concat());
+    assert_eq!(recording.kp_ticks, sh.kp_ticks);
+    let capture = recording.capture.unwrap();
+    assert!(!capture.ended_by_disconnect);
+    assert_eq!(capture.journal_coverage, Some(first_boundary..next_tick + 1));
     assert_eq!(
-        sh.capture_timeline.periods,
+        capture.periods,
         [
             ReceivedPeriod {
-                epoch:       CaptureEpoch(1),
+                epoch:       Some(CaptureEpoch(1)),
                 sample_rate: SampleRateHz(500),
                 pga:         1,
-                ticks:       old_tick(0)..=old_last,
+                ticks:       old_tick(skipped_samples)..=old_last,
             },
             ReceivedPeriod {
-                epoch:       CaptureEpoch(3),
+                epoch:       Some(CaptureEpoch(3)),
                 sample_rate: SampleRateHz(2000),
                 pga:         8,
                 ticks:       before_reset[0]..=before_reset[1],
             },
             ReceivedPeriod {
-                epoch:       CaptureEpoch(4),
+                epoch:       Some(CaptureEpoch(4)),
                 sample_rate: SampleRateHz(2000),
                 pga:         8,
                 ticks:       after_reset[0]..=after_reset[1],
@@ -226,9 +306,8 @@ fn timeline_keeps_periods_and_both_queue_losses_with_tcp_backlog() {
         })
     };
     assert_eq!(
-        sh.capture_timeline.events,
+        capture.events,
         [
-            pause(BASE, CapturePause::Startup),
             armed(BASE + 100, 1, 500, 1),
             loss(
                 CaptureLossKind::SampleQueue,
@@ -260,8 +339,101 @@ fn timeline_keeps_periods_and_both_queue_losses_with_tcp_backlog() {
             ),
             pause(change_tick + 27_000, CapturePause::Recovering(CaptureFault::Spi)),
             armed(change_tick + 30_000, 4, 2000, 8),
+            loss(
+                CaptureLossKind::KeyphasorQueue,
+                late_loss_ticks[0],
+                late_loss_ticks[1],
+                2
+            ),
         ]
     );
+}
+
+#[test]
+fn parquet_keeps_disconnected_tcp_sessions_separate() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let shared = Mutex::new(Shared::new());
+    let tick = 5_000_000;
+    let epoch = CaptureEpoch(1);
+    let gap = CaptureEvent::JournalGap(CaptureJournalGap {
+        first_tick:          tick - 1,
+        last_tick:           tick,
+        omitted_transitions: 1,
+        losses:              CaptureLosses {
+            sample_queue: 2,
+            ..CaptureLosses::default()
+        },
+    });
+    for pga in [1, 8] {
+        let mut firmware = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        firmware.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        shared.lock().unwrap().recording = true;
+
+        std::thread::scope(|scope| {
+            let session =
+                scope.spawn(|| receive_session(&mut stream, &shared, &egui::Context::default(), "test"));
+            read_subscription(&mut firmware);
+            send_frame(&mut firmware, Frame::CaptureJournalSubscribed);
+            if pga == 1 {
+                send_frame(
+                    &mut firmware,
+                    Frame::CaptureEvent(CaptureEvent::Transition {
+                        tick:  tick - 2,
+                        state: CaptureState::Paused(CapturePause::Startup),
+                    }),
+                );
+                send_frame(&mut firmware, Frame::CaptureEvent(gap));
+                send_frame(&mut firmware, Frame::Keyphasor(KpEvent { tick }));
+            }
+            send_frame(
+                &mut firmware,
+                Frame::CaptureData(
+                    epoch,
+                    PackedPacket {
+                        seq: PacketSeq(1),
+                        sample_rate: SampleRateHz(500),
+                        pga,
+                        base_tick: tick,
+                        samples: &[0, 0, pga, 0, 0, 0],
+                    },
+                ),
+            );
+            drop(firmware);
+            assert!(session.join().unwrap().is_err());
+        });
+    }
+
+    let sh = shared.into_inner().unwrap();
+    assert_eq!(sh.recordings.len(), 2);
+    assert_eq!(sh.live_buf.len(), 1);
+    assert!(sh.kp_ticks.is_empty());
+    for (index, pga) in [1, 8].into_iter().enumerate() {
+        let rec = through_parquet(&sh.recordings[index]);
+        assert_eq!(rec.pga, pga);
+        assert_eq!(rec.samples.len(), 1);
+        assert_eq!(rec.samples[0].tick, tick);
+        assert_eq!(rec.samples[0].ch0, AdcCount(i32::from(pga)));
+        let capture = rec.capture.unwrap();
+        assert!(capture.ended_by_disconnect);
+        assert_eq!(capture.journal_coverage, None);
+        assert_eq!(
+            capture.periods,
+            [ReceivedPeriod {
+                epoch: Some(epoch),
+                sample_rate: SampleRateHz(500),
+                pga,
+                ticks: tick..=tick,
+            }]
+        );
+        if index == 0 {
+            assert_eq!(capture.events, [gap]);
+            assert_eq!(rec.kp_ticks, [tick]);
+        } else {
+            assert!(capture.events.is_empty());
+            assert!(rec.kp_ticks.is_empty());
+        }
+    }
 }
 
 #[test]

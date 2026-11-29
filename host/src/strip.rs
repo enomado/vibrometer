@@ -1016,6 +1016,7 @@ mod tests {
             samples,
             sample_rate: SampleRateHz(2_000),
             pga: 1,
+            capture: None,
             kp_ticks: (0..20).map(|i| base + i * 160_000).collect(),
             filename: String::new(),
             selection: None,

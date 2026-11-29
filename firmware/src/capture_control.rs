@@ -24,6 +24,11 @@ const TICKS_PER_SECOND: u64 = 16_000_000;
 const MAX_AUTO_RESETS: u8 = 2;
 const JOURNAL_CAPACITY: usize = 64;
 
+pub(crate) enum CaptureJournalItem {
+    Event(CaptureEvent),
+    Boundary(u64),
+}
+
 #[derive(Default)]
 struct CaptureJournal {
     events:       Deque<CaptureEvent, JOURNAL_CAPACITY>,
@@ -167,6 +172,16 @@ impl CaptureControl {
 
     pub(crate) fn take_event(&mut self) -> Option<CaptureEvent> {
         self.journal.take_event()
+    }
+
+    pub(crate) fn take_journal_item(
+        &mut self,
+        boundary_due: bool,
+        now_tick: impl FnOnce() -> u64,
+    ) -> Option<CaptureJournalItem> {
+        self.take_event()
+            .map(CaptureJournalItem::Event)
+            .or_else(|| boundary_due.then(|| CaptureJournalItem::Boundary(now_tick())))
     }
 
     pub(crate) fn config(&self) -> Option<CaptureConfig> {

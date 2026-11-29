@@ -129,6 +129,13 @@ pub(crate) enum RecordMode {
     Revolutions,
 }
 
+struct PendingRecording {
+    samples:             Vec<Sample>,
+    kp_ticks:            Vec<u64>,
+    stopped_at:          Instant,
+    ended_by_disconnect: bool,
+}
+
 pub(crate) struct Shared {
     /// Кольцевой буфер последних сэмплов для live-осциллограммы.
     /// Хранит до LIVE_BUF_SIZE сэмплов. Каждый Sample несёт свой tick.
@@ -155,6 +162,7 @@ pub(crate) struct Shared {
     pub(crate) rec_kp_ticks:        Vec<u64>,
     /// Завершённые записи (Record → Stop)
     pub(crate) recordings:          Vec<Recording>,
+    pending_recordings:             VecDeque<PendingRecording>,
     /// Счётчик принятых сэмплов
     pub(crate) total_samples:       u64,
     /// Счётчик keyphasor-событий
@@ -198,6 +206,10 @@ pub(crate) const LIVE_BUF_SIZE: usize = 8192;
 
 /// Таймаут авто-остановки: если KP не приходил дольше этого — запись завершается.
 pub(crate) const AUTO_REC_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Старые прошивки могут посылать эпохи и журнал без подтверждения границы.
+/// Даём журналу время догнать данные, сохраняя фактическую границу покрытия.
+const JOURNAL_WAIT: Duration = Duration::from_secs(1);
 
 /// Минимальное число стабильных оборотов для триггера авто-записи.
 /// Три оборота = четыре KP-импульса с монотонным стабильным периодом.
@@ -278,6 +290,7 @@ impl Shared {
             rec_buf:             Vec::new(),
             rec_kp_ticks:        Vec::new(),
             recordings:          Vec::new(),
+            pending_recordings:  VecDeque::new(),
             total_samples:       0,
             keyphasor_count:     0,
             last_seq:            PacketSeq::ZERO,
@@ -342,7 +355,9 @@ impl Shared {
                     self.cmd_queue.push(cmd);
                 }
             }
-            Command::SubscribeCaptureStatus | Command::SubscribeCaptureTimeline => self.cmd_queue.push(cmd),
+            Command::SubscribeCaptureStatus
+            | Command::SubscribeCaptureTimeline
+            | Command::SubscribeCaptureJournalBoundaries => self.cmd_queue.push(cmd),
         }
     }
 
@@ -353,7 +368,10 @@ impl Shared {
                 self.pending_rate = Some(rate);
                 self.pending_rate_since = Some(Instant::now());
             }
-            Command::RetryCapture | Command::SubscribeCaptureStatus | Command::SubscribeCaptureTimeline => {}
+            Command::RetryCapture
+            | Command::SubscribeCaptureStatus
+            | Command::SubscribeCaptureTimeline
+            | Command::SubscribeCaptureJournalBoundaries => {}
         }
     }
 
@@ -418,6 +436,22 @@ impl Shared {
 }
 
 pub(crate) fn finish_recording(shared: &mut Shared) {
+    stop_recording(shared, false);
+    flush_ready_recordings(shared);
+}
+
+pub(crate) fn finish_disconnected_recording(shared: &mut Shared) {
+    if shared.recording {
+        stop_recording(shared, true);
+    }
+    flush_stopped_recordings(shared);
+}
+
+pub(crate) fn flush_stopped_recordings(shared: &mut Shared) {
+    flush_recordings(shared, true);
+}
+
+fn stop_recording(shared: &mut Shared, ended_by_disconnect: bool) {
     let is_plus = shared.auto_rec_plus;
 
     shared.recording = false;
@@ -436,20 +470,56 @@ pub(crate) fn finish_recording(shared: &mut Shared) {
         return;
     }
 
-    let mut rec = Recording {
+    shared.pending_recordings.push_back(PendingRecording {
         samples,
-        sample_rate: shared.sample_rate,
-        pga: shared.pga,
         kp_ticks,
-        filename: String::new(),
-        selection: None,
-    };
-    #[cfg(not(test))]
-    {
-        let path = save_recording(&rec);
-        rec.filename = path.file_name().unwrap().to_string_lossy().into_owned();
+        stopped_at: Instant::now(),
+        ended_by_disconnect,
+    });
+}
+
+pub(crate) fn flush_ready_recordings(shared: &mut Shared) {
+    flush_recordings(shared, !matches!(shared.status, ConnStatus::Connected(_)));
+}
+
+fn flush_recordings(shared: &mut Shared, force: bool) {
+    while let Some(pending) = shared.pending_recordings.front() {
+        let samples = &pending.samples;
+        let ticks = samples[0].tick..=samples.last().unwrap().tick;
+        if !force
+            && !shared.capture_timeline.journal_covers_end(*ticks.end())
+            && (shared.capture_timeline.journal_subscribed || pending.stopped_at.elapsed() < JOURNAL_WAIT)
+        {
+            break;
+        }
+
+        let pending = shared.pending_recordings.pop_front().unwrap();
+        let capture = shared
+            .capture_timeline
+            .recording_window(ticks, pending.ended_by_disconnect);
+        let first = capture
+            .periods
+            .first()
+            .expect("для принятых сэмплов сохранены настройки пакета");
+        let rec = Recording {
+            samples: pending.samples,
+            sample_rate: first.sample_rate,
+            pga: first.pga,
+            capture: Some(capture),
+            kp_ticks: pending.kp_ticks,
+            filename: String::new(),
+            selection: None,
+        };
+        #[cfg(not(test))]
+        let rec = {
+            let path = save_recording(&rec);
+            Recording {
+                filename: path.file_name().unwrap().to_string_lossy().into_owned(),
+                ..rec
+            }
+        };
+        shared.recordings.push(rec);
     }
-    shared.recordings.push(rec);
 }
 
 pub(crate) fn process_recording_sample(shared: &mut Shared, sample: Sample) {
@@ -553,6 +623,7 @@ mod tests {
                     .collect(),
                 sample_rate,
                 pga,
+                capture: None,
                 kp_ticks: (0..=revs)
                     .map(|r| base + (offset + r * samples_per_rev) * step + step / 2)
                     .collect(),
@@ -564,6 +635,7 @@ mod tests {
             };
             write_parquet(&path, &rec);
             let loaded = load_recording(&path, None);
+            assert!(loaded.capture.is_none());
             assert_eq!(loaded.filename, rec.filename);
             assert_eq!(loaded.sample_rate, rec.sample_rate);
             assert_eq!(loaded.pga, rec.pga);

@@ -13,7 +13,6 @@ use esp_hal::ram;
 use esp_hal::timer::systimer::SystemTimer;
 use heapless::spsc::Producer;
 use vibro_protocol::{
-    CaptureEvent,
     CaptureStatus,
     Command,
     KpEvent,
@@ -26,6 +25,7 @@ use crate::ads1256::{
 };
 use crate::capture_control::{
     CaptureControl,
+    CaptureJournalItem,
     CaptureWork,
 };
 use crate::capture_stream::CapturedSample;
@@ -188,8 +188,14 @@ pub(crate) fn capture_status() -> Option<CaptureStatus> {
     })
 }
 
-pub(crate) fn take_capture_event() -> Option<CaptureEvent> {
-    critical_section::with(|cs| ISR_STATE.borrow(cs).borrow_mut().as_mut()?.control.take_event())
+pub(crate) fn take_capture_journal_item(boundary_due: bool) -> Option<CaptureJournalItem> {
+    critical_section::with(|cs| {
+        let mut guard = ISR_STATE.borrow(cs).borrow_mut();
+        let st = guard.as_mut()?;
+        // Проверяем пустоту и читаем часы под тем же замком, под которым
+        // ставятся тики событий. Следующее событие получит тик >= границы.
+        st.control.take_journal_item(boundary_due, now_tick)
+    })
 }
 
 pub(crate) fn take_isr_stats() -> (u32, u32, CaptureStatus) {
