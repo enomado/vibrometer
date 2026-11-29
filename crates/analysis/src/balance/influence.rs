@@ -98,7 +98,8 @@ impl TrialWeight {
     }
 }
 
-fn sum_weights(weights: impl IntoIterator<Item = TrialWeight>) -> Complex64 {
+/// Векторная сумма грузов на одной плоскости в граммах.
+pub fn sum_weights(weights: impl IntoIterator<Item = TrialWeight>) -> Complex64 {
     weights.into_iter().map(TrialWeight::to_complex).sum()
 }
 

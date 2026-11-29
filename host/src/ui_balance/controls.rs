@@ -261,11 +261,17 @@ fn residual_text(amplitude: f64, ratio: Option<f64>) -> String {
     format!("{amplitude:.2} LSB при PGA 1{ratio}")
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ResidualPrediction {
+    pub vector: VibroVector,
+    pub spread: Option<f64>,
+}
+
 pub(super) fn show_residual_comparison(
     ui: &mut egui::Ui,
     support: Option<usize>,
     measured: VibroVector,
-    expected: Option<VibroVector>,
+    expected: Option<ResidualPrediction>,
     initial_amplitude: f64,
 ) {
     let text = |amplitude| {
@@ -283,10 +289,31 @@ pub(super) fn show_residual_comparison(
     let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
     ui.label(format!("Остаток · {support}{}", vector_text(measured)));
     if let Some(expected) = expected {
-        ui.label(format!("Ожидаемый 1× · {support}{}", vector_text(expected)));
-        let difference = (measured - expected).amplitude;
-        ui.label(format!("Расхождение 1× · {support}{}", text(difference)))
-            .on_hover_text("Модуль разности измеренного и ожидаемого векторов 1×.");
+        ui.label(format!(
+            "Ожидаемый 1× · {support}{}",
+            vector_text(expected.vector)
+        ));
+        let difference = (measured - expected.vector).amplitude;
+        let comparison = format!("Расхождение 1× · {support}{}", text(difference));
+        if let Some(spread) = expected.spread {
+            let exceeds = difference > spread;
+            let verdict = if exceeds {
+                "выше разброса"
+            } else {
+                "в пределах разброса"
+            };
+            let mut comparison = egui::RichText::new(format!(
+                "{comparison} · разброс по оборотам {spread:.2} LSB при PGA 1 · {verdict}"
+            ));
+            if exceeds {
+                comparison = comparison.color(ui.visuals().warn_fg_color);
+            }
+            ui.label(comparison)
+                .on_hover_text("Модуль разности векторов 1× и оценка её разброса по IQ отдельных оборотов.");
+        } else {
+            ui.label(comparison)
+                .on_hover_text("Модуль разности измеренного и ожидаемого векторов 1×.");
+        }
     }
 }
 

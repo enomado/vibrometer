@@ -19,8 +19,10 @@ use vibro_analysis::balance::influence::{
     InfluenceCoefficient,
     TrialWeight,
 };
-use vibro_analysis::math::complex::VibroVector;
-use vibro_receiver::balancing::uncertainty::CorrectionUncertainty;
+use vibro_receiver::balancing::uncertainty::{
+    CorrectionUncertainty,
+    control_residual_spread,
+};
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
     OnePlaneBalance,
@@ -51,6 +53,7 @@ use self::controls::{
     Installed,
     InstalledFields,
     PREDICTION_HINT,
+    ResidualPrediction,
     SavedHistory,
     check_distinct,
     installed_weights,
@@ -308,7 +311,7 @@ struct Session {
 
 struct ControlResult {
     run:         RunMeasurement,
-    expected:    Option<VibroVector>,
+    expected:    Option<ResidualPrediction>,
     trim:        Correction,
     uncertainty: CorrectionUncertainty,
 }
@@ -845,11 +848,19 @@ impl Report {
             .balance
             .trim(&self.initial, &self.with_trial, &run, self.trial)?;
         let expected = installed
-            .map(|[loads]| {
-                self.balance
+            .map(|[loads]| -> anyhow::Result<_> {
+                let installed = installed_weights(loads)?;
+                let vector = self
+                    .balance
                     .influence
-                    .predict_residual(self.initial.vector, installed_weights(loads)?)
-                    .context("Прогноз контрольного пуска")
+                    .predict_residual(self.initial.vector, installed.iter().copied())
+                    .context("Прогноз контрольного пуска")?;
+                let spread =
+                    control_residual_spread(&self.initial, &self.with_trial, &run, self.trial, &installed);
+                Ok(ResidualPrediction {
+                    vector,
+                    spread: Some(spread),
+                })
             })
             .transpose()?;
         Ok(ControlResult {
@@ -1523,15 +1534,27 @@ mod tests {
             lag_deg: 65.0,
             ..rig
         };
-        for (rig, name, masses) in [
-            (rig, "010.parquet", vec![unbalance]),
-            (rig, "011.parquet", vec![unbalance, trial]),
-            (rig, "012.parquet", vec![unbalance, installed]),
-            (second_rig, "014.parquet", vec![unbalance]),
-            (second_rig, "015.parquet", vec![unbalance, trial]),
-            (rig, "016.parquet", vec![unbalance, installed, partial]),
+        let control_bias = Mass {
+            grams: 0.08,
+            ..unbalance
+        };
+        for (rig, name, masses, iq_amplitude) in [
+            (rig, "010.parquet", vec![unbalance], 12.0),
+            (rig, "011.parquet", vec![unbalance, trial], 8.0),
+            (rig, "012.parquet", vec![unbalance, installed], 0.0),
+            (second_rig, "014.parquet", vec![unbalance], 0.0),
+            (second_rig, "015.parquet", vec![unbalance, trial], 0.0),
+            (rig, "016.parquet", vec![unbalance, installed, partial], 0.0),
+            (rig, "017.parquet", vec![unbalance, installed, control_bias], 20.0),
         ] {
-            let mut recording = rig.recording(&masses, 8, name);
+            let mut recording = super::rig::recording(8, name, 5, |psi| {
+                // Три последовательных оборота дают отклонения −A, 0 и +A
+                // вдоль начального вектора при неизменных оборотах ротора.
+                let rev = psi.div_euclid(TAU) as i64;
+                let delta = (rev.rem_euclid(3) - 1) as f64 * iq_amplitude;
+                let direction = rig.displacement(&[unbalance], psi) / (rig.gain * unbalance.grams);
+                [rig.displacement(&masses, psi) + delta * direction, 0.0]
+            });
             recording.selection = Some(window.clone());
             let path = dir.join(name);
             write_parquet(&path, &recording);
@@ -1561,7 +1584,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .vector;
-        ui.view_run(1, Some(window));
+        ui.view_run(1, Some(window.clone()));
         ui.click("Назначить", 1);
         ui.click("Рассчитать", 0);
         assert!(matches!(&ui.app.balance.status, Some(Err(error)) if error.contains("Введите массу")));
@@ -1578,6 +1601,38 @@ mod tests {
         // Выделение пересекает два оборота по краям, в расчёте остаются девять полных.
         assert_eq!(report.initial.revolutions, 9);
         assert_eq!(report.initial.vector, selected);
+        let initial_spread = report.initial.iq_std;
+        let trial_spread = report.with_trial.iq_std;
+        // Девять полных оборотов дают выборочное СКО A·√(6/8).
+        let sample_factor = (6.0_f64 / 8.0).sqrt();
+        assert!(
+            (initial_spread - 12.0 * sample_factor).abs() < 0.6,
+            "{initial_spread}"
+        );
+        assert!((trial_spread - 8.0 * sample_factor).abs() < 0.6, "{trial_spread}");
+        let spread_from_geometry = |grams: f64, angle_deg: f64, control_spread: f64| {
+            let ratio = grams / trial.grams;
+            let angle = (angle_deg - trial.angle_deg).to_radians();
+            let initial_factor = (1.0 + ratio * ratio - 2.0 * ratio * angle.cos()).sqrt();
+            initial_factor * initial_spread + ratio * trial_spread + control_spread
+        };
+        let assert_spreads = |output: &egui::FullOutput, expected: &[(f64, &str)]| {
+            let comparisons = text_shapes(output)
+                .filter_map(|shape| shape.galley.job.text.split_once(" · разброс по оборотам "))
+                .map(|(_, spread)| spread.split_once(" LSB при PGA 1 · ").unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(comparisons.len(), expected.len(), "{comparisons:?}");
+            for ((spread, status), &(expected_spread, expected_status)) in
+                comparisons.into_iter().zip(expected)
+            {
+                let spread: f64 = spread.parse().unwrap();
+                assert!(
+                    (spread - expected_spread).abs() < 0.01,
+                    "{spread} ≠ {expected_spread}"
+                );
+                assert_eq!(status, expected_status);
+            }
+        };
         let output = ui.frame(Vec::new());
         assert!(text_shapes(&output).any(|s| s.galley.job.text.contains("Оценка погрешности по оборотам")));
         let first = "Ротор А";
@@ -1705,12 +1760,15 @@ mod tests {
         assert_shown_amplitudes(&output, "Расхождение 1× · ", &[525.0]);
 
         ui.open_session(first);
+        ui.view_run(6, Some(window));
+        ui.click("Назначить", 2);
         ui.fill("Масса", "3,5");
         ui.fill("Угол", "20");
         ui.click("Рассчитать", 0);
         let output = ui.frame(Vec::new());
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0]);
-        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[0.0]);
+        let bias = rig.gain * control_bias.grams;
+        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[bias]);
         let predicted = text_shapes(&output)
             .find(|shape| shape.galley.job.text.starts_with("Ожидаемый 1× · "))
             .unwrap();
@@ -1720,7 +1778,7 @@ mod tests {
             "{}",
             predicted.galley.job.text
         );
-        let measured = ui
+        let run = ui
             .app
             .balance
             .report
@@ -1729,16 +1787,23 @@ mod tests {
             .control
             .as_ref()
             .unwrap()
-            .run
-            .vector;
+            .run;
+        let control_spread = run.iq_std;
+        assert!(
+            (control_spread - 20.0 * sample_factor).abs() < 0.6,
+            "{control_spread}"
+        );
+        let right_spread = spread_from_geometry(3.5, 20.0, control_spread);
+        assert_spreads(&output, &[(right_spread, "в пределах разброса")]);
 
         ui.fill("20", "50");
         let output = ui.frame(Vec::new());
         assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
+        assert_spreads(&output, &[]);
         ui.click("Рассчитать", 0);
         let output = ui.frame(Vec::new());
         let control = ui.app.balance.report.as_ref().unwrap().control.as_ref().unwrap();
-        assert_eq!(control.run.vector, measured);
+        assert_eq!(control.run.vector, run.vector);
         // Модель датчика даёт компоненты вектора при поворотах на 0° и 90°.
         let wrong_load = Mass {
             angle_deg: 50.0,
@@ -1746,11 +1811,15 @@ mod tests {
         };
         let reference = |psi| rig.displacement(&[unbalance, wrong_load], psi);
         let expected = reference(0.0).hypot(reference(TAU / 4.0));
-        // Расстояние — хорда между двумя откликами одного и того же груза.
-        let difference = 2.0 * rig.gain * installed.grams * 15_f64.to_radians().sin();
-        assert_shown_amplitudes(&output, "Остаток · ", &[75.0]);
+        let error = |psi| reference(psi) - rig.displacement(&[unbalance, installed, control_bias], psi);
+        let difference = error(0.0).hypot(error(TAU / 4.0));
+        assert_shown_amplitudes(&output, "Остаток · ", &[75.0 + bias]);
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[expected]);
         assert_shown_amplitudes(&output, "Расхождение 1× · ", &[difference]);
+        assert_spreads(
+            &output,
+            &[(spread_from_geometry(3.5, 50.0, control_spread), "выше разброса")],
+        );
 
         ui.fill("50", "20");
         ui.click("Добавить контрольный пуск", 0);
@@ -1770,7 +1839,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let entries = json["history"]["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["runs"]["filename"], "012.parquet");
+        assert_eq!(entries[0]["runs"]["filename"], "017.parquet");
         assert_eq!(entries[1]["runs"]["filename"], "016.parquet");
         assert_eq!(
             entries[1]["runs"]["window"],
@@ -1781,16 +1850,23 @@ mod tests {
         ui.click("Балансировка", 0);
         ui.open_session(first);
         let output = ui.scroll_down("Рассчитать");
-        assert_shown_amplitudes(&output, "Остаток · ", &[75.0, 30.0]);
+        assert_shown_amplitudes(&output, "Остаток · ", &[75.0 + bias, 30.0]);
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0, 30.0]);
-        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[0.0, 0.0]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[bias, 0.0]);
+        assert_spreads(
+            &output,
+            &[
+                (right_spread, "в пределах разброса"),
+                (spread_from_geometry(3.8, 20.0, 0.0), "в пределах разброса"),
+            ],
+        );
         let installed = text_shapes(&output)
             .filter_map(|text| text.galley.job.text.strip_prefix("Установлено · "))
             .collect::<Vec<_>>();
         assert_eq!(installed, ["3.50 г @ 20.0°", "3.50 г @ 20.0° + 0.30 г @ 20.0°"]);
         assert_rendered_weight(&output, "Докоррекция", 0.2, 20.0);
         ui.click("Контрольный пуск 1", 0);
-        assert_rendered_weight(&ui.frame(Vec::new()), "Докоррекция", 0.5, 20.0);
+        assert_rendered_weight(&ui.frame(Vec::new()), "Докоррекция", 0.58, 20.0);
 
         fs::remove_file(dir.join("012.parquet")).unwrap();
         ui.open_legacy(LEGACY_ONE_PLANE);

@@ -3,6 +3,7 @@ use std::fmt;
 use vibro_analysis::balance::influence::{
     Correction,
     TrialWeight,
+    sum_weights,
 };
 use vibro_analysis::math::complex::VibroVector;
 use vibro_types::{
@@ -28,6 +29,22 @@ impl fmt::Display for CorrectionUncertainty {
             None => write!(f, "угол неопределён"),
         }
     }
+}
+
+/// Радиус разброса разности «измерение − прогноз» в LSB при PGA 1.
+pub fn control_residual_spread(
+    initial: &RunMeasurement,
+    with_trial: &RunMeasurement,
+    control: &RunMeasurement,
+    trial: TrialWeight,
+    installed: &[TrialWeight],
+) -> f64 {
+    // При r = ΣW/T прогноз равен (1 − r)·V₀ + r·V₁. Сначала объединяем
+    // оба вклада V₀, затем складываем радиусы по пускам, как для груза.
+    let installed = sum_weights(installed.iter().copied());
+    let ratio =
+        (installed / trial.mass_g.as_f64()) * VibroVector::new(1.0, -trial.angle_rad.as_f64()).to_complex();
+    (1.0 - ratio).norm() * initial.iq_std + ratio.norm() * with_trial.iq_std + control.iq_std
 }
 
 pub(super) fn propagate<const N: usize>(

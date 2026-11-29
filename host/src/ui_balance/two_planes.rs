@@ -28,6 +28,7 @@ use super::controls::{
     Installed,
     InstalledFields,
     PREDICTION_HINT,
+    ResidualPrediction,
     SavedHistory,
     check_distinct,
     installed_weights,
@@ -619,6 +620,7 @@ impl ControlResult {
             .zip(expected)
             .enumerate()
         {
+            let expected = expected.map(|vector| ResidualPrediction { vector, spread: None });
             show_residual_comparison(ui, Some(i + 1), run.vector, expected, initial.vector.amplitude);
         }
         if self.expected.is_none() {
