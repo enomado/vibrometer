@@ -14,6 +14,7 @@ use vibro_analysis::balance::influence::{
     InfluenceMatrix,
     TrialWeight,
 };
+use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::{
     TwoPlaneBalance,
     TwoPlaneControl,
@@ -26,10 +27,12 @@ use super::controls::{
     History,
     Installed,
     InstalledFields,
+    PREDICTION_HINT,
     SavedHistory,
     check_distinct,
+    installed_weights,
     new_session,
-    residual_text,
+    show_residual_comparison,
 };
 use super::sessions::{
     Action,
@@ -200,6 +203,12 @@ struct Report {
     balance:      TwoPlaneBalance,
     measurements: TwoPlaneMeasurements,
     weights:      [TrialWeight; 2],
+    control:      Option<ControlResult>,
+}
+
+struct ControlResult {
+    measured: TwoPlaneControl,
+    expected: Option<[VibroVector; 2]>,
 }
 
 impl Setup {
@@ -215,6 +224,7 @@ impl Setup {
         dir: &Path,
         shared: &Mutex<Shared>,
         saved: Option<InfluenceMatrix>,
+        installed: Option<&Installed<2>>,
     ) -> anyhow::Result<Report> {
         let [load1, load2] = self.trials;
         let weights = [
@@ -240,14 +250,15 @@ impl Setup {
             balance,
             measurements,
             weights,
+            control: None,
         };
         let source = RunSource { dir, shared };
-        report.balance.control = self
+        report.control = self
             .control
             .as_ref()
             .map(|run| {
                 report
-                    .measure_control(run, self.acquisition, &source)
+                    .measure_control(run, self.acquisition, &source, installed)
                     .context("Контрольный пуск")
             })
             .transpose()?;
@@ -261,7 +272,7 @@ pub(super) struct Panel {
     calibration:       [RunSlots; 3],
     control:           RunSlots,
     installed:         InstalledFields<2>,
-    history:           History<RunRefs, Installed<2>, TwoPlaneControl>,
+    history:           History<RunRefs, Installed<2>, ControlResult>,
     masses:            [String; 2],
     angles:            [String; 2],
     influence:         Option<InfluenceMatrix>,
@@ -289,7 +300,12 @@ impl Panel {
         })
     }
 
-    fn calculate(&mut self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<()> {
+    fn calculate(
+        &mut self,
+        dir: &Path,
+        shared: &Mutex<Shared>,
+        installed: Option<&Installed<2>>,
+    ) -> anyhow::Result<()> {
         let mut setup = self.setup()?;
         setup.control = self.control.control(self.acquisition)?;
         check_distinct(
@@ -297,7 +313,7 @@ impl Panel {
                 .references()
                 .chain(self.history.runs().flat_map(RunRefs::refs)),
         )?;
-        let report = setup.evaluate(dir, shared, self.influence)?;
+        let report = setup.evaluate(dir, shared, self.influence, installed)?;
         self.influence = Some(report.balance.influence);
         self.report = Some(report);
         Ok(())
@@ -306,8 +322,8 @@ impl Panel {
     fn add_control(&mut self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<()> {
         let installed = self.installed.parse()?;
         let runs = self.control.run("Контрольный пуск", self.acquisition)?;
-        self.calculate(dir, shared)?;
-        let result = self.report.as_mut().unwrap().balance.control.take().unwrap();
+        self.calculate(dir, shared, Some(&installed))?;
+        let result = self.report.as_mut().unwrap().control.take().unwrap();
         self.history.push(runs, installed, result);
         self.control = RunSlots::default();
         self.installed = InstalledFields::default();
@@ -317,7 +333,7 @@ impl Panel {
     fn save(&self, dir: &Path, name: &SessionName) -> anyhow::Result<()> {
         let report = self.report.as_ref().context("Сначала рассчитайте коррекцию")?;
         let mut setup = self.setup()?;
-        if self.history.is_empty() && report.balance.control.is_some() {
+        if self.history.is_empty() && report.control.is_some() {
             setup.control = self.control.control(self.acquisition)?;
         }
         for run in setup
@@ -352,15 +368,15 @@ impl Panel {
         let report = (!history.is_empty())
             .then(|| {
                 check_distinct(runs())?;
-                setup.evaluate(dir, shared, Some(influence))
+                setup.evaluate(dir, shared, Some(influence), None)
             })
             .transpose()?;
         let source = RunSource { dir, shared };
-        let history = History::restore(history, |runs, _installed| {
+        let history = History::restore(history, |runs, installed| {
             report
                 .as_ref()
                 .expect("для истории рассчитана калибровка")
-                .measure_control(runs, setup.acquisition, &source)
+                .measure_control(runs, setup.acquisition, &source, Some(installed))
         })?;
         self.acquisition = setup.acquisition;
         self.calibration = setup.calibration.map(RunSlots::from);
@@ -441,7 +457,7 @@ impl Panel {
         {
             self.installed = InstalledFields::default();
             if let Some(report) = &mut self.report {
-                report.balance.control = None;
+                report.control = None;
             }
             self.status = None;
         }
@@ -456,7 +472,11 @@ impl Panel {
         let action = ui
             .horizontal_wrapped(|ui| {
                 if ui.button("Рассчитать").clicked() {
-                    self.status = self.calculate(dir, shared).err().map(|e| Err(format!("{e:#}")));
+                    let installed = self.installed.parse().ok();
+                    self.status = self
+                        .calculate(dir, shared, installed.as_ref())
+                        .err()
+                        .map(|e| Err(format!("{e:#}")));
                 }
                 self.sessions.ui(ui, dir, Mode::TwoPlanes, self.report.is_some())
             })
@@ -474,8 +494,16 @@ impl Panel {
         }
         let control_ready = self.control.first.assigned.is_some()
             && (self.acquisition == Acquisition::Together || self.control.second.assigned.is_some());
-        if control_ready && self.installed.ui(ui).clicked() {
-            self.status = self.add_control(dir, shared).err().map(|e| Err(format!("{e:#}")));
+        if control_ready {
+            let action = self.installed.ui(ui);
+            if action.changed()
+                && let Some(control) = self.report.as_mut().and_then(|report| report.control.as_mut())
+            {
+                control.expected = None;
+            }
+            if action.clicked() {
+                self.status = self.add_control(dir, shared).err().map(|e| Err(format!("{e:#}")));
+            }
         }
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
@@ -500,14 +528,14 @@ impl Panel {
                             });
                         }
                     }
-                    show_residuals(ui, control);
-                    for (support, run) in control.runs.iter().enumerate() {
+                    control.show_residuals(ui, report.measurements.initial);
+                    for (support, run) in control.measured.runs.iter().enumerate() {
                         let label = format!("Опора {}", support + 1);
                         show_iq_warning(ui, &label, run);
                         show_rpm_warning(ui, &label, initial_rpm, run.rpm);
                     }
                 },
-                show_trim,
+                |ui, control| control.show_trim(ui),
             );
         }
     }
@@ -519,11 +547,22 @@ impl Report {
         runs: &RunRefs,
         acquisition: Acquisition,
         source: &RunSource<'_>,
-    ) -> anyhow::Result<TwoPlaneControl> {
+        installed: Option<&Installed<2>>,
+    ) -> anyhow::Result<ControlResult> {
         let control = runs.measure(acquisition, source.dir, source.shared)?;
-        Ok(self
-            .measurements
-            .trim(control, self.weights, self.balance.influence)?)
+        let influence = self.balance.influence;
+        let measured = self.measurements.trim(control, self.weights, influence)?;
+        let expected = installed
+            .map(|[first, second]| {
+                influence
+                    .predict_residual(
+                        self.measurements.initial.map(|run| run.vector),
+                        [installed_weights(first)?, installed_weights(second)?],
+                    )
+                    .context("Прогноз контрольного пуска")
+            })
+            .transpose()?;
+        Ok(ControlResult { measured, expected })
     }
 
     fn show(&self, ui: &mut egui::Ui) {
@@ -544,10 +583,10 @@ impl Report {
             ui.label(self.balance.uncertainty[i].to_string());
         }
         ui.small("Снимите пробный груз перед установкой коррекции.");
-        if let Some(control) = &self.balance.control {
+        if let Some(control) = &self.control {
             ui.strong("Черновик контрольного пуска");
-            show_residuals(ui, control);
-            show_trim(ui, control);
+            control.show_residuals(ui, self.measurements.initial);
+            control.show_trim(ui);
         }
         egui::Grid::new("balance_two_plane_vectors").show(ui, |ui| {
             ui.label("");
@@ -569,17 +608,29 @@ impl Report {
     }
 }
 
-fn show_residuals(ui: &mut egui::Ui, control: &TwoPlaneControl) {
-    for (i, (run, ratio)) in control.runs.iter().zip(control.residual_ratios).enumerate() {
-        let value = residual_text(run.vector.amplitude, ratio);
-        ui.label(format!("Остаток · опора {} · {value}", i + 1));
+impl ControlResult {
+    fn show_residuals(&self, ui: &mut egui::Ui, initial: [RunMeasurement; 2]) {
+        let expected = self.expected.map_or([None; 2], |vectors| vectors.map(Some));
+        for (i, ((run, initial), expected)) in self
+            .measured
+            .runs
+            .into_iter()
+            .zip(initial)
+            .zip(expected)
+            .enumerate()
+        {
+            show_residual_comparison(ui, Some(i + 1), run.vector, expected, initial.vector.amplitude);
+        }
+        if self.expected.is_none() {
+            ui.small(PREDICTION_HINT);
+        }
     }
-}
 
-fn show_trim(ui: &mut egui::Ui, control: &TwoPlaneControl) {
-    for (i, trim) in control.trim.into_iter().enumerate() {
-        ui.strong(format!("Докоррекция в плоскости {} · {trim}°", i + 1));
-        ui.label(control.uncertainty[i].to_string());
+    fn show_trim(&self, ui: &mut egui::Ui) {
+        for (i, trim) in self.measured.trim.into_iter().enumerate() {
+            ui.strong(format!("Докоррекция в плоскости {} · {trim}°", i + 1));
+            ui.label(self.measured.uncertainty[i].to_string());
+        }
+        ui.small("Добавьте эти грузы к уже установленным грузам выбранного пуска.");
     }
-    ui.small("Добавьте эти грузы к уже установленным грузам выбранного пуска.");
 }

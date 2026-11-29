@@ -50,8 +50,10 @@ use self::controls::{
     History,
     Installed,
     InstalledFields,
+    PREDICTION_HINT,
     SavedHistory,
     check_distinct,
+    installed_weights,
     new_session,
     show_residual_comparison,
 };
@@ -844,13 +846,9 @@ impl Report {
             .trim(&self.initial, &self.with_trial, &run, self.trial)?;
         let expected = installed
             .map(|[loads]| {
-                let weights = loads
-                    .iter()
-                    .map(|load| load.weight())
-                    .collect::<anyhow::Result<Vec<_>>>()?;
                 self.balance
                     .influence
-                    .predict_residual(self.initial.vector, weights)
+                    .predict_residual(self.initial.vector, installed_weights(loads)?)
                     .context("Прогноз контрольного пуска")
             })
             .transpose()?;
@@ -887,7 +885,10 @@ impl Report {
 
 impl ControlResult {
     fn show_residual(&self, ui: &mut egui::Ui, initial_amplitude: f64) {
-        show_residual_comparison(ui, self.run.vector, self.expected, initial_amplitude);
+        show_residual_comparison(ui, None, self.run.vector, self.expected, initial_amplitude);
+        if self.expected.is_none() {
+            ui.small(PREDICTION_HINT);
+        }
     }
 
     fn show_trim(&self, ui: &mut egui::Ui) {
@@ -1882,6 +1883,43 @@ mod tests {
         assert!(text_shapes(&output).any(|shape| shape.galley.job.text.starts_with("Остаток")));
         assert_rendered_weight(&output, "Докоррекция в плоскости 1", 0.5, 20.0);
         assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.5, 135.0);
+
+        for (mass, angle) in [("3,5", "20"), ("2", "135")] {
+            ui.fill("Масса", mass);
+            ui.fill("Угол", angle);
+        }
+        ui.click("Рассчитать", 0);
+        let output = ui.scroll_down("Рассчитать");
+        // Фазы следуют из геометрии стенда с добавлением сдвига метки на 9°.
+        for (support, amplitude, phase) in [(1, 45.0, "-76.0°"), (2, 80.92, "-149.8°")] {
+            let prefix = format!("Ожидаемый 1× · опора {support} · ");
+            assert_shown_amplitudes(&output, &prefix, &[amplitude]);
+            let predicted = text_shapes(&output)
+                .find(|shape| shape.galley.job.text.starts_with(&prefix))
+                .unwrap();
+            assert!(
+                predicted.galley.job.text.ends_with(phase),
+                "{}",
+                predicted.galley.job.text
+            );
+            assert_shown_amplitudes(&output, &format!("Расхождение 1× · опора {support} · "), &[0.0]);
+        }
+
+        ui.fill("2", "3");
+        let output = ui.frame(Vec::new());
+        assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
+        ui.click("Рассчитать", 0);
+        let output = ui.scroll_down("Рассчитать");
+        assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0]);
+        assert_shown_amplitudes(&output, "Остаток · опора 2 · ", &[80.92]);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 1 · ", &[113.30]);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 2 · ", &[58.43]);
+        // Лишний грамм во второй плоскости даёт расхождение по второму столбцу матрицы.
+        assert_shown_amplitudes(&output, "Расхождение 1× · опора 1 · ", &[85.0]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · опора 2 · ", &[130.0]);
+        assert_rendered_weight(&output, "Докоррекция в плоскости 1", 0.5, 20.0);
+        assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.5, 135.0);
+
         ui.click("Обновить сеанс", 0);
         session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let mut matrix: [[[f64; 2]; 2]; 2] = serde_json::from_value(session["influence"].clone()).unwrap();
@@ -1891,8 +1929,15 @@ mod tests {
         session["influence"] = serde_json::to_value(matrix).unwrap();
         fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
         ui.open_legacy(LEGACY_TWO_PLANES);
+        for (mass, angle) in [("3,5", "20"), ("2", "135")] {
+            ui.fill("Масса", mass);
+            ui.fill("Угол", angle);
+        }
         ui.click("Рассчитать", 0);
         let output = ui.scroll_down("Рассчитать");
+        // Удвоенная сохранённая матрица даёт отклик как от грузов 7 г и 4 г.
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 1 · ", &[348.49]);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 2 · ", &[305.71]);
         assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.25, 135.0);
     }
 
@@ -1977,6 +2022,10 @@ mod tests {
         // Амплитуды из геометрии стенда для оставшихся 0,5/0,5 г и 0,2/0,1 г.
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0, 23.23]);
         assert_shown_amplitudes(&output, "Остаток · опора 2 · ", &[80.92, 20.38]);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 1 · ", &[45.0, 23.23]);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 2 · ", &[80.92, 20.38]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · опора 1 · ", &[0.0, 0.0]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · опора 2 · ", &[0.0, 0.0]);
         for (plane, expected) in [
             (1, ["3.50 г @ 20.0°", "3.80 г @ 20.0°"]),
             (2, ["2.00 г @ 135.0°", "2.40 г @ 135.0°"]),

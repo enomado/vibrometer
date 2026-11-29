@@ -7,6 +7,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use vibro_analysis::balance::influence::TrialWeight;
 use vibro_analysis::math::complex::VibroVector;
 
 use super::{
@@ -51,6 +52,12 @@ impl<R, L> SavedHistory<R, L> {
 }
 
 pub(super) type Installed<const N: usize> = [Vec<Load>; N];
+
+pub(super) fn installed_weights(loads: &[Load]) -> anyhow::Result<Vec<TrialWeight>> {
+    loads.iter().map(|load| load.weight()).collect()
+}
+
+pub(super) const PREDICTION_HINT: &str = "Для прогноза укажите установленные грузы и нажмите «Рассчитать».";
 
 pub(super) struct History<R, L, T> {
     entries:  Vec<(Entry<R, L>, T)>,
@@ -247,7 +254,7 @@ pub(super) fn check_distinct<'a>(runs: impl IntoIterator<Item = &'a RunRef>) -> 
     Ok(())
 }
 
-pub(super) fn residual_text(amplitude: f64, ratio: Option<f64>) -> String {
+fn residual_text(amplitude: f64, ratio: Option<f64>) -> String {
     let ratio = ratio.map_or_else(String::new, |ratio| {
         format!(" ({:.2} % начальной)", ratio * 100.0)
     });
@@ -256,6 +263,7 @@ pub(super) fn residual_text(amplitude: f64, ratio: Option<f64>) -> String {
 
 pub(super) fn show_residual_comparison(
     ui: &mut egui::Ui,
+    support: Option<usize>,
     measured: VibroVector,
     expected: Option<VibroVector>,
     initial_amplitude: f64,
@@ -272,14 +280,13 @@ pub(super) fn show_residual_comparison(
             value
         }
     };
-    ui.label(format!("Остаток · {}", vector_text(measured)));
+    let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
+    ui.label(format!("Остаток · {support}{}", vector_text(measured)));
     if let Some(expected) = expected {
-        ui.label(format!("Ожидаемый 1× · {}", vector_text(expected)));
+        ui.label(format!("Ожидаемый 1× · {support}{}", vector_text(expected)));
         let difference = (measured - expected).amplitude;
-        ui.label(format!("Расхождение 1× · {}", text(difference)))
+        ui.label(format!("Расхождение 1× · {support}{}", text(difference)))
             .on_hover_text("Модуль разности измеренного и ожидаемого векторов 1×.");
-    } else {
-        ui.small("Для прогноза укажите установленные грузы и нажмите «Рассчитать».");
     }
 }
 

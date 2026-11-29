@@ -98,6 +98,10 @@ impl TrialWeight {
     }
 }
 
+fn sum_weights(weights: impl IntoIterator<Item = TrialWeight>) -> Complex64 {
+    weights.into_iter().map(TrialWeight::to_complex).sum()
+}
+
 /// Результат балансировки: корректирующий груз.
 #[derive(Debug, Clone, Copy)]
 pub struct Correction {
@@ -179,7 +183,7 @@ impl InfluenceCoefficient {
         initial: VibroVector,
         installed: impl IntoIterator<Item = TrialWeight>,
     ) -> Result<VibroVector, BalanceError> {
-        let weight: Complex64 = installed.into_iter().map(TrialWeight::to_complex).sum();
+        let weight = sum_weights(installed);
         let predicted = VibroVector::from_complex(initial.to_complex() + self.0 * weight);
         if !predicted.amplitude.is_finite() {
             return Err(BalanceError::NonFiniteResidual);
@@ -259,6 +263,22 @@ impl InfluenceMatrix {
             return Err(BalanceError::SingularMatrix);
         }
         Ok(Self(matrix))
+    }
+
+    /// Ожидаемый 1× по опорам: V₀ + A·W, где W содержит сумму грузов в каждой плоскости.
+    /// Прогноз относится к тем же оборотам и радиусам установки, что и калибровка.
+    pub fn predict_residual(
+        self,
+        initial: [VibroVector; 2],
+        installed: [impl IntoIterator<Item = TrialWeight>; 2],
+    ) -> Result<[VibroVector; 2], BalanceError> {
+        let [first, second] = self.0.mul_vec(installed.map(sum_weights));
+        let [initial_first, initial_second] = initial.map(VibroVector::to_complex);
+        let predicted = [initial_first + first, initial_second + second].map(VibroVector::from_complex);
+        if predicted.iter().any(|vector| !vector.amplitude.is_finite()) {
+            return Err(BalanceError::NonFiniteResidual);
+        }
+        Ok(predicted)
     }
 
     /// W = −A⁻¹V для начальной или остаточной вибрации.
