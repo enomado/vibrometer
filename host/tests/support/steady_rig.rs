@@ -100,6 +100,21 @@ pub(super) fn recording_with_continuous_plateaus() -> Recording {
     continuous_plateaus(&[(125, FAST_REV, 1200.0, 0.6), (80, SLOW_REV, 700.0, -0.4)])
 }
 
+#[allow(dead_code)] // Сценарий проверки диапазона скорости на графике и в CLI.
+pub(super) fn recording_with_rpm_range() -> Recording {
+    let mut rec = continuous_plateaus(&[
+        (10, FAST_REV, 1200.0, 0.6),
+        (25, 321_600, 1200.0, 0.6),
+        (15, 323_200, 1200.0, 0.6),
+    ]);
+    rec.filename = "001.parquet".into();
+    rec.selection = Some(Selection {
+        t_from: 0.223,
+        t_to:   0.754,
+    });
+    rec
+}
+
 #[allow(dead_code)] // Сценарий для теста общего оценщика.
 pub(super) fn recording_with_repeated_fast_plateaus() -> Recording {
     continuous_plateaus(&[

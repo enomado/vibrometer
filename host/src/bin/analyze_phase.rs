@@ -420,6 +420,7 @@ mod tests {
         SYSTIMER_HZ,
         write_parquet,
     };
+    use vibro_receiver::run_estimate::measure_recording_with_revolutions;
     use vibro_types::{
         AdcCount,
         SampleCount,
@@ -438,6 +439,7 @@ mod tests {
         Selection,
         WindowKind,
         analyze,
+        load_recording,
         run,
         steady_rig,
     };
@@ -471,10 +473,50 @@ mod tests {
                     .find(|line| line.contains("полные обороты"))
                     .unwrap();
                 assert!(estimate.contains(intervals), "{estimate}");
-                assert!(estimate.contains("3000.0 об/мин · 10 обор."), "{estimate}");
+                assert!(estimate.contains("3000.0 (3000.0–3000.0) об/мин · 10 обор."), "{estimate}");
                 assert!(estimate.contains("полные обороты 0.020–0.220 с"), "{estimate}");
             }
         }
+    }
+
+    #[test]
+    fn run_rpm_range_cli_for_saved_and_automatic_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_rpm_range();
+        let path = dir.path().join(&rec.filename);
+        let saved = rec.selection.take();
+        let mut ranges = Vec::new();
+        for selection in [saved, None] {
+            rec.selection = selection;
+            write_parquet(&path, &rec);
+            let reloaded = load_recording(&path).unwrap();
+            let (_, _, revolutions) = measure_recording_with_revolutions(
+                &reloaded,
+                rec.selection.as_ref(),
+                RunLimits::default(),
+                Channel::Ch0,
+            )
+            .unwrap();
+            let rpm = || revolutions.iter().map(|rev| rev.rpm.as_f64());
+            let min = rpm().min_by(f64::total_cmp).unwrap();
+            let max = rpm().max_by(f64::total_cmp).unwrap();
+            let expected = format!("({min:.1}–{max:.1}) об/мин");
+            for flags in [&[][..], &["--list-revolutions"][..]] {
+                let cli = Cli::try_parse_from(
+                    ["analyze-phase", "1", "--dir", dir.path().to_str().unwrap()]
+                        .into_iter()
+                        .chain(flags.iter().copied()),
+                )
+                .unwrap();
+                let mut output = Vec::new();
+                assert_eq!(run(cli, &mut output).unwrap(), ExitCode::SUCCESS);
+                let output = String::from_utf8(output).unwrap();
+                let row = output.lines().find(|row| row.contains("полные обороты")).unwrap();
+                assert!(row.contains(&expected), "ожидалось {expected}, получено {row}");
+            }
+            ranges.push(expected);
+        }
+        assert_ne!(ranges[0], ranges[1]);
     }
 
     #[test]
@@ -504,7 +546,7 @@ mod tests {
         assert_eq!(second.bounds, slow);
         let first_text = first.to_string();
         let second_text = second.to_string();
-        assert!(first_text.contains("3000.0 об/мин · 10 обор."), "{first_text}");
+        assert!(first_text.contains("3000.0 (3000.0–3000.0) об/мин · 10 обор."), "{first_text}");
         assert!(
             first_text.contains("полные обороты 0.020–0.220 с"),
             "{first_text}"
@@ -513,7 +555,7 @@ mod tests {
         assert!((first.run.vector.amplitude - 1200.0).abs() < 1.0, "{first_text}");
         assert!((first.run.iq_std - 126.5).abs() < 1.0, "{first_text}");
         assert!(first_text.contains(&format!("разброс IQ {:.2} LSB", first.run.iq_std)));
-        assert!(second_text.contains("1500.0 об/мин · 6 обор."), "{second_text}");
+        assert!(second_text.contains("1500.0 (1500.0–1500.0) об/мин · 6 обор."), "{second_text}");
         assert!(
             second_text.contains("полные обороты 0.280–0.520 с"),
             "{second_text}"

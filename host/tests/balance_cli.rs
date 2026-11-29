@@ -55,6 +55,10 @@ use vibro_receiver::recording_file::{
     Selection,
     write_parquet,
 };
+use vibro_receiver::run_estimate::{
+    RunLimits,
+    measure_recording_with_revolutions,
+};
 use vibro_types::SampleRateHz;
 
 #[path = "support/capture_rig.rs"]
@@ -686,6 +690,42 @@ fn two_plane_session_fixture(dir: &Path, acquisition: Acquisition) -> TwoPlaneSe
     let session = two_plane_rig::session_fixture(dir, acquisition);
     write_two_plane_session(dir, &session);
     session
+}
+
+#[test]
+fn run_rpm_range_cli_for_each_support_in_replayed_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let acquisition = Acquisition::MoveSensor(Channel::Ch0);
+    let mut session = two_plane_rig::session_fixture(dir, acquisition);
+    let control = &mut session.history.entries[0].runs;
+    let mut rec = steady_rig::recording_with_rpm_range();
+    control.first = RunRef::capture(&rec, rec.selection.as_ref()).unwrap();
+    // Повтор сеанса берёт закреплённое окно, даже если выделение в записи изменилось.
+    rec.selection = None;
+    write_parquet(&dir.join(&rec.filename), &rec);
+    write_two_plane_session(dir, &session);
+
+    let output = assert_success(cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME]));
+    let expected_ranges = session.history.entries[0]
+        .runs
+        .sources(acquisition)
+        .map(|(source, channel)| {
+            let rec = source.recording_parquet(dir).unwrap();
+            let (_, _, revolutions) =
+                measure_recording_with_revolutions(&rec, Some(&source.window), RunLimits::default(), channel)
+                    .unwrap();
+            let rpm = || revolutions.iter().map(|rev| rev.rpm.as_f64());
+            let min = rpm().min_by(f64::total_cmp).unwrap();
+            let max = rpm().max_by(f64::total_cmp).unwrap();
+            format!("({min:.1}–{max:.1}) об/мин")
+        });
+    assert_ne!(expected_ranges[0], expected_ranges[1]);
+    for (i, range) in expected_ranges.into_iter().enumerate() {
+        let prefix = format!("Контрольный пуск 1 · опора {} · ", i + 1);
+        let row = output.lines().find(|row| row.starts_with(&prefix)).unwrap();
+        assert!(row.contains(&range), "ожидалось {range}, получено {row}");
+    }
 }
 
 #[test]

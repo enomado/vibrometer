@@ -96,7 +96,7 @@ fn explicit_window_replays_the_second_capture_range() {
         "{explicit}"
     );
     assert!(explicit.contains("@ 34.4°"), "{explicit}");
-    assert!(explicit.contains("3000.0 об/мин"), "{explicit}");
+    assert!(explicit.contains("3000.0 (3000.0–3000.0) об/мин"), "{explicit}");
     assert!(
         explicit.contains(&format!("Целостность подтверждена · тики окна {BOUNDARY}–{END}")),
         "{explicit}"

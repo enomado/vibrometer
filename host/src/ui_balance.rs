@@ -524,7 +524,7 @@ impl BalancePanel {
         egui::Window::new("Балансировка ротора")
             .id(egui::Id::unique("balance_panel"))
             .open(&mut open)
-            .default_width(680.0)
+            .default_width(760.0)
             .default_height(810.0)
             .vscroll(true)
             .show(ctx, |ui| self.ui(ui, current.as_ref(), shared, &mut run_action));
@@ -2035,6 +2035,67 @@ mod tests {
     }
 
     #[test]
+    fn run_rpm_range_panel_uses_only_complete_revolutions() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_rpm_range();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let window = rec.selection.clone().unwrap();
+        let limits = RunLimits::default();
+        let channel = Channel::Ch0;
+        let (run, bounds, revolutions) =
+            measure_recording_with_revolutions(&rec, Some(&window), limits, channel).unwrap();
+        let (_, _, all_revolutions) =
+            measure_recording_with_revolutions(&rec, None, limits, channel).unwrap();
+
+        let rpms = || revolutions.iter().map(|rev| rev.rpm.as_f64());
+        let min = rpms().min_by(f64::total_cmp).unwrap();
+        let max = rpms().max_by(f64::total_cmp).unwrap();
+        let mean = rpms().sum::<f64>() / revolutions.len() as f64;
+        let cv =
+            (rpms().map(|rpm| (rpm - mean).powi(2)).sum::<f64>() / revolutions.len() as f64).sqrt() / mean;
+        assert!(min < mean && mean < max);
+        assert_eq!((run.rpm_min.as_f64(), run.rpm_max.as_f64()), (min, max));
+        assert!((run.rpm.as_f64() - mean).abs() < 1e-9);
+        assert!((run.rpm_cv - cv).abs() < 1e-12);
+        let edge = |time| {
+            all_revolutions
+                .iter()
+                .find(|rev| rev.bounds.t_from < time && time < rev.bounds.t_to)
+                .unwrap()
+        };
+        let left = edge(window.t_from);
+        let right = edge(window.t_to);
+        assert_eq!(left.bounds.t_to, bounds.t_from);
+        assert_eq!(right.bounds.t_from, bounds.t_to);
+        assert!(left.rpm.as_f64() > max && right.rpm.as_f64() < min);
+
+        let speed = format!(
+            "{mean:.1} ({min:.1}–{max:.1}) об/мин · {} обор. · CV {:.2} %",
+            revolutions.len(),
+            cv * 100.0,
+        );
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(window));
+        let chart = ui.frame(Vec::new());
+        assert!(text_shapes(&chart).any(|shape| {
+            let text = shape.galley.text();
+            text.starts_with("1× ") && text.ends_with(&speed)
+        }));
+
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        let panel = ui.frame(Vec::new());
+        assert!(text_shapes(&panel).any(|shape| {
+            let text = shape.galley.text();
+            text.starts_with("Готов · 1× ") && text.ends_with(&speed)
+        }));
+    }
+
+    #[test]
     fn chart_jumps_to_run_revolution_without_changing_the_estimate() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = recording_with_saturated_plateau();
@@ -2504,7 +2565,7 @@ mod tests {
         let panel = ui.frame(Vec::new());
         assert_shown_amplitudes(&panel, "Готов · 1× ", &[1200.0, 2400.0]);
         assert!(contains(&panel, "34.4°"));
-        assert!(contains(&panel, "3000.0 об/мин · 10 обор."));
+        assert!(contains(&panel, "3000.0 (3000.0–3000.0) об/мин · 10 обор."));
         assert!(!contains(&panel, "Пуск отклонён"));
         ui.click("ch1", 0);
         let panel = ui.frame(Vec::new());
@@ -2551,7 +2612,7 @@ mod tests {
         };
         assert_shown_amplitudes(&output, "Опора 1 · ch0 · 1× ", &[1200.0]);
         assert_shown_amplitudes(&output, "Опора 2 · ch1 · 1× ", &[600.0]);
-        assert!(contains(&output, "3000.0 об/мин · 11 обор."));
+        assert!(contains(&output, "3000.0 (3000.0–3000.0) об/мин · 11 обор."));
 
         ui.click("Перестановка датчика", 0);
         ui.view_run(0, Some(window_between(BASE + REV, BOUNDARY)));

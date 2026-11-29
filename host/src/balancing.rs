@@ -416,6 +416,8 @@ mod tests {
             iq_std,
             revolutions: 20,
             rpm: Rpm::new(3000.0),
+            rpm_min: Rpm::new(3000.0),
+            rpm_max: Rpm::new(3000.0),
             rpm_cv: 0.0,
             amplitude_std: iq_std,
             phase_std: None,

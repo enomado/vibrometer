@@ -182,6 +182,9 @@ pub struct RunMeasurement {
     pub saturated_samples: SampleCount,
     pub revolutions:       usize,
     pub rpm:               Rpm,
+    /// Границы сглаженных RPM по полным оборотам, вошедшим в оценку 1×.
+    pub rpm_min:           Rpm,
+    pub rpm_max:           Rpm,
     /// Отношение СКО сглаженных RPM к среднему.
     pub rpm_cv:            f64,
     /// Разброс амплитуд отдельных оборотов, LSB при PGA 1.
@@ -230,10 +233,12 @@ impl std::fmt::Display for RunRevolution {
 impl RunMeasurement {
     pub fn speed_report(&self) -> String {
         format!(
-            "{:.1} об/мин · {} обор. · CV {:.2} %",
+            "{:.1} ({:.1}–{:.1}) об/мин · {} обор. · CV {:.2} %",
             self.rpm.as_f64(),
+            self.rpm_min.as_f64(),
+            self.rpm_max.as_f64(),
             self.revolutions,
-            self.rpm_cv * 100.0
+            self.rpm_cv * 100.0,
         )
     }
 
@@ -894,7 +899,12 @@ impl<'a> RunWindow<'a> {
         let mut unit_sum = VibroVector::ZERO.to_complex();
         let mut iq_m2 = 0.0;
         let mut phase_count = 0;
-        for v in vectors() {
+        let mut rpm_min = self.points[0].rpm;
+        let mut rpm_max = rpm_min;
+        for point in self.points {
+            rpm_min = rpm_min.min(point.rpm);
+            rpm_max = rpm_max.max(point.rpm);
+            let v = point.vv_1x(channel);
             amps.push(v.amplitude);
             iq_m2 += (v.to_complex() - mean).norm_sqr();
             if v.amplitude > 0.0 {
@@ -921,6 +931,8 @@ impl<'a> RunWindow<'a> {
             saturated_samples,
             revolutions: n,
             rpm: Rpm::new(self.speed.mean),
+            rpm_min: Rpm::new(rpm_min),
+            rpm_max: Rpm::new(rpm_max),
             rpm_cv: self.speed.cv(),
             amplitude_std: (amps.m2.max(0.0) / dof).sqrt(),
             phase_std,
