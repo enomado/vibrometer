@@ -141,6 +141,61 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
         })
     }
 
+    pub(super) fn show_amplitudes(
+        &self,
+        ui: &mut egui::Ui,
+        initial: [RunMeasurement; N],
+        measure: impl Fn(&T) -> [RunMeasurement; N],
+    ) {
+        if self.is_empty() {
+            return;
+        }
+
+        ui.strong("История остатка 1× · LSB при PGA 1");
+        egui::ScrollArea::horizontal()
+            .id_salt("balance_residual_history")
+            .show(ui, |ui| {
+                egui::Grid::new("balance_residual_amplitudes").show(ui, |ui| {
+                    if N > 1 {
+                        ui.label("");
+                    }
+                    ui.label("Начальный пуск");
+                    for index in 0..self.entries.len() {
+                        let number = index + 1;
+                        ui.label(if self.is_selected(index) {
+                            format!("Пуск {number} · выбран")
+                        } else {
+                            format!("Пуск {number}")
+                        });
+                    }
+                    ui.end_row();
+
+                    let selection = ui.visuals().selection;
+                    for (support, run) in initial.into_iter().enumerate() {
+                        if N > 1 {
+                            ui.label(format!("Опора {}", support + 1));
+                        }
+                        ui.label(format!("{:.2}", run.vector.amplitude));
+                        for (index, result) in self.results().enumerate() {
+                            let value = format!("{:.2}", measure(result)[support].vector.amplitude);
+                            let mut value = egui::RichText::new(value);
+                            if self.is_selected(index) {
+                                value = value
+                                    .background_color(selection.bg_fill)
+                                    .color(selection.stroke.color);
+                            }
+                            ui.label(value);
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+    }
+
+    fn is_selected(&self, index: usize) -> bool {
+        self.selected.is_some_and(|current| current.0 == index)
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -149,7 +204,7 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
     ) {
         for (index, (entry, result)) in self.entries.iter().enumerate() {
             ui.separator();
-            let selected = self.selected.is_some_and(|current| current.0 == index);
+            let selected = self.is_selected(index);
             if ui
                 .selectable_label(selected, format!("Контрольный пуск {}", index + 1))
                 .clicked()

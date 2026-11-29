@@ -1162,6 +1162,7 @@ impl Report {
             let control = selected.map(|(_, result)| result.vectors());
             draw_balance_polar(ui, &calibration, control, controls);
         });
+        history.show_amplitudes(ui, [self.initial], |control| [control.run]);
     }
 }
 
@@ -1410,6 +1411,61 @@ mod tests {
         assert_eq!(actual.len(), expected.len(), "{prefix} · {actual:?}");
         for (amplitude, expected) in actual.into_iter().zip(expected) {
             assert!((amplitude - expected).abs() < 0.1, "{prefix} · {amplitude}");
+        }
+    }
+
+    fn assert_residual_history<const N: usize>(
+        ui: &Harness,
+        output: &egui::FullOutput,
+        expected: [[f64; N]; 3],
+        selected: usize,
+    ) {
+        let text = |label: &str| {
+            text_shapes(output)
+                .find(|shape| shape.galley.job.text == label)
+                .unwrap_or_else(|| panic!("не видно {label:?}"))
+        };
+        text("История остатка 1× · LSB при PGA 1");
+        let headers = [
+            "Начальный пуск",
+            if selected == 1 {
+                "Пуск 1 · выбран"
+            } else {
+                "Пуск 1"
+            },
+            if selected == 2 {
+                "Пуск 2 · выбран"
+            } else {
+                "Пуск 2"
+            },
+        ]
+        .map(text);
+        assert!(headers.windows(2).all(|pair| pair[0].pos.x < pair[1].pos.x));
+
+        let highlight = ui.ctx.global_style().visuals.selection.bg_fill;
+        for (column, (header, values)) in headers.into_iter().zip(expected).enumerate() {
+            let cells = text_shapes(output)
+                .filter(|shape| (shape.pos.x - header.pos.x).abs() < 0.1 && shape.pos.y > header.pos.y)
+                .filter_map(|shape| Some((shape, shape.galley.job.text.parse::<f64>().ok()?)))
+                .take(N)
+                .collect::<Vec<_>>();
+            assert_eq!(cells.len(), N, "столбец {column}");
+            for (support, ((shape, value), expected)) in cells.into_iter().zip(values).enumerate() {
+                assert!(
+                    (value - expected).abs() < 0.1,
+                    "столбец {column} · {value} вместо {expected}"
+                );
+                assert_eq!(
+                    shape.galley.job.sections[0].format.background == highlight,
+                    column == selected
+                );
+                if N > 1 {
+                    let label = format!("Опора {}", support + 1);
+                    assert!(text_shapes(output).any(|text| {
+                        text.galley.job.text == label && (text.pos.y - shape.pos.y).abs() < 0.1
+                    }));
+                }
+            }
         }
     }
 
@@ -3137,10 +3193,17 @@ mod tests {
         let mut shared = Shared::new();
         let vectors = [(600.0, 0.5), (700.0, 1.4), (120.0, -0.8), (1100.0, 2.2)]
             .map(|(amplitude, phase)| VibroVector::new(amplitude, phase));
-        let mut names = ["010.parquet", "011.parquet", "012.parquet", "013.parquet"].into_iter();
+        // Порядок контрольных пусков в сеансе отличается от порядка имён файлов.
+        let mut sources = [
+            ("010.parquet", 8),
+            ("011.parquet", 2),
+            ("013.parquet", 4),
+            ("012.parquet", 16),
+        ]
+        .into_iter();
         let [initial, with_trial, first, second] = vectors.map(|vector| {
-            let name = names.next().unwrap();
-            let rec = phase_aligned_recording(8, name, 5, |psi| {
+            let (name, pga) = sources.next().unwrap();
+            let rec = phase_aligned_recording(pga, name, 5, |psi| {
                 [vector.amplitude * (psi - vector.phase).cos(), 0.0]
             });
             let path = dir.join(name);
@@ -3165,9 +3228,28 @@ mod tests {
                 "selected": 1,
             },
         });
-        fs::write(dir.join(LEGACY_ONE_PLANE), serde_json::to_vec(&session).unwrap()).unwrap();
+        let name = "Ротор";
+        fs::write(
+            dir.join(format!("balance-session--{name}.json")),
+            serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
         ui.click("Балансировка", 0);
-        ui.open_legacy(LEGACY_ONE_PLANE);
+        ui.open_session(name);
+        let amplitudes = [[600.0], [120.0], [1100.0]];
+        let output = ui.frame(Vec::new());
+        assert_residual_history(&ui, &output, amplitudes, 2);
+        ui.click("Контрольный пуск 1", 0);
+        let output = ui.frame(Vec::new());
+        assert_residual_history(&ui, &output, amplitudes, 1);
+        ui.click("Обновить сеанс", 0);
+
+        let mut ui = Harness::new(dir, ui.app.shared.clone());
+        ui.click("Балансировка", 0);
+        ui.open_session(name);
+        let output = ui.frame(Vec::new());
+        assert_residual_history(&ui, &output, amplitudes, 1);
+        ui.click("Контрольный пуск 2", 0);
         ui.click("Векторы пусков 1×", 0);
 
         // Грузы направлены вдоль мнимой и действительной осей соответственно.
@@ -3219,7 +3301,7 @@ mod tests {
             let mut shared = Shared::new();
             let [initial, trial1, trial2, first, second] = vectors
                 .into_iter()
-                .zip([30, 32, 34, 36, 38])
+                .zip([30, 32, 34, 38, 36])
                 .map(|([first, second], number)| {
                     let mut save = |rec: Recording, t_from| {
                         let path = dir.join(&rec.filename);
@@ -3275,7 +3357,9 @@ mod tests {
             ui.click("Балансировка", 0);
             ui.click("Две плоскости", 0);
             ui.open_legacy(LEGACY_TWO_PLANES);
-            ui.scroll_down("Рассчитать");
+            let amplitudes = [[600.0, 350.0], [1200.0, 220.0], [160.0, 1700.0]];
+            let output = ui.scroll_down("Рассчитать");
+            assert_residual_history(&ui, &output, amplitudes, 2);
             ui.click("Векторы пусков 1×", 0);
 
             let check = |output: &egui::FullOutput, measured, expected| {
@@ -3293,7 +3377,9 @@ mod tests {
             };
             check(&ui.scroll_down("Векторы пусков 1×"), vectors[4], second_expected);
             ui.click("Контрольный пуск 1", 0);
-            check(&ui.frame(Vec::new()), vectors[3], first_expected);
+            let output = ui.frame(Vec::new());
+            check(&output, vectors[3], first_expected);
+            assert_residual_history(&ui, &output, amplitudes, 1);
         }
     }
 

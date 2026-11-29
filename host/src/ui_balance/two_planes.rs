@@ -742,6 +742,7 @@ impl Report {
                 draw_balance_polar(ui, &calibration, control, controls);
             }
         });
+        history.show_amplitudes(ui, self.measurements.initial, |control| control.measured.runs);
     }
 }
 
