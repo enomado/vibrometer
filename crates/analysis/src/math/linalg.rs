@@ -12,6 +12,7 @@ use num_complex::Complex64;
 
 /// Матрица 2×2 с комплексными элементами.
 /// Индексация: [строка][столбец], строки = датчики, столбцы = плоскости.
+#[derive(Debug, Clone, Copy)]
 pub struct Mat2x2 {
     pub data: [[Complex64; 2]; 2],
 }
@@ -49,7 +50,8 @@ impl Mat2x2 {
             d.norm() > 1e-30,
             "матрица вырождена (det={d}): пробные грузы дали слабый или одинаковый отклик"
         );
-        let inv_d = Complex64::new(1.0, 0.0) / d;
+        let scale = d.re.abs().max(d.im.abs());
+        let inv_d = (Complex64::new(1.0, 0.0) / (d / scale)) / scale;
         Mat2x2::new(
             self.data[1][1] * inv_d,
             -self.data[0][1] * inv_d,
@@ -68,7 +70,8 @@ impl Mat2x2 {
     /// Безопасная версия condition number.
     /// Возвращает None для вырожденной или почти вырожденной матрицы.
     pub fn condition_frobenius_checked(&self) -> Option<f64> {
-        if self.det().norm() <= 1e-30 {
+        let det = self.det().norm();
+        if !det.is_finite() || det <= 1e-30 {
             return None;
         }
         Some(self.condition_frobenius())

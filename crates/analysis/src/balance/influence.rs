@@ -187,7 +187,7 @@ impl InfluenceCoefficient {
 /// Данные трёх пусков для двухплоскостной балансировки.
 ///
 /// Пуск 0: начальный (без грузов).
-/// Пуск 1: пробный груз T1 в плоскости 1 (груз из пуска 0 убран).
+/// Пуск 1: пробный груз T1 в плоскости 1.
 /// Пуск 2: пробный груз T2 в плоскости 2 (груз из пуска 1 убран).
 ///
 /// Каждый пуск содержит показания двух датчиков (по одному на опору).
@@ -212,25 +212,67 @@ pub struct TwoPlaneRuns {
 /// Возвращает [коррекция_плоскость_1, коррекция_плоскость_2].
 ///
 pub fn solve_2planes(runs: &TwoPlaneRuns) -> Result<[Correction; 2], BalanceError> {
-    let t1 = runs.trial_1.to_complex();
-    let t2 = runs.trial_2.to_complex();
+    InfluenceMatrix::from_runs(runs)?.correction(runs.v0)
+}
 
-    // Коэффициенты влияния: aij = (Vij - Vi0) / Tj
-    // i = номер датчика (строка), j = номер плоскости (столбец)
-    let a11 = (runs.v1[0] - runs.v0[0]).to_complex() / t1;
-    let a12 = (runs.v2[0] - runs.v0[0]).to_complex() / t2;
-    let a21 = (runs.v1[1] - runs.v0[1]).to_complex() / t1;
-    let a22 = (runs.v2[1] - runs.v0[1]).to_complex() / t2;
+/// Комплексный отклик двух опор на груз в каждой из двух плоскостей.
+#[derive(Debug, Clone, Copy)]
+pub struct InfluenceMatrix(Mat2x2);
 
-    let a = Mat2x2::new(a11, a12, a21, a22);
-    if a.det().norm() <= 1e-30 {
-        return Err(BalanceError::SingularMatrix);
+impl InfluenceMatrix {
+    pub fn from_runs(runs: &TwoPlaneRuns) -> Result<Self, BalanceError> {
+        Self::checked(trial_matrix(runs))
     }
-    let v0 = [runs.v0[0].to_complex(), runs.v0[1].to_complex()];
 
-    let [w1, w2] = solve_2plane(&a, v0);
+    /// Восстановить сохранённую матрицу: [опора][плоскость][Re, Im].
+    pub fn from_components(components: [[[f64; 2]; 2]; 2]) -> Result<Self, BalanceError> {
+        let data = components.map(|row| row.map(|[re, im]| Complex64::new(re, im)));
+        Self::checked(Mat2x2 { data })
+    }
 
-    Ok([Correction::from_complex(w1), Correction::from_complex(w2)])
+    pub fn components(self) -> [[[f64; 2]; 2]; 2] {
+        self.0.data.map(|row| row.map(|c| [c.re, c.im]))
+    }
+
+    fn checked(matrix: Mat2x2) -> Result<Self, BalanceError> {
+        let det = matrix.det().norm();
+        if !det.is_finite() {
+            return Err(BalanceError::InvalidInfluenceCoefficient);
+        }
+        if det <= 1e-30 {
+            return Err(BalanceError::SingularMatrix);
+        }
+        Ok(Self(matrix))
+    }
+
+    /// W = −A⁻¹V для начальной или остаточной вибрации.
+    pub fn correction(self, vibration: [VibroVector; 2]) -> Result<[Correction; 2], BalanceError> {
+        let correction =
+            solve_2plane(&self.0, vibration.map(VibroVector::to_complex)).map(Correction::from_complex);
+        if correction.iter().any(|w| !w.mass_g.as_f64().is_finite()) {
+            return Err(BalanceError::NonFiniteCorrection);
+        }
+        Ok(correction)
+    }
+
+    pub fn diagnose(self, runs: &TwoPlaneRuns) -> TwoPlaneDiagnostics {
+        diagnose_matrix(runs, &self.0)
+    }
+}
+
+fn trial_matrix(runs: &TwoPlaneRuns) -> Mat2x2 {
+    let coefficient = |initial: VibroVector, measured: VibroVector, trial: TrialWeight| {
+        // 1 / T = e^(−jβ) / m. При делении массу не нужно возводить в квадрат.
+        let rotation = Complex64::cis(-trial.angle_rad.as_f64());
+        ((measured - initial).to_complex() * rotation) / trial.mass_g.as_f64()
+    };
+    // aij = (Vij − Vi0) / Tj, строки соответствуют опорам, столбцы — плоскостям.
+    Mat2x2::new(
+        coefficient(runs.v0[0], runs.v1[0], runs.trial_1),
+        coefficient(runs.v0[0], runs.v2[0], runs.trial_2),
+        coefficient(runs.v0[1], runs.v1[1], runs.trial_1),
+        coefficient(runs.v0[1], runs.v2[1], runs.trial_2),
+    )
 }
 
 /// Диагностика 2-плоскостной балансировки.
@@ -248,6 +290,23 @@ pub struct TwoPlaneDiagnostics {
     pub quality:              TwoPlaneQuality,
 }
 
+const CONDITION_WARNING: f64 = 10.0;
+
+impl TwoPlaneDiagnostics {
+    /// `[плоскость пробного груза][опора]`.
+    pub fn trial_ratios(self) -> [[f64; 2]; 2] {
+        [
+            [self.trial1_ratio_sensor1, self.trial1_ratio_sensor2],
+            [self.trial2_ratio_sensor1, self.trial2_ratio_sensor2],
+        ]
+    }
+
+    pub fn matrix_warning(self) -> Option<&'static str> {
+        (self.condition_number > CONDITION_WARNING)
+            .then_some("Матрица коэффициентов влияния плохо обусловлена. Масса и угол чувствительны к погрешностям измерения.")
+    }
+}
+
 /// Качество 2-плоскостного решения.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TwoPlaneQuality {
@@ -261,15 +320,16 @@ impl std::fmt::Display for TwoPlaneQuality {
         match self {
             TwoPlaneQuality::Good => write!(f, "OK"),
             TwoPlaneQuality::Marginal => write!(f, "на грани: решение чувствительно к шуму"),
-            TwoPlaneQuality::Poor => write!(f, "плохо: слабая разделимость плоскостей"),
+            TwoPlaneQuality::Poor => write!(f, "плохо: слабый отклик или слабая разделимость плоскостей"),
         }
     }
 }
 
 pub fn diagnose_2planes(runs: &TwoPlaneRuns) -> TwoPlaneDiagnostics {
-    let t1 = runs.trial_1.to_complex();
-    let t2 = runs.trial_2.to_complex();
+    diagnose_matrix(runs, &trial_matrix(runs))
+}
 
+fn diagnose_matrix(runs: &TwoPlaneRuns, matrix: &Mat2x2) -> TwoPlaneDiagnostics {
     let dv11 = (runs.v1[0] - runs.v0[0]).amplitude;
     let dv21 = (runs.v1[1] - runs.v0[1]).amplitude;
     let dv12 = (runs.v2[0] - runs.v0[0]).amplitude;
@@ -296,12 +356,10 @@ pub fn diagnose_2planes(runs: &TwoPlaneRuns) -> TwoPlaneDiagnostics {
         f64::INFINITY
     };
 
-    let a11 = (runs.v1[0] - runs.v0[0]).to_complex() / t1;
-    let a12 = (runs.v2[0] - runs.v0[0]).to_complex() / t2;
-    let a21 = (runs.v1[1] - runs.v0[1]).to_complex() / t1;
-    let a22 = (runs.v2[1] - runs.v0[1]).to_complex() / t2;
-    let a = Mat2x2::new(a11, a12, a21, a22);
-    let condition_number = a.condition_frobenius_checked().unwrap_or(f64::INFINITY);
+    let condition_number = matrix
+        .condition_frobenius_checked()
+        .filter(|value| value.is_finite())
+        .unwrap_or(f64::INFINITY);
 
     let weak_response = [
         trial1_ratio_sensor1,
@@ -314,7 +372,7 @@ pub fn diagnose_2planes(runs: &TwoPlaneRuns) -> TwoPlaneDiagnostics {
 
     let quality = if weak_response || condition_number > 25.0 {
         TwoPlaneQuality::Poor
-    } else if condition_number > 10.0 {
+    } else if condition_number > CONDITION_WARNING {
         TwoPlaneQuality::Marginal
     } else {
         TwoPlaneQuality::Good

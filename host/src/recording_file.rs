@@ -2,6 +2,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use arrow::array::{
     Int32Array,
     RecordBatchReader as _,
@@ -93,8 +94,16 @@ pub fn write_parquet(path: &Path, rec: &Recording) {
 /// Загрузить одну запись из Parquet. CLI задаёт частоту по умолчанию
 /// для старых файлов без метаданных sample_rate.
 pub fn load_recording(path: &Path, default_rate: Option<SampleRateHz>) -> Recording {
-    let file = File::open(path).unwrap();
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    try_load_recording(path, default_rate).unwrap()
+}
+
+pub fn try_load_recording(path: &Path, default_rate: Option<SampleRateHz>) -> anyhow::Result<Recording> {
+    read_recording(path, default_rate).with_context(|| format!("не удалось прочитать {}", path.display()))
+}
+
+fn read_recording(path: &Path, default_rate: Option<SampleRateHz>) -> anyhow::Result<Recording> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
 
     let kv = builder.metadata().file_metadata().key_value_metadata();
     let meta = |key: &str| kv?.iter().find(|e| e.key == key)?.value.as_deref();
@@ -103,9 +112,11 @@ pub fn load_recording(path: &Path, default_rate: Option<SampleRateHz>) -> Record
         .and_then(|v| v.parse::<u16>().ok())
         .map(SampleRateHz)
         .or(default_rate)
-        .expect("в записи отсутствует частота дискретизации");
+        .context("в записи отсутствует частота дискретизации")?;
     let kp_ticks: Vec<u64> = meta("kp_ticks")
-        .map(|s| serde_json::from_str(s).unwrap())
+        .map(serde_json::from_str)
+        .transpose()
+        .context("некорректные метки оборота")?
         .unwrap_or_default();
     let pga = meta("pga").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
     let selection = meta("selection").and_then(|s| serde_json::from_str(s).ok());
@@ -115,16 +126,34 @@ pub fn load_recording(path: &Path, default_rate: Option<SampleRateHz>) -> Record
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
     let legacy_tick_step = (SYSTIMER_HZ / sample_rate.as_f64()) as u64;
-    let reader = builder.build().unwrap();
+    let reader = builder.build()?;
     let tick_column = reader.schema().column_with_name("tick").map(|(idx, _)| idx);
 
     let mut samples = Vec::new();
     for batch in reader {
-        let batch = batch.unwrap();
-        let ch0 = batch.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-        let ch1 = batch.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
-        let flags = batch.column(2).as_any().downcast_ref::<UInt8Array>().unwrap();
-        let ticks = tick_column.map(|idx| batch.column(idx).as_any().downcast_ref::<UInt64Array>().unwrap());
+        let batch = batch?;
+        let columns = batch.columns();
+        let ch0 = columns
+            .first()
+            .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+            .context("ожидалась колонка ch0 типа Int32")?;
+        let ch1 = columns
+            .get(1)
+            .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+            .context("ожидалась колонка ch1 типа Int32")?;
+        let flags = columns
+            .get(2)
+            .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+            .context("ожидалась колонка flags типа UInt8")?;
+        let ticks = tick_column
+            .map(|idx| {
+                batch
+                    .column(idx)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .context("ожидалась колонка tick типа UInt64")
+            })
+            .transpose()?;
         let batch_start = samples.len() as u64;
         for i in 0..batch.num_rows() {
             samples.push(Sample {
@@ -139,13 +168,17 @@ pub fn load_recording(path: &Path, default_rate: Option<SampleRateHz>) -> Record
         }
     }
 
-    let filename = path.file_name().unwrap().to_string_lossy().into_owned();
-    Recording {
+    let filename = path
+        .file_name()
+        .context("путь не содержит имени файла")?
+        .to_string_lossy()
+        .into_owned();
+    Ok(Recording {
         samples,
         sample_rate,
         pga,
         kp_ticks,
         filename,
         selection,
-    }
+    })
 }

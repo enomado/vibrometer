@@ -1,26 +1,36 @@
-/// CLI одноплоскостной балансировки по двум записям виброметра.
-///
-/// Вектор 1× каждого пуска считается по выделению, сохранённому в записи
-/// приёмником, а без выделения — по всей записи. Угол пробного и корректирующего
-/// грузов отсчитывается от метки оборота против направления вращения.
+//! Балансировка по записям виброметра. Углы грузов отсчитываются
+//! от метки оборота против вращения.
+
+use std::collections::HashSet;
+use std::fmt;
 use std::path::{
     Path,
     PathBuf,
 };
+use std::str::FromStr;
 
+use anyhow::Context as _;
 use clap::{
+    Args,
     Parser,
+    Subcommand,
     ValueEnum,
 };
 use vibro_analysis::balance::influence::TrialWeight;
 use vibro_receiver::balancing::{
     RunMeasurement,
+    TwoPlaneMeasurements,
     balance_1plane,
     measure_run,
+    measure_run_pair,
     whole_recording,
 };
 use vibro_receiver::order_tracking::Channel;
-use vibro_receiver::recording_file::load_recording;
+use vibro_receiver::recording_file::{
+    Recording,
+    Selection,
+    try_load_recording,
+};
 use vibro_types::AngleDeg;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -29,44 +39,159 @@ enum ChannelArg {
     Ch1,
 }
 
+impl From<ChannelArg> for Channel {
+    fn from(channel: ChannelArg) -> Self {
+        match channel {
+            ChannelArg::Ch0 => Self::Ch0,
+            ChannelArg::Ch1 => Self::Ch1,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "balance",
-    about = "Груз для одной плоскости по начальному и пробному пускам. Углы — от метки против вращения."
+    about = "Балансировка по записям. Углы грузов — от метки против вращения.",
+    long_about = "Балансировка по записям. Углы грузов — от метки против вращения. По умолчанию вектор 1× считается по выделению из Parquet, без выделения используется вся запись.",
+    subcommand_negates_reqs = true,
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    /// Директория с записями.
+    #[arg(long, global = true, default_value = "recordings")]
+    dir: PathBuf,
+
+    #[command(flatten)]
+    one_plane: OnePlaneArgs,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Args)]
+struct OnePlaneArgs {
     /// Номер записи начального пуска (например, 12 → 012.parquet).
-    initial: u32,
+    #[arg(required = true)]
+    initial: Option<u32>,
 
     /// Номер записи пуска с пробным грузом.
-    with_trial: u32,
+    #[arg(required = true)]
+    with_trial: Option<u32>,
 
     /// Масса пробного груза, г.
-    #[arg(long)]
-    trial_mass: f64,
+    #[arg(long, required = true)]
+    trial_mass: Option<f64>,
 
     /// Угол пробного груза от метки против вращения, градусы.
-    #[arg(long)]
-    trial_angle: f64,
+    #[arg(long, required = true, allow_negative_numbers = true)]
+    trial_angle: Option<f64>,
 
     /// Канал АЦП.
     #[arg(long, value_enum, default_value_t = ChannelArg::Ch0)]
     channel: ChannelArg,
-
-    /// Директория с записями.
-    #[arg(long, default_value = "recordings")]
-    dir: PathBuf,
 }
 
-fn measure(dir: &Path, num: u32, channel: Channel) -> anyhow::Result<RunMeasurement> {
+#[derive(Subcommand)]
+enum Command {
+    /// Две плоскости по трём пускам. Для каждого пуска укажите N (опоры на ch0/ch1)
+    /// или N,M (записи опор 1 и 2 одним каналом при неизменном грузе и метке).
+    TwoPlane(TwoPlaneArgs),
+}
+
+#[derive(Args)]
+struct TwoPlaneArgs {
+    /// Начальный пуск без пробных грузов.
+    initial:      RunNumbers,
+    /// Пуск с пробным грузом в плоскости 1.
+    trial1:       RunNumbers,
+    /// Пуск с пробным грузом в плоскости 2 после снятия первого груза.
+    trial2:       RunNumbers,
+    /// Контрольный пуск с установленной коррекцией.
+    #[arg(long)]
+    control:      Option<RunNumbers>,
+    /// Масса пробного груза в плоскости 1, г.
+    #[arg(long)]
+    trial1_mass:  f64,
+    /// Угол пробного груза в плоскости 1, градусы.
+    #[arg(long, allow_negative_numbers = true)]
+    trial1_angle: f64,
+    /// Масса пробного груза в плоскости 2, г.
+    #[arg(long)]
+    trial2_mass:  f64,
+    /// Угол пробного груза в плоскости 2, градусы.
+    #[arg(long, allow_negative_numbers = true)]
+    trial2_angle: f64,
+    /// Канал при перестановке датчика, по умолчанию ch0.
+    #[arg(long, value_enum)]
+    channel:      Option<ChannelArg>,
+}
+
+#[derive(Clone, Copy)]
+enum RunNumbers {
+    Together(u32),
+    Separate([u32; 2]),
+}
+
+impl FromStr for RunNumbers {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(arg: &str) -> Result<Self, Self::Err> {
+        match arg.split_once(',') {
+            Some((first, second)) => Ok(Self::Separate([first.parse()?, second.parse()?])),
+            None => Ok(Self::Together(arg.parse()?)),
+        }
+    }
+}
+
+impl RunNumbers {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Together(number) => std::slice::from_ref(number),
+            Self::Separate(numbers) => numbers,
+        }
+    }
+
+    fn measure(self, dir: &Path, channel: Channel) -> anyhow::Result<[RunMeasurement; 2]> {
+        match self {
+            Self::Together(num) => {
+                let (rec, window) = read_run(dir, num)?;
+                let runs = measure_run_pair(&rec, &window)?;
+                print_run(format_args!("{num:03} · опора 1/ch0"), &window, runs[0]);
+                print_run(format_args!("{num:03} · опора 2/ch1"), &window, runs[1]);
+                Ok(runs)
+            }
+            Self::Separate([first, second]) => {
+                let first = measure(dir, first, channel, format_args!("{first:03} · опора 1"))?;
+                let second = measure(dir, second, channel, format_args!("{second:03} · опора 2"))?;
+                Ok([first, second])
+            }
+        }
+    }
+}
+
+fn read_run(dir: &Path, num: u32) -> anyhow::Result<(Recording, Selection)> {
     let path = dir.join(format!("{num:03}.parquet"));
-    anyhow::ensure!(path.exists(), "нет файла {}", path.display());
-    let rec = load_recording(&path, None);
+    let rec = try_load_recording(&path, None)?;
     anyhow::ensure!(!rec.samples.is_empty(), "в {} нет сэмплов", path.display());
     let window = rec.selection.clone().unwrap_or_else(|| whole_recording(&rec));
-    let run = measure_run(&rec, &window, channel)?;
+    Ok((rec, window))
+}
+
+fn measure(
+    dir: &Path,
+    num: u32,
+    channel: Channel,
+    label: fmt::Arguments<'_>,
+) -> anyhow::Result<RunMeasurement> {
+    let (rec, window) = read_run(dir, num)?;
+    let run = measure_run(&rec, &window, channel).with_context(|| format!("запись {num:03}"))?;
+    print_run(label, &window, run);
+    Ok(run)
+}
+
+fn print_run(label: fmt::Arguments<'_>, window: &Selection, run: RunMeasurement) {
     println!(
-        "{num:03}: окно {:.2}–{:.2} с, {} обор., {:.1} об/мин, 1× {:.1} LSB @ {:.1}°",
+        "{label} · окно {:.2}–{:.2} с, {} обор., {:.1} об/мин, 1× {:.1} LSB @ {:.1}°",
         window.t_from,
         window.t_to,
         run.revolutions,
@@ -74,20 +199,35 @@ fn measure(dir: &Path, num: u32, channel: Channel) -> anyhow::Result<RunMeasurem
         run.vector.amplitude,
         run.vector.phase_deg().rem_euclid(360.0),
     );
-    Ok(run)
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    anyhow::ensure!(cli.trial_mass > 0.0, "масса пробного груза должна быть > 0");
-    let channel = match cli.channel {
-        ChannelArg::Ch0 => Channel::Ch0,
-        ChannelArg::Ch1 => Channel::Ch1,
-    };
+    match cli.command {
+        Some(Command::TwoPlane(args)) => two_plane(&cli.dir, args),
+        None => one_plane(&cli.dir, cli.one_plane),
+    }
+}
 
-    let initial = measure(&cli.dir, cli.initial, channel)?;
-    let with_trial = measure(&cli.dir, cli.with_trial, channel)?;
-    let trial = TrialWeight::new(cli.trial_mass, AngleDeg::new(cli.trial_angle).to_radians());
+fn trial_weight(mass: f64, angle: f64) -> anyhow::Result<TrialWeight> {
+    anyhow::ensure!(
+        mass.is_finite() && mass > 0.0,
+        "масса пробного груза должна быть конечной и больше нуля"
+    );
+    anyhow::ensure!(angle.is_finite(), "угол пробного груза должен быть конечным");
+    Ok(TrialWeight::new(mass, AngleDeg::new(angle).to_radians()))
+}
+
+fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
+    let initial = args.initial.expect("начальный пуск обязателен");
+    let with_trial = args.with_trial.expect("пробный пуск обязателен");
+    let trial = trial_weight(
+        args.trial_mass.expect("масса обязательна"),
+        args.trial_angle.expect("угол обязателен"),
+    )?;
+    let channel = args.channel.into();
+    let initial = measure(dir, initial, channel, format_args!("{initial:03}"))?;
+    let with_trial = measure(dir, with_trial, channel, format_args!("{with_trial:03}"))?;
     let result = balance_1plane(&initial, &with_trial, trial)?;
 
     println!(
@@ -105,5 +245,82 @@ fn main() -> anyhow::Result<()> {
         "Корректирующий груз: {} (пробный груз снять, угол от метки против вращения)",
         result.correction
     );
+    Ok(())
+}
+
+fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
+    let runs = [args.initial, args.trial1, args.trial2]
+        .into_iter()
+        .chain(args.control);
+    let mut numbers = HashSet::new();
+    for run in runs {
+        anyhow::ensure!(
+            run.as_slice().len() == args.initial.as_slice().len(),
+            "укажите для всех пусков либо по одной записи с ch0/ch1, либо по паре записей опор"
+        );
+        for &number in run.as_slice() {
+            anyhow::ensure!(
+                numbers.insert(number),
+                "запись {number:03} назначена несколько раз"
+            );
+        }
+    }
+    anyhow::ensure!(
+        args.channel.is_none() || matches!(args.initial, RunNumbers::Separate(_)),
+        "--channel применяется только для пар записей с перестановкой датчика"
+    );
+    let weights = [
+        trial_weight(args.trial1_mass, args.trial1_angle)?,
+        trial_weight(args.trial2_mass, args.trial2_angle)?,
+    ];
+    let channel = args.channel.unwrap_or(ChannelArg::Ch0).into();
+    let runs = TwoPlaneMeasurements {
+        initial: args.initial.measure(dir, channel)?,
+        trials:  [
+            args.trial1.measure(dir, channel)?,
+            args.trial2.measure(dir, channel)?,
+        ],
+        control: args.control.map(|run| run.measure(dir, channel)).transpose()?,
+    };
+    if let Some(warning) = runs.rpm_warning() {
+        eprintln!("ВНИМАНИЕ. {warning}");
+    }
+    let balance = runs.balance(weights, None)?;
+    let diag = balance.diagnostics;
+    println!(
+        "Обусловленность матрицы κ_F = {:.2} · {}",
+        diag.condition_number, diag.quality
+    );
+    if let Some(warning) = diag.matrix_warning() {
+        eprintln!("ВНИМАНИЕ. {warning}");
+    }
+    for (i, ratios) in diag.trial_ratios().into_iter().enumerate() {
+        let [first, second] = ratios.map(|ratio| {
+            if ratio.is_finite() {
+                format!("{:.0} %", ratio * 100.0)
+            } else {
+                "начальная амплитуда ≈ 0".into()
+            }
+        });
+        println!("Отклик груза {} · опора 1 {first}, опора 2 {second}", i + 1);
+    }
+    println!("Снимите пробный груз. Углы отсчитываются от метки против вращения.");
+    for (i, correction) in balance.correction.into_iter().enumerate() {
+        println!("Корректирующий груз в плоскости {} · {correction}°", i + 1);
+    }
+    if let Some(control) = balance.control {
+        for (i, ratio) in control.residual_ratios.into_iter().enumerate() {
+            if let Some(ratio) = ratio {
+                println!(
+                    "Остаток на опоре {} · {:.2} % начальной амплитуды",
+                    i + 1,
+                    ratio * 100.0
+                );
+            }
+        }
+        for (i, trim) in control.trim.into_iter().enumerate() {
+            println!("Докоррекция в плоскости {} · {trim}°", i + 1);
+        }
+    }
     Ok(())
 }

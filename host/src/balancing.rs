@@ -22,9 +22,14 @@ use vibro_analysis::balance::influence::{
     BalanceError,
     Correction,
     InfluenceCoefficient,
+    InfluenceMatrix,
     TrialQuality,
     TrialWeight,
+    TwoPlaneDiagnostics,
+    TwoPlaneRuns,
     check_trial_response,
+    diagnose_2planes,
+    solve_2planes,
 };
 use vibro_analysis::math::complex::VibroVector;
 use vibro_analysis::signal::pll::{
@@ -49,6 +54,8 @@ use crate::recording_file::{
 pub enum RunError {
     /// В записи нет сэмплов.
     EmptyRecording,
+    /// PGA должен быть ненулевым для приведения амплитуды к PGA 1.
+    ZeroPga,
     /// PLL нужно хотя бы три метки оборота, чтобы получить два полных оборота.
     TooFewKeyphasorMarks { found: usize },
     /// В окне нет ни одного оборота, обе границы которого лежат в записи.
@@ -59,6 +66,7 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RunError::EmptyRecording => write!(f, "в записи нет сэмплов"),
+            RunError::ZeroPga => write!(f, "в записи указан PGA 0"),
             RunError::TooFewKeyphasorMarks { found } => {
                 write!(f, "в записи {found} меток оборота, нужно хотя бы 3")
             }
@@ -109,9 +117,26 @@ pub fn measure_run(
     window: &Selection,
     channel: Channel,
 ) -> Result<RunMeasurement, RunError> {
+    let [measurement] = measure_channels(rec, window, [channel])?;
+    Ok(measurement)
+}
+
+/// Опора 1 — ch0, опора 2 — ch1. Обе опоры используют одни обороты и окно.
+pub fn measure_run_pair(rec: &Recording, window: &Selection) -> Result<[RunMeasurement; 2], RunError> {
+    measure_channels(rec, window, [Channel::Ch0, Channel::Ch1])
+}
+
+fn measure_channels<const N: usize>(
+    rec: &Recording,
+    window: &Selection,
+    channels: [Channel; N],
+) -> Result<[RunMeasurement; N], RunError> {
     let Some(first) = rec.samples.first() else {
         return Err(RunError::EmptyRecording);
     };
+    if rec.pga == 0 {
+        return Err(RunError::ZeroPga);
+    }
     if rec.kp_ticks.len() < 3 {
         return Err(RunError::TooFewKeyphasorMarks {
             found: rec.kp_ticks.len(),
@@ -121,25 +146,25 @@ pub fn measure_run(
     let pll = run_pll(&rec.kp_ticks, &PllParams::default_16mhz());
     // Без invert_ch0 и velocity_sensor: см. конвенцию в заголовке модуля.
     let points = order_track(&rec.samples, &pll, first.tick, SYSTIMER_HZ, rec.pga, false, false);
-    let in_window: Vec<f64> = points
+    let (revolutions, rpm_sum) = points
         .iter()
         .filter(|p| p.t_mid >= window.t_from && p.t_mid <= window.t_to)
-        .map(|p| p.rpm)
-        .collect();
-    if in_window.is_empty() {
+        .fold((0, 0.0), |(count, sum), point| (count + 1, sum + point.rpm));
+    if revolutions == 0 {
         return Err(RunError::NoFullRevolutionInWindow {
             window: window.clone(),
         });
     }
 
-    // Точки в окне есть — среднее существует.
-    let vector = mean_1x_in_range(&points, channel, window.t_from, window.t_to).unwrap();
-    let rpm = in_window.iter().sum::<f64>() / in_window.len() as f64;
-    Ok(RunMeasurement {
-        vector,
-        revolutions: in_window.len(),
-        rpm: Rpm::new(rpm),
-    })
+    let rpm = Rpm::new(rpm_sum / revolutions as f64);
+    Ok(channels.map(|channel| {
+        RunMeasurement {
+            vector: mean_1x_in_range(&points, channel, window.t_from, window.t_to)
+                .expect("в окне есть точки для среднего"),
+            revolutions,
+            rpm,
+        }
+    }))
 }
 
 /// Результат одноплоскостной балансировки.
@@ -185,6 +210,88 @@ pub fn balance_with_influence(
         trial_quality,
         rpm_change,
     })
+}
+
+/// Для каждого состояния ротора измерены опоры в порядке [1, 2].
+pub struct TwoPlaneMeasurements {
+    pub initial: [RunMeasurement; 2],
+    /// Пуски с одним пробным грузом: сначала плоскость 1, затем плоскость 2.
+    pub trials:  [[RunMeasurement; 2]; 2],
+    pub control: Option<[RunMeasurement; 2]>,
+}
+
+pub struct TwoPlaneBalance {
+    pub correction:  [Correction; 2],
+    pub influence:   InfluenceMatrix,
+    pub diagnostics: TwoPlaneDiagnostics,
+    pub control:     Option<TwoPlaneControl>,
+}
+
+pub struct TwoPlaneControl {
+    /// В долях начальной амплитуды на той же опоре, если она отличается от нуля.
+    pub residual_ratios: [Option<f64>; 2],
+    pub trim:            [Correction; 2],
+}
+
+impl TwoPlaneMeasurements {
+    pub fn balance(
+        &self,
+        [trial_1, trial_2]: [TrialWeight; 2],
+        saved: Option<InfluenceMatrix>,
+    ) -> Result<TwoPlaneBalance, BalanceError> {
+        let vectors = |run: [RunMeasurement; 2]| run.map(|m| m.vector);
+        let runs = TwoPlaneRuns {
+            v0: vectors(self.initial),
+            v1: vectors(self.trials[0]),
+            v2: vectors(self.trials[1]),
+            trial_1,
+            trial_2,
+        };
+        let (influence, correction, diagnostics) = match saved {
+            Some(matrix) => (matrix, matrix.correction(runs.v0)?, matrix.diagnose(&runs)),
+            None => {
+                (
+                    InfluenceMatrix::from_runs(&runs)?,
+                    solve_2planes(&runs)?,
+                    diagnose_2planes(&runs),
+                )
+            }
+        };
+        let control = self
+            .control
+            .map(|control| {
+                let [v1, v2] = vectors(control);
+                let residual_ratio = |v: VibroVector, initial: VibroVector| {
+                    (initial.amplitude > 1e-10).then(|| v.amplitude / initial.amplitude)
+                };
+                Ok(TwoPlaneControl {
+                    residual_ratios: [residual_ratio(v1, runs.v0[0]), residual_ratio(v2, runs.v0[1])],
+                    trim:            influence.correction([v1, v2])?,
+                })
+            })
+            .transpose()?;
+        Ok(TwoPlaneBalance {
+            correction,
+            influence,
+            diagnostics,
+            control,
+        })
+    }
+
+    pub fn rpm_warning(&self) -> Option<String> {
+        let reference = self.initial[0].rpm.as_f64();
+        let max_change = self
+            .initial
+            .iter()
+            .chain(self.trials.iter().flatten())
+            .chain(self.control.iter().flatten())
+            .map(|m| ((m.rpm.as_f64() - reference) / reference).abs())
+            .fold(0.0, f64::max);
+        (max_change > 0.01).then(|| format!(
+            "Обороты отличаются от начального замера на опоре 1 до {:.1} %. Проверьте применимость матрицы.",
+            max_change * 100.0
+        ))
+    }
 }
 
 #[cfg(test)]

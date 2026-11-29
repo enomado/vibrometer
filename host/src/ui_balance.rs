@@ -39,6 +39,8 @@ use vibro_types::{
 
 use crate::recording::Shared;
 
+mod two_planes;
+
 const SESSION_FILENAME: &str = "balance-session.json";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,17 +90,21 @@ impl RunRef {
         shared: &Mutex<Shared>,
         channel: Channel,
     ) -> anyhow::Result<RunMeasurement> {
+        let rec = self.recording(dir, shared)?;
+        measure_run(&rec, &self.window, channel).with_context(|| format!("запись {}", self.filename))
+    }
+
+    fn recording(&self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<Recording> {
         self.check_file(dir)?;
         // Снять копию под мьютексом. PLL и IQ не должны удерживать очередь приёма TCP.
-        let rec = shared
+        shared
             .lock()
             .unwrap()
             .recordings
             .iter()
             .find(|rec| rec.filename == self.filename)
             .cloned()
-            .with_context(|| format!("запись {} не загружена в приёмник", self.filename))?;
-        measure_run(&rec, &self.window, channel).with_context(|| format!("запись {}", self.filename))
+            .with_context(|| format!("запись {} не загружена в приёмник", self.filename))
     }
 }
 
@@ -109,6 +115,23 @@ struct TrialLoad {
 }
 
 impl TrialLoad {
+    fn parse(mass: &str, angle: &str) -> anyhow::Result<Self> {
+        let mass = mass
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .context("Введите массу пробного груза в граммах")?;
+        let angle = angle
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .context("Введите угол пробного груза в градусах")?;
+        Ok(Self {
+            mass_g:    MassGrams::new(mass),
+            angle_deg: AngleDeg::new(angle),
+        })
+    }
+
     fn weight(self) -> anyhow::Result<TrialWeight> {
         let mass = self.mass_g.as_f64();
         ensure!(
@@ -219,6 +242,8 @@ pub(crate) struct BalancePanel {
     influence:       Option<InfluenceCoefficient>,
     report:          Option<Report>,
     status:          Option<Result<String, String>>,
+    show_two_planes: bool,
+    two_planes:      two_planes::Panel,
 }
 
 impl BalancePanel {
@@ -235,33 +260,20 @@ impl BalancePanel {
             influence: None,
             report: None,
             status: None,
+            show_two_planes: false,
+            two_planes: two_planes::Panel::default(),
         }
     }
 
     fn setup(&self) -> anyhow::Result<Setup> {
         let initial = self.initial.clone().context("Назначьте начальный пуск")?;
         let with_trial = self.with_trial.clone().context("Назначьте пробный пуск")?;
-        let mass = self
-            .mass
-            .trim()
-            .replace(',', ".")
-            .parse()
-            .context("Введите массу пробного груза в граммах")?;
-        let angle = self
-            .angle
-            .trim()
-            .replace(',', ".")
-            .parse()
-            .context("Введите угол пробного груза в градусах")?;
         Ok(Setup {
             initial,
             with_trial,
             control: self.control.clone(),
             channel: self.channel,
-            trial: TrialLoad {
-                mass_g:    MassGrams::new(mass),
-                angle_deg: AngleDeg::new(angle),
-            },
+            trial: TrialLoad::parse(&self.mass, &self.angle)?,
         })
     }
 
@@ -283,19 +295,11 @@ impl BalancePanel {
             setup,
             influence: report.balance.influence.components(),
         };
-        // Записать новый JSON целиком до замены предыдущего файла сеанса.
-        let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), &session)?;
-        temp.as_file().sync_all()?;
-        temp.persist(self.dir.join(SESSION_FILENAME))?;
-        Ok(())
+        save_session(&self.dir, SESSION_FILENAME, &session)
     }
 
     fn load(&mut self, shared: &Mutex<Shared>) -> anyhow::Result<()> {
-        let path = self.dir.join(SESSION_FILENAME);
-        let json = fs::read(&path).with_context(|| format!("не удалось открыть {}", path.display()))?;
-        let Session { setup, influence } =
-            serde_json::from_slice(&json).context("не удалось прочитать JSON сеанса")?;
+        let Session { setup, influence } = load_session(&self.dir, SESSION_FILENAME)?;
         let influence = InfluenceCoefficient::from_components(influence)?;
         let report = setup.evaluate(&self.dir, shared, Some(influence))?;
         // Меняем текущий сеанс только после проверки всех ссылок и расчёта.
@@ -325,19 +329,28 @@ impl BalancePanel {
             RunRef::capture(shared.recordings.get(idx)?, selection)
         });
         let mut open = self.open;
-        egui::Window::new("Одноплоскостная балансировка")
+        egui::Window::new("Балансировка ротора")
             .id(egui::Id::unique("balance_panel"))
             .open(&mut open)
             .default_width(530.0)
+            .default_height(730.0)
             .vscroll(true)
             .show(ctx, |ui| self.ui(ui, current.as_ref(), shared));
         self.open = open;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, current: Option<&RunRef>, shared: &Mutex<Shared>) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.show_two_planes, false, "Одна плоскость");
+            ui.selectable_value(&mut self.show_two_planes, true, "Две плоскости");
+        });
         ui.label("Выберите запись. Участок на графике выделяется перетаскиванием с Shift. Без выделения используется вся запись.");
         if let Some(run) = current {
             ui.label(format!("Выбрана {}", run.label()));
+        }
+        if self.show_two_planes {
+            self.two_planes.ui(ui, current, &self.dir, shared);
+            return;
         }
         let mut calibration_changed = false;
         egui::Grid::new("balance_runs").show(ui, |ui| {
@@ -355,25 +368,7 @@ impl BalancePanel {
             calibration_changed |= ui.radio_value(&mut self.channel, Channel::Ch1, "ch1").changed();
         });
         ui.label("Углы грузов отсчитываются от метки оборота против вращения. Сохраняйте радиус установки.");
-        ui.horizontal(|ui| {
-            ui.label("Пробный груз");
-            calibration_changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.mass)
-                        .desired_width(65.0)
-                        .hint_text("Масса"),
-                )
-                .changed();
-            ui.label("г");
-            calibration_changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.angle)
-                        .desired_width(65.0)
-                        .hint_text("Угол"),
-                )
-                .changed();
-            ui.label("°");
-        });
+        calibration_changed |= trial_fields(ui, "Пробный груз", &mut self.mass, &mut self.angle);
         if calibration_changed {
             self.influence = None;
             self.report = None;
@@ -400,18 +395,61 @@ impl BalancePanel {
                 );
             }
         });
-        match &self.status {
-            Some(Ok(message)) => {
-                ui.label(message);
-            }
-            Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            None => {}
-        }
+        show_status(ui, &self.status);
         if let Some(report) = &self.report {
             report.show(ui);
         }
+    }
+}
+
+fn save_session(dir: &Path, filename: &str, session: &impl Serialize) -> anyhow::Result<()> {
+    // Сначала записываем JSON целиком, затем заменяем предыдущий сеанс.
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), session)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dir.join(filename))?;
+    Ok(())
+}
+
+fn load_session<T: serde::de::DeserializeOwned>(dir: &Path, filename: &str) -> anyhow::Result<T> {
+    let path = dir.join(filename);
+    let json = fs::read(&path).with_context(|| format!("не удалось открыть {}", path.display()))?;
+    serde_json::from_slice(&json).context("не удалось прочитать JSON сеанса")
+}
+
+fn trial_fields(ui: &mut egui::Ui, label: &str, mass: &mut String, angle: &mut String) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mass_changed = ui
+            .add(
+                egui::TextEdit::singleline(mass)
+                    .desired_width(65.0)
+                    .hint_text("Масса"),
+            )
+            .changed();
+        ui.label("г");
+        let angle_changed = ui
+            .add(
+                egui::TextEdit::singleline(angle)
+                    .desired_width(65.0)
+                    .hint_text("Угол"),
+            )
+            .changed();
+        ui.label("°");
+        mass_changed || angle_changed
+    })
+    .inner
+}
+
+fn show_status(ui: &mut egui::Ui, status: &Option<Result<String, String>>) {
+    match status {
+        Some(Ok(message)) => {
+            ui.label(message);
+        }
+        Some(Err(error)) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        None => {}
     }
 }
 
@@ -508,6 +546,10 @@ impl Report {
 mod rig;
 
 #[cfg(test)]
+#[path = "../tests/support/two_plane_rig.rs"]
+mod two_plane_rig;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -522,6 +564,7 @@ mod tests {
         Mass,
         Rig,
     };
+    use super::two_plane_rig::TwoPlaneRig;
     use super::*;
     use crate::VibroApp;
 
@@ -551,7 +594,7 @@ mod tests {
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(1200.0, 800.0),
+                        egui::vec2(1200.0, 1000.0),
                     )),
                     events,
                     ..Default::default()
@@ -746,5 +789,107 @@ mod tests {
         assert!(
             matches!(&ui.app.balance.status, Some(Err(error)) if error.contains("012.parquet") && error.contains("недоступна"))
         );
+    }
+
+    fn two_plane_panel(dir: &Path, rig: &TwoPlaneRig, moved_sensor: bool) -> Harness {
+        let mut shared = Shared::new();
+        shared.recordings = rig
+            .write_runs(dir, moved_sensor)
+            .iter()
+            .map(|rec| load_recording(&dir.join(&rec.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        assert!(ui.app.balance.show_two_planes);
+        if moved_sensor {
+            ui.click("Перестановка датчика", 0);
+        }
+        let run_count = if moved_sensor { 6 } else { 3 };
+        for i in 0..run_count {
+            let selection = ui.app.shared.lock().unwrap().recordings[i].selection.clone();
+            ui.view_run(i, selection);
+            ui.click("Назначить", i);
+        }
+        for (field, value) in [("Масса", "3"), ("Угол", "60"), ("Масса", "3,5"), ("Угол", "110")]
+        {
+            ui.click(field, 0);
+            ui.frame(vec![egui::Event::Text(value.into())]);
+        }
+        ui.click("Рассчитать", 0);
+        ui
+    }
+
+    fn assert_rendered_weight(output: &egui::FullOutput, label: &str, mass_g: f64, angle_deg: f64) {
+        let prefix = format!("{label} · ");
+        let weight = text_shapes(output)
+            .find_map(|shape| shape.galley.job.text.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("нет поля {label}"));
+        let (mass, angle) = weight.trim_end_matches('°').split_once(" г @ ").unwrap();
+        assert!(
+            (mass.parse::<f64>().unwrap() - mass_g).abs() < 0.02,
+            "{label} · {weight}"
+        );
+        assert!(
+            (angle.parse::<f64>().unwrap() - angle_deg).abs() < 0.5,
+            "{label} · {weight}"
+        );
+    }
+
+    #[test]
+    fn balance_panel_moves_sensor_and_reuses_saved_matrix_for_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut ui = two_plane_panel(dir, &TwoPlaneRig::new(), true);
+        let output = ui.frame(Vec::new());
+        assert_rendered_weight(&output, "Корректирующий груз в плоскости 1", 4.0, 20.0);
+        assert_rendered_weight(&output, "Корректирующий груз в плоскости 2", 2.5, 135.0);
+        ui.click("Сохранить JSON", 0);
+        let path = dir.join("balance-2planes-session.json");
+        let mut session: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let initial = &session["setup"]["calibration"][0];
+        assert_eq!(initial["first"]["filename"], "030.parquet");
+        assert_eq!(initial["second"]["filename"], "031.parquet");
+        assert_eq!(initial["second"]["window"]["t_from"], 0.34);
+
+        let shared = ui.app.shared.clone();
+        let mut ui = Harness::new(dir, shared);
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.click("Открыть JSON", 0);
+        for i in 6..8 {
+            ui.view_run(i, None);
+            ui.click("Назначить", i);
+        }
+        ui.click("Рассчитать", 0);
+        let output = ui.frame(Vec::new());
+        assert!(text_shapes(&output).any(|shape| shape.galley.job.text.starts_with("Остаток")));
+        assert_rendered_weight(&output, "Докоррекция в плоскости 1", 0.5, 20.0);
+        assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.5, 135.0);
+        ui.click("Сохранить JSON", 0);
+        session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut matrix: [[[f64; 2]; 2]; 2] = serde_json::from_value(session["influence"].clone()).unwrap();
+        for component in matrix.iter_mut().flatten().flatten() {
+            *component *= 2.0;
+        }
+        session["influence"] = serde_json::to_value(matrix).unwrap();
+        fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
+        ui.click("Открыть JSON", 0);
+        let output = ui.frame(Vec::new());
+        assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.25, 135.0);
+    }
+
+    #[test]
+    fn balance_panel_warns_about_poor_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = two_plane_panel(dir.path(), &TwoPlaneRig::nearly_singular(), false);
+        let output = ui.frame(Vec::new());
+        assert!(text_shapes(&output).any(|shape| {
+            shape
+                .galley
+                .job
+                .text
+                .contains("Матрица коэффициентов влияния плохо обусловлена")
+        }));
     }
 }
