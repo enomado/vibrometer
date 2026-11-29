@@ -18,6 +18,7 @@ use vibro_receiver::capture_summary::{
     VERIFIED_RANGES_TITLE,
     VerifiedRangeRow,
 };
+use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::Selection;
 
 use super::{
@@ -272,42 +273,74 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
 
                     let marks = summary.epoch_keyphasor_counts(&view.kp_ticks);
                     ui.label(format!("Периоды захвата · {}", marks.between_label()));
-                    match summary.periods_with_interval_stats() {
-                        Ok(periods) => {
-                            for (period, intervals) in periods {
-                                let label = period.label_with_interval_stats(intervals, &marks);
-                                let Some(intervals) = intervals else {
-                                    ui.label(label);
-                                    continue;
-                                };
-                                if ui
-                                    .link(label)
-                                    .on_hover_text("Показать максимальный интервал на графике")
-                                    .clicked()
-                                {
-                                    let (from, to) = intervals.longest_interval().into_inner();
-                                    let times = capture_mark_times(&(from..to), &recording_ticks)
-                                        .expect("оба сэмпла входят в запись");
-                                    interval = Some(CaptureMark {
-                                        from:       times.start,
-                                        to:         times.end,
-                                        label:      format!(
-                                            "Максимальный интервал эпохи · тики соседних сэмплов {from}–{to}"
-                                        ),
-                                        is_warning: false,
-                                    });
-                                }
-                            }
-                        }
+                    let (periods, issue) = match summary.periods_with_interval_stats() {
+                        Ok(periods) => (periods, None),
                         Err(issue) => {
-                            for period in summary.periods() {
-                                ui.label(period.label_with_keyphasor_count(&marks));
-                            }
-                            ui.colored_label(
-                                ui.visuals().warn_fg_color,
-                                format!("Интервалы между сэмплами по эпохам неизвестны · {issue}"),
-                            );
+                            let periods = summary.periods().into_iter().map(|period| (period, None));
+                            (periods.collect(), Some(issue))
                         }
+                    };
+                    for (period, intervals) in periods {
+                        let label = if issue.is_some() {
+                            period.label_with_keyphasor_count(&marks)
+                        } else {
+                            period.label_with_interval_stats(intervals, &marks)
+                        };
+                        if let Some(intervals) = intervals {
+                            if ui
+                                .link(label)
+                                .on_hover_text("Показать максимальный интервал на графике")
+                                .clicked()
+                            {
+                                let (from, to) = intervals.longest_interval().into_inner();
+                                let times = capture_mark_times(&(from..to), &recording_ticks)
+                                    .expect("оба сэмпла входят в запись");
+                                interval = Some(CaptureMark {
+                                    from:       times.start,
+                                    to:         times.end,
+                                    label:      format!(
+                                        "Максимальный интервал эпохи · тики соседних сэмплов {from}–{to}"
+                                    ),
+                                    is_warning: false,
+                                });
+                            }
+                        } else {
+                            ui.label(label);
+                        }
+                        let first_saturated =
+                            [(Channel::Ch0, "ch0"), (Channel::Ch1, "ch1")].map(|(channel, name)| {
+                                period
+                                    .first_saturated_tick(channel)
+                                    .filter(|tick| recording_ticks.contains(tick))
+                                    .map(|tick| (name, tick))
+                            });
+                        if first_saturated.iter().any(Option::is_some) {
+                            ui.horizontal_wrapped(|ui| {
+                                for (name, tick) in first_saturated.into_iter().flatten() {
+                                    let label =
+                                        format!("{name} · первый предельный отсчёт ADS1256 · тик {tick}");
+                                    if ui
+                                        .link(&label)
+                                        .on_hover_text("Показать отсчёт на графике")
+                                        .clicked()
+                                    {
+                                        let time = super::seconds(tick, *recording_ticks.start());
+                                        interval = Some(CaptureMark {
+                                            from: time,
+                                            to: time,
+                                            label,
+                                            is_warning: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if let Some(issue) = issue {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("Интервалы между сэмплами по эпохам неизвестны · {issue}"),
+                        );
                     }
                     if let Some(losses) = summary.losses() {
                         ui.separator();

@@ -756,7 +756,16 @@ impl RpmMatches {
         };
         let mut chosen = None;
         for window in &self.windows {
-            let mut label = format!("{:.3}–{:.3} с", window.bounds.t_from, window.bounds.t_to);
+            // Оба канала окна используют одни и те же обороты.
+            let speed = window.measurement(Channel::Ch0);
+            let change = relative_rpm_change(self.reference, speed.rpm) * 100.0;
+            let mut label = format!(
+                "{:.3}–{:.3} с · от начальных оборотов {change:+.2} %",
+                window.bounds.t_from, window.bounds.t_to
+            );
+            if let Some(warning) = speed.rpm_range_warning(self.reference) {
+                write!(label, "\n{warning}").unwrap();
+            }
             for &(channel_label, channel) in channels {
                 let run = window.measurement(channel);
                 write!(
@@ -2727,6 +2736,75 @@ mod tests {
     }
 
     #[test]
+    fn rpm_matches_show_range_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = steady_rig::recording_with_two_plateaus();
+        let trial = steady_rig::recording_with_speed_excursion_and_short_plateau();
+        initial.filename = "initial.parquet".into();
+        let [initial_window, _] = steady_rig::plateau_windows();
+        let mut shared = Shared::new();
+        for rec in [initial, trial] {
+            let path = dir.path().join(&rec.filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let reference = measure_run(&shared.recordings[0], &initial_window, Channel::Ch0)
+            .unwrap()
+            .rpm;
+        let windows = find_steady_windows(
+            &shared.recordings[1],
+            RunLimits::default().with_reference_rpm(reference),
+        )
+        .unwrap();
+        let [excursion, steady] = windows.as_slice() else {
+            panic!("ожидались два плато, найдено {}", windows.len());
+        };
+        let speed = excursion.measurement(Channel::Ch0);
+        let clean_speed = steady.measurement(Channel::Ch0);
+        assert!(speed.rpm.as_f64() < clean_speed.rpm.as_f64());
+        assert!(speed.rpm.as_f64() > 2970.0);
+        assert!(speed.rpm_min.as_f64() < 2970.0);
+        assert!((2970.0..=3030.0).contains(&clean_speed.rpm_min.as_f64()));
+        assert!((2970.0..=3030.0).contains(&clean_speed.rpm_max.as_f64()));
+
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(initial_window));
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        ui.view_run(1, None);
+        ui.click("⋯", 0);
+        ui.click("Подобрать по оборотам", 0);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&steady.bounds));
+        let output = ui.frame(Vec::new());
+        let rows = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|text| text.contains(" · от начальных оборотов "))
+            .collect::<Vec<_>>();
+        let [excursion_label, steady_label] = rows.as_slice() else {
+            panic!("ожидались две строки подбора, показаны {rows:?}");
+        };
+        let delta = (speed.rpm.as_f64() / reference.as_f64() - 1.0) * 100.0;
+        assert!(excursion_label.starts_with(&format!(
+            "{:.3}–{:.3} с · от начальных оборотов {delta:+.2} %\nчасть оборотов вне допуска ±1.0 % от 3000.0 об/мин · диапазон {:.1}–{:.1} об/мин\n",
+            excursion.bounds.t_from,
+            excursion.bounds.t_to,
+            speed.rpm_min.as_f64(),
+            speed.rpm_max.as_f64(),
+        )));
+        assert!(steady_label.starts_with(&format!(
+            "{:.3}–{:.3} с · от начальных оборотов +0.00 %\nch0 · ",
+            steady.bounds.t_from, steady.bounds.t_to,
+        )));
+        assert!(!steady_label.contains("вне допуска"));
+        ui.click(excursion_label, 0);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&excursion.bounds));
+        assert_eq!(
+            ui.app.balance.with_trial.assigned.unwrap().window,
+            excursion.bounds
+        );
+    }
+
+    #[test]
     fn balance_panel_assigns_shorter_matching_plateau() {
         const WARNING: &str = "Насыщение ADS1256 · число предельных отсчётов 2";
         let dir = tempfile::tempdir().unwrap();
@@ -2748,14 +2826,14 @@ mod tests {
             [&long, &short].map(|window| measure_run(&shared.recordings[1], window, Channel::Ch0).unwrap());
         let [long_label, short_label] = [(&long, long_run), (&short, short_run)].map(|(bounds, run)| {
             format!(
-                "{:.3}–{:.3} с\nch0 · {run} · разброс IQ {:.2} LSB",
+                "{:.3}–{:.3} с · от начальных оборотов +0.00 %\nch0 · {run} · разброс IQ {:.2} LSB",
                 bounds.t_from, bounds.t_to, run.iq_std
             )
         });
         let [long_ch1_label, short_ch1_label] = [&long, &short].map(|bounds| {
             let run = measure_run(&shared.recordings[1], bounds, Channel::Ch1).unwrap();
             format!(
-                "{:.3}–{:.3} с\nch1 · {run} · разброс IQ {:.2} LSB",
+                "{:.3}–{:.3} с · от начальных оборотов +0.00 %\nch1 · {run} · разброс IQ {:.2} LSB",
                 bounds.t_from, bounds.t_to, run.iq_std
             )
         });

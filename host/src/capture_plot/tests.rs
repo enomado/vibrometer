@@ -1073,6 +1073,56 @@ fn capture_epoch_saturation_counts_panel() {
 }
 
 #[test]
+fn capture_plot_jumps_to_saturation() {
+    let mut rec = recording_with_epoch_saturation_counts();
+    let boundary = rec.samples.partition_point(|sample| sample.tick < BOUNDARY);
+    rec.samples[boundary].ch1.0 -= 1;
+    let selection = window_between(BASE + 2 * REV, BASE + 8 * REV);
+    rec.selection = Some(selection.clone());
+    let window = window_between(BOUNDARY + REV, BOUNDARY + 7 * REV);
+    let rec = parquet_round_trip(&rec);
+    let targets = [
+        ("ch0", BASE),
+        ("ch1", BOUNDARY - 16_000),
+        ("ch0", BOUNDARY),
+        ("ch1", BOUNDARY + 16_000),
+    ];
+    let links =
+        targets.map(|(channel, tick)| format!("{channel} · первый предельный отсчёт ADS1256 · тик {tick}"));
+    let (_, output) = render(rec.clone(), false, &[SUMMARY_TITLE]);
+    let visible_links = text_shapes(&output)
+        .map(|shape| shape.galley.text())
+        .filter(|text| text.contains(" · первый предельный отсчёт ADS1256 · "))
+        .collect::<Vec<_>>();
+    assert_eq!(visible_links, links);
+
+    for ((_, tick), label) in targets.into_iter().zip(links) {
+        let (app, output) = render_with_chart(rec.clone(), false, &[SUMMARY_TITLE, &label], |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                seconds(END, BASE),
+            );
+        });
+        let expected = seconds(tick, BASE);
+        assert_eq!(app.chart.locked_cursor_t, Some(expected));
+        let marker = app.chart.capture_focus.as_ref().unwrap();
+        assert_eq!((marker.from, marker.to), (expected, expected));
+        assert_eq!(marker.label, label);
+        assert!(marker.is_warning);
+        assert!(graph_lines(&output, WARNING_COLOR).next().is_some());
+        assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.channel, Channel::Ch1);
+        assert_eq!(estimate.window, window);
+        assert!(estimate.result.is_ok());
+    }
+}
+
+#[test]
 fn longest_epoch_interval_navigation() {
     // Между эпохами интервал больше обоих максимумов внутри эпох.
     let rec = recording_with_epoch_interval_stats();
