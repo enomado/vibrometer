@@ -356,7 +356,7 @@ impl Panel {
             })
             .transpose()?;
         let source = RunSource { dir, shared };
-        let history = History::restore(history, |runs| {
+        let history = History::restore(history, |runs, _installed| {
             report
                 .as_ref()
                 .expect("для истории рассчитана калибровка")
@@ -474,7 +474,7 @@ impl Panel {
         }
         let control_ready = self.control.first.assigned.is_some()
             && (self.acquisition == Acquisition::Together || self.control.second.assigned.is_some());
-        if control_ready && self.installed.ui(ui) {
+        if control_ready && self.installed.ui(ui).clicked() {
             self.status = self.add_control(dir, shared).err().map(|e| Err(format!("{e:#}")));
         }
         show_status(ui, &self.status);

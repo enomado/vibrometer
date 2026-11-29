@@ -41,6 +41,7 @@ pub enum BalanceError {
     TrialResponseTooWeak,
     InvalidInfluenceCoefficient,
     NonFiniteCorrection,
+    NonFiniteResidual,
     SingularMatrix,
 }
 
@@ -57,6 +58,7 @@ impl std::fmt::Display for BalanceError {
                 write!(f, "коэффициент влияния должен быть конечным и ненулевым")
             }
             BalanceError::NonFiniteCorrection => write!(f, "не удалось получить конечную массу коррекции"),
+            BalanceError::NonFiniteResidual => write!(f, "не удалось получить конечный прогноз 1×"),
             BalanceError::SingularMatrix => {
                 write!(
                     f,
@@ -169,6 +171,20 @@ impl InfluenceCoefficient {
 
     pub fn components(self) -> [f64; 2] {
         [self.0.re, self.0.im]
+    }
+
+    /// Ожидаемый 1× = V₀ + α·ΣW при тех же оборотах и радиусе установки грузов.
+    pub fn predict_residual(
+        self,
+        initial: VibroVector,
+        installed: impl IntoIterator<Item = TrialWeight>,
+    ) -> Result<VibroVector, BalanceError> {
+        let weight: Complex64 = installed.into_iter().map(TrialWeight::to_complex).sum();
+        let predicted = VibroVector::from_complex(initial.to_complex() + self.0 * weight);
+        if !predicted.amplitude.is_finite() {
+            return Err(BalanceError::NonFiniteResidual);
+        }
+        Ok(predicted)
     }
 
     /// W = −V / α, где V — начальная или остаточная вибрация.

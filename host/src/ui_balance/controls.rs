@@ -7,6 +7,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use vibro_analysis::math::complex::VibroVector;
 
 use super::{
     Load,
@@ -94,7 +95,7 @@ impl<R, L, T> History<R, L, T> {
 impl<R, T, const N: usize> History<R, Installed<N>, T> {
     pub(super) fn restore(
         saved: SavedHistory<R, Installed<N>>,
-        mut evaluate: impl FnMut(&R) -> anyhow::Result<T>,
+        mut evaluate: impl FnMut(&R, &Installed<N>) -> anyhow::Result<T>,
     ) -> anyhow::Result<Self> {
         ensure!(
             saved
@@ -109,7 +110,7 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                 for load in entry.installed.iter().flatten() {
                     load.weight().context("Установленный груз")?;
                 }
-                evaluate(&entry.runs)
+                evaluate(&entry.runs, &entry.installed)
             })()
             .with_context(|| format!("Контрольный пуск {}", index + 1))?;
             entries.push((entry, result));
@@ -191,7 +192,8 @@ impl<const N: usize> InstalledFields<N> {
         Ok(installed)
     }
 
-    pub(super) fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let mut changed = false;
         for (plane, fields) in self.0.iter_mut().enumerate() {
             ui.push_id(plane, |ui| {
                 let label = if N == 1 {
@@ -207,7 +209,7 @@ impl<const N: usize> InstalledFields<N> {
                 for (index, field) in fields.iter_mut().enumerate() {
                     ui.push_id(index, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            trial_fields(ui, "Груз", &mut field.mass, &mut field.angle);
+                            changed |= trial_fields(ui, "Груз", &mut field.mass, &mut field.angle);
                             if ui.small_button("Убрать груз").clicked() {
                                 remove = Some(index);
                             }
@@ -216,13 +218,19 @@ impl<const N: usize> InstalledFields<N> {
                 }
                 if let Some(index) = remove {
                     fields.remove(index);
+                    changed = true;
                 }
                 if ui.small_button("Ещё груз").clicked() {
                     fields.push(LoadFields::default());
+                    changed = true;
                 }
             });
         }
-        ui.button("Добавить контрольный пуск").clicked()
+        let mut add = ui.button("Добавить контрольный пуск");
+        if changed {
+            add.mark_changed();
+        }
+        add
     }
 }
 
@@ -244,6 +252,35 @@ pub(super) fn residual_text(amplitude: f64, ratio: Option<f64>) -> String {
         format!(" ({:.2} % начальной)", ratio * 100.0)
     });
     format!("{amplitude:.2} LSB при PGA 1{ratio}")
+}
+
+pub(super) fn show_residual_comparison(
+    ui: &mut egui::Ui,
+    measured: VibroVector,
+    expected: Option<VibroVector>,
+    initial_amplitude: f64,
+) {
+    let text = |amplitude| {
+        let ratio = (initial_amplitude > 1e-10).then(|| amplitude / initial_amplitude);
+        residual_text(amplitude, ratio)
+    };
+    let vector_text = |vector: VibroVector| {
+        let value = text(vector.amplitude);
+        if vector.amplitude > 1e-10 {
+            format!("{value} · фаза {:.1}°", vector.phase_deg())
+        } else {
+            value
+        }
+    };
+    ui.label(format!("Остаток · {}", vector_text(measured)));
+    if let Some(expected) = expected {
+        ui.label(format!("Ожидаемый 1× · {}", vector_text(expected)));
+        let difference = (measured - expected).amplitude;
+        ui.label(format!("Расхождение 1× · {}", text(difference)))
+            .on_hover_text("Модуль разности измеренного и ожидаемого векторов 1×.");
+    } else {
+        ui.small("Для прогноза укажите установленные грузы и нажмите «Рассчитать».");
+    }
 }
 
 pub(super) fn new_session(ui: &mut egui::Ui) -> bool {

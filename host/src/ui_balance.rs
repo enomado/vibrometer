@@ -19,6 +19,7 @@ use vibro_analysis::balance::influence::{
     InfluenceCoefficient,
     TrialWeight,
 };
+use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::uncertainty::CorrectionUncertainty;
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
@@ -52,7 +53,7 @@ use self::controls::{
     SavedHistory,
     check_distinct,
     new_session,
-    residual_text,
+    show_residual_comparison,
 };
 use self::sessions::{
     Action,
@@ -305,6 +306,7 @@ struct Session {
 
 struct ControlResult {
     run:         RunMeasurement,
+    expected:    Option<VibroVector>,
     trim:        Correction,
     uncertainty: CorrectionUncertainty,
 }
@@ -329,6 +331,7 @@ impl Setup {
         dir: &Path,
         shared: &Mutex<Shared>,
         saved: Option<InfluenceCoefficient>,
+        installed: Option<&Installed<1>>,
     ) -> anyhow::Result<Report> {
         let trial = self.trial.weight()?;
         let initial = self
@@ -356,7 +359,7 @@ impl Setup {
             .as_ref()
             .map(|run| {
                 report
-                    .measure_control(run, self.channel, &source)
+                    .measure_control(run, self.channel, &source, installed)
                     .context("Контрольный пуск")
             })
             .transpose()?;
@@ -425,11 +428,11 @@ impl BalancePanel {
         })
     }
 
-    fn calculate(&mut self, shared: &Mutex<Shared>) -> anyhow::Result<()> {
+    fn calculate(&mut self, shared: &Mutex<Shared>, installed: Option<&Installed<1>>) -> anyhow::Result<()> {
         let mut setup = self.setup()?;
         setup.control = self.control.assigned.clone();
         check_distinct(setup.runs().chain(self.history.runs()))?;
-        let report = setup.evaluate(&self.dir, shared, self.influence)?;
+        let report = setup.evaluate(&self.dir, shared, self.influence, installed)?;
         self.influence = Some(report.balance.influence);
         self.report = Some(report);
         Ok(())
@@ -442,7 +445,7 @@ impl BalancePanel {
             .assigned
             .clone()
             .context("Назначьте контрольный пуск")?;
-        self.calculate(shared)?;
+        self.calculate(shared, Some(&installed))?;
         let result = self.report.as_mut().unwrap().control.take().unwrap();
         self.history.push(run, installed, result);
         self.control = RunSlot::default();
@@ -482,18 +485,18 @@ impl BalancePanel {
         let report = (!history.is_empty())
             .then(|| {
                 check_distinct(runs())?;
-                setup.evaluate(&self.dir, shared, Some(influence))
+                setup.evaluate(&self.dir, shared, Some(influence), None)
             })
             .transpose()?;
         let source = RunSource {
             dir: &self.dir,
             shared,
         };
-        let history = History::restore(history, |run| {
+        let history = History::restore(history, |run, installed| {
             report
                 .as_ref()
                 .expect("для истории рассчитана калибровка")
-                .measure_control(run, setup.channel, &source)
+                .measure_control(run, setup.channel, &source, Some(installed))
         })?;
         self.initial.assign(Some(setup.initial));
         self.with_trial.assign(Some(setup.with_trial));
@@ -625,7 +628,11 @@ impl BalancePanel {
         let action = ui
             .horizontal_wrapped(|ui| {
                 if ui.button("Рассчитать").clicked() {
-                    self.status = self.calculate(shared).err().map(|e| Err(format!("{e:#}")));
+                    let installed = self.installed.parse().ok();
+                    self.status = self
+                        .calculate(shared, installed.as_ref())
+                        .err()
+                        .map(|e| Err(format!("{e:#}")));
                 }
                 self.sessions
                     .ui(ui, &self.dir, Mode::OnePlane, self.report.is_some())
@@ -645,8 +652,16 @@ impl BalancePanel {
             *self = fresh;
             return;
         }
-        if self.control.assigned.is_some() && self.installed.ui(ui) {
-            self.status = self.add_control(shared).err().map(|e| Err(format!("{e:#}")));
+        if self.control.assigned.is_some() {
+            let action = self.installed.ui(ui);
+            if action.changed()
+                && let Some(control) = self.report.as_mut().and_then(|r| r.control.as_mut())
+            {
+                control.expected = None;
+            }
+            if action.clicked() {
+                self.status = self.add_control(shared).err().map(|e| Err(format!("{e:#}")));
+            }
         }
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
@@ -821,13 +836,27 @@ impl Report {
         run: &RunRef,
         channel: Channel,
         source: &RunSource<'_>,
+        installed: Option<&Installed<1>>,
     ) -> anyhow::Result<ControlResult> {
         let run = run.measure(source.dir, source.shared, channel)?;
         let (trim, uncertainty) = self
             .balance
             .trim(&self.initial, &self.with_trial, &run, self.trial)?;
+        let expected = installed
+            .map(|[loads]| {
+                let weights = loads
+                    .iter()
+                    .map(|load| load.weight())
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                self.balance
+                    .influence
+                    .predict_residual(self.initial.vector, weights)
+                    .context("Прогноз контрольного пуска")
+            })
+            .transpose()?;
         Ok(ControlResult {
             run,
+            expected,
             trim,
             uncertainty,
         })
@@ -858,9 +887,7 @@ impl Report {
 
 impl ControlResult {
     fn show_residual(&self, ui: &mut egui::Ui, initial_amplitude: f64) {
-        let amplitude = self.run.vector.amplitude;
-        let ratio = (initial_amplitude > 1e-10).then(|| amplitude / initial_amplitude);
-        ui.label(format!("Остаток · {}", residual_text(amplitude, ratio)));
+        show_residual_comparison(ui, self.run.vector, self.expected, initial_amplitude);
     }
 
     fn show_trim(&self, ui: &mut egui::Ui) {
@@ -1650,6 +1677,7 @@ mod tests {
                 "нет поля {label}"
             );
         }
+        assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
 
         ui.click("Обновить сеанс", 0);
         let mut session: Session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1657,6 +1685,8 @@ mod tests {
         session.influence = session.influence.map(|part| 2.0 * part);
         fs::write(dir.join(LEGACY_ONE_PLANE), serde_json::to_vec(&session).unwrap()).unwrap();
         ui.open_legacy(LEGACY_ONE_PLANE);
+        ui.fill("Масса", "3,5");
+        ui.fill("Угол", "20");
         ui.click("Рассчитать", 0);
         let trim = ui
             .app
@@ -1669,10 +1699,59 @@ mod tests {
             .unwrap()
             .trim;
         assert_correction(trim, 0.25, 20.0);
+        let output = ui.frame(Vec::new());
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[450.0]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[525.0]);
 
         ui.open_session(first);
         ui.fill("Масса", "3,5");
         ui.fill("Угол", "20");
+        ui.click("Рассчитать", 0);
+        let output = ui.frame(Vec::new());
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[0.0]);
+        let predicted = text_shapes(&output)
+            .find(|shape| shape.galley.job.text.starts_with("Ожидаемый 1× · "))
+            .unwrap();
+        // Нуль сигнала стенда отстаёт от метки на один из 40 сэмплов оборота (+9°).
+        assert!(
+            predicted.galley.job.text.ends_with("фаза -46.0°"),
+            "{}",
+            predicted.galley.job.text
+        );
+        let measured = ui
+            .app
+            .balance
+            .report
+            .as_ref()
+            .unwrap()
+            .control
+            .as_ref()
+            .unwrap()
+            .run
+            .vector;
+
+        ui.fill("20", "50");
+        let output = ui.frame(Vec::new());
+        assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
+        ui.click("Рассчитать", 0);
+        let output = ui.frame(Vec::new());
+        let control = ui.app.balance.report.as_ref().unwrap().control.as_ref().unwrap();
+        assert_eq!(control.run.vector, measured);
+        // Модель датчика даёт компоненты вектора при поворотах на 0° и 90°.
+        let wrong_load = Mass {
+            angle_deg: 50.0,
+            ..installed
+        };
+        let reference = |psi| rig.displacement(&[unbalance, wrong_load], psi);
+        let expected = reference(0.0).hypot(reference(TAU / 4.0));
+        // Расстояние — хорда между двумя откликами одного и того же груза.
+        let difference = 2.0 * rig.gain * installed.grams * 15_f64.to_radians().sin();
+        assert_shown_amplitudes(&output, "Остаток · ", &[75.0]);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[expected]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[difference]);
+
+        ui.fill("50", "20");
         ui.click("Добавить контрольный пуск", 0);
         let second_control_window = Selection {
             t_from: 0.35,
@@ -1702,6 +1781,8 @@ mod tests {
         ui.open_session(first);
         let output = ui.scroll_down("Рассчитать");
         assert_shown_amplitudes(&output, "Остаток · ", &[75.0, 30.0]);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0, 30.0]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[0.0, 0.0]);
         let installed = text_shapes(&output)
             .filter_map(|text| text.galley.job.text.strip_prefix("Установлено · "))
             .collect::<Vec<_>>();
