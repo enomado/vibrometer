@@ -132,23 +132,35 @@ pub(crate) fn draw_polar_view(
 
 pub(crate) fn draw_balance_polar(
     ui: &mut egui::Ui,
-    initial: VibroVector,
-    trial: VibroVector,
+    calibration: &[(&str, VibroVector)],
     control: Option<VibroVector>,
-    max_amp: f64,
+    control_history: impl Iterator<Item = VibroVector>,
 ) {
-    let vectors = [
-        ("Начальный", Some(initial), egui::Color32::from_rgb(100, 200, 100)),
-        ("Пробный", Some(trial), egui::Color32::from_rgb(100, 150, 255)),
-        ("Контрольный", control, egui::Color32::from_rgb(255, 174, 105)),
+    let calibration_colors = [
+        egui::Color32::from_rgb(100, 200, 100),
+        egui::Color32::from_rgb(100, 150, 255),
+        egui::Color32::from_rgb(210, 140, 240),
     ];
+    let control_color = egui::Color32::from_rgb(255, 174, 105);
+    // Масштаб учитывает всю историю. Выбор пуска меняет только контрольный вектор.
+    let max_amp = calibration
+        .iter()
+        .map(|&(_, vector)| vector)
+        .chain(control_history)
+        .chain(control)
+        .map(|vector| vector.amplitude)
+        .fold(1.0_f64, f64::max);
+    let vectors = calibration
+        .iter()
+        .enumerate()
+        .map(|(i, &(label, vector))| (label, vector, calibration_colors[i]))
+        .chain(control.map(|vector| ("Контрольный", vector, control_color)));
     ui.horizontal_wrapped(|ui| {
         let side = ui.available_width().min(220.0);
         let (painter, center, radius) = draw_polar_axes(ui, side, 0.0, false);
         ui.vertical(|ui| {
             ui.small(format!("Шкала до {max_amp:.2} LSB при PGA 1"));
             for (label, vector, color) in vectors {
-                let Some(vector) = vector else { continue };
                 let amplitude = vector.amplitude;
                 let phase = if amplitude > 0.0 {
                     let end =

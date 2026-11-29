@@ -940,19 +940,19 @@ impl Report {
             control.show_trim(ui);
         }
         ui.collapsing("Векторы пусков 1×", |ui| {
-            let initial = self.initial.vector;
-            let trial = self.with_trial.vector;
-            // Масштаб учитывает всю историю. Выбор пуска меняет только контрольный вектор.
-            let max_amp = history
+            let calibration = [
+                ("Начальный", self.initial.vector),
+                ("Пробный", self.with_trial.vector),
+            ];
+            let controls = history
                 .results()
                 .chain(self.control.as_ref())
-                .map(|control| control.run.vector.amplitude)
-                .fold(initial.amplitude.max(trial.amplitude).max(1.0), f64::max);
+                .map(|control| control.run.vector);
             let control = history
                 .selected_result()
                 .or(self.control.as_ref())
                 .map(|control| control.run.vector);
-            draw_balance_polar(ui, initial, trial, control, max_amp);
+            draw_balance_polar(ui, &calibration, control, controls);
         });
     }
 }
@@ -994,6 +994,7 @@ mod tests {
 
     use eframe::App as _;
     use vibro_analysis::balance::influence::TrialQuality;
+    use vibro_analysis::math::complex::VibroVector;
     use vibro_receiver::recording_file::{
         load_recording,
         write_parquet,
@@ -2117,6 +2118,159 @@ mod tests {
         }
         let length_ratio = small[2].length() / large[2].length();
         assert!((f64::from(length_ratio) - first_vector.amplitude / second_vector.amplitude).abs() < 0.001);
+    }
+
+    #[test]
+    fn two_plane_polar_keeps_each_support_scale_when_selecting_control() {
+        let vectors = [
+            [(600.0, 0.5), (350.0, -1.0)],
+            [(700.0, 1.4), (280.0, 1.3)],
+            [(540.0, -0.4), (570.0, -2.5)],
+            [(1200.0, -0.8), (220.0, 0.3)],
+            [(160.0, 2.2), (1700.0, 2.7)],
+        ]
+        .map(|pair| pair.map(|(amplitude, phase)| VibroVector::new(amplitude, phase)));
+        let signal = |vector: VibroVector, psi: f64| vector.amplitude * (psi - vector.phase).cos();
+        let scales = [vectors[3][0].amplitude, vectors[4][1].amplitude];
+
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let mut shared = Shared::new();
+            let [initial, trial1, trial2, first, second] = vectors
+                .into_iter()
+                .zip([30, 32, 34, 36, 38])
+                .map(|([first, second], number)| {
+                    let mut save = |mut rec: Recording, t_from| {
+                        // Общая заготовка ставит метку на один шаг раньше нуля ψ.
+                        // Для проверки абсолютного угла совмещаем метку с ψ = 0.
+                        let sample_step = rec.samples[1].tick - rec.samples[0].tick;
+                        for tick in &mut rec.kp_ticks {
+                            *tick += sample_step;
+                        }
+                        let path = dir.join(&rec.filename);
+                        write_parquet(&path, &rec);
+                        shared.recordings.push(load_recording(&path, None));
+                        RunRef::capture(&rec, Some(&Selection { t_from, t_to: 0.56 })).unwrap()
+                    };
+                    let rec = super::rig::recording(8, &format!("{number:03}.parquet"), 5, |psi| {
+                        [
+                            signal(first, psi),
+                            if moved_sensor { 0.0 } else { signal(second, psi) },
+                        ]
+                    });
+                    let first = save(rec, 0.30);
+                    let second = moved_sensor.then(|| {
+                        let name = format!("{:03}.parquet", number + 1);
+                        let rec = super::rig::recording(4, &name, 16, |psi| [signal(second, psi), 0.0]);
+                        save(rec, 0.34)
+                    });
+                    serde_json::json!({ "first": first, "second": second })
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let acquisition = if moved_sensor {
+                serde_json::json!({ "move_sensor": Channel::Ch0 })
+            } else {
+                serde_json::json!("together")
+            };
+            let session = serde_json::json!({
+                "setup": {
+                    "acquisition": acquisition,
+                    "calibration": [initial, trial1, trial2],
+                    "trials": [{ "mass_g": 3.0, "angle_deg": 60.0 }, { "mass_g": 3.5, "angle_deg": 110.0 }],
+                },
+                "influence": [[[150.0, 0.0], [85.0, 0.0]], [[55.0, 0.0], [130.0, 0.0]]],
+                "history": {
+                    "entries": [
+                        { "runs": first, "installed": [[], []] },
+                        { "runs": second, "installed": [[], []] },
+                    ],
+                    "selected": 1,
+                },
+            });
+            fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_legacy(LEGACY_TWO_PLANES);
+            ui.scroll_down("Рассчитать");
+            ui.click("Векторы пусков 1×", 0);
+
+            let check = |output: &egui::FullOutput, control: [VibroVector; 2]| {
+                assert_shown_amplitudes(output, "Шкала до ", &scales);
+                for (role, runs) in [
+                    ("Начальный", vectors[0]),
+                    ("Пробный 1", vectors[1]),
+                    ("Пробный 2", vectors[2]),
+                    ("Контрольный", control),
+                ] {
+                    let prefix = format!("{role} · ");
+                    let legends = text_shapes(output)
+                        .filter(|shape| {
+                            let text = &shape.galley.job.text;
+                            text.starts_with(&prefix) && text.contains(" LSB · фаза ")
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(legends.len(), 2, "{role}");
+                    for (support, (run, legend)) in runs.into_iter().zip(legends).enumerate() {
+                        let label = &legend.galley.job.text;
+                        let (amplitude, phase) = label
+                            .strip_prefix(&prefix)
+                            .unwrap()
+                            .split_once(" LSB · фаза ")
+                            .unwrap();
+                        assert!(
+                            (amplitude.parse::<f64>().unwrap() - run.amplitude).abs() < 0.15,
+                            "{label}"
+                        );
+                        let phase = phase.trim_end_matches('°').parse::<f64>().unwrap().to_radians();
+                        let direction = |phase: f64| egui::vec2(phase.sin() as f32, -phase.cos() as f32);
+                        let expected = direction(run.phase);
+                        assert!((direction(phase) - expected).length() < 0.002, "{label}");
+
+                        // Цвет легенды связывает подпись с лучом. У каждой опоры своё внешнее кольцо.
+                        let color = legend.galley.job.sections[0].format.color;
+                        let points = output
+                            .shapes
+                            .iter()
+                            .filter_map(|clipped| {
+                                match &clipped.shape {
+                                    egui::Shape::LineSegment { points, stroke }
+                                        if stroke.color == color && stroke.width == 3.0 =>
+                                    {
+                                        Some(points)
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .nth(support)
+                            .unwrap();
+                        let radius = output
+                            .shapes
+                            .iter()
+                            .find_map(|clipped| {
+                                match &clipped.shape {
+                                    egui::Shape::Circle(circle)
+                                        if circle.center == points[0] && circle.stroke.width == 1.5 =>
+                                    {
+                                        Some(circle.radius)
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .unwrap();
+                        let relative_ray = (points[1] - points[0]) / radius;
+                        let expected_ray = expected * (run.amplitude / scales[support]) as f32;
+                        assert!((relative_ray - expected_ray).length() < 0.001, "{label}");
+                    }
+                }
+            };
+            check(&ui.scroll_down("Векторы пусков 1×"), vectors[4]);
+            ui.click("Контрольный пуск 1", 0);
+            check(&ui.frame(Vec::new()), vectors[3]);
+        }
     }
 
     const TWO_PLANE_SCATTER: [[f64; 2]; 4] = [[12.0, 36.0], [18.0, 50.0], [30.0, 65.0], [24.0, 50.0]];

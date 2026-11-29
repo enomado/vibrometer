@@ -58,6 +58,7 @@ use super::{
     trial_fields,
 };
 use crate::recording::Shared;
+use crate::ui_polar::draw_balance_polar;
 
 const CALIBRATION_LABELS: [&str; 3] = ["Начальный", "Пробный 1", "Пробный 2"];
 
@@ -524,7 +525,7 @@ impl Panel {
         }
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
-            report.show(ui);
+            report.show(ui, &self.history);
             let initial_rpm = Some(report.measurements.initial[0].rpm);
             self.history.show(
                 ui,
@@ -596,7 +597,7 @@ impl Report {
         Ok(ControlResult { measured, expected })
     }
 
-    fn show(&self, ui: &mut egui::Ui) {
+    fn show(&self, ui: &mut egui::Ui, history: &History<RunRefs, Installed<2>, ControlResult>) {
         ui.separator();
         let diag = self.balance.diagnostics;
         ui.label(format!(
@@ -634,6 +635,24 @@ impl Report {
                     });
                 }
                 ui.end_row();
+            }
+        });
+        ui.collapsing("Векторы пусков 1×", |ui| {
+            let [initial, trial1, trial2] = CALIBRATION_LABELS;
+            let selected = history.selected_result().or(self.control.as_ref());
+            for (support, initial_run) in self.measurements.initial.iter().enumerate() {
+                ui.strong(format!("Опора {}", support + 1));
+                let calibration = [
+                    (initial, initial_run.vector),
+                    (trial1, self.measurements.trials[0][support].vector),
+                    (trial2, self.measurements.trials[1][support].vector),
+                ];
+                let controls = history
+                    .results()
+                    .chain(self.control.as_ref())
+                    .map(|control| control.measured.runs[support].vector);
+                let control = selected.map(|control| control.measured.runs[support].vector);
+                draw_balance_polar(ui, &calibration, control, controls);
             }
         });
     }
