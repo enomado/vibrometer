@@ -1154,8 +1154,15 @@ mod tests {
     use vibro_analysis::balance::influence::TrialQuality;
     use vibro_analysis::math::complex::VibroVector;
     use vibro_receiver::balancing::session::{
+        Acquisition,
+        ControlIndex,
+        Entry,
         OnePlaneSession as Session,
         OnePlaneSetup as Setup,
+        RunRefs,
+        SavedHistory,
+        TwoPlaneSession,
+        TwoPlaneSetup,
     };
     use vibro_receiver::balancing::{
         TwoPlaneMeasurements,
@@ -1171,7 +1178,11 @@ mod tests {
         measure_recording,
         measure_recording_with_revolutions,
     };
-    use vibro_types::AngleDeg;
+    use vibro_types::{
+        AngleDeg,
+        MassGrams,
+        SampleRateHz,
+    };
 
     use super::capture_rig::{
         BASE,
@@ -3313,6 +3324,235 @@ mod tests {
         rec
     }
 
+    fn write_adjacent_control(dir: &Path, number: u32, signal: [[f64; 2]; 2], half_speed: bool) -> RunRef {
+        let name = format!("{number:03}.parquet");
+        let mut rec = super::rig::recording(16, &name, 5, |psi| {
+            signal.map(|[amplitude, scatter]| amplitude * psi.cos() + iq_perturbation(psi, scatter))
+        });
+        let rate_factor = if half_speed { 2 } else { 1 };
+        for sample in &mut rec.samples {
+            sample.tick *= rate_factor;
+        }
+        for tick in &mut rec.kp_ticks {
+            *tick *= rate_factor;
+        }
+        rec.sample_rate = SampleRateHz((2000 / rate_factor) as u16);
+        let window = Selection {
+            t_from: 0.30 * rate_factor as f64,
+            t_to:   0.56 * rate_factor as f64,
+        };
+        write_parquet(&dir.join(name), &rec);
+        RunRef::capture(&rec, Some(&window)).unwrap()
+    }
+
+    fn adjacent_control_interval(amplitude: f64, perturbation: f64) -> [f64; 2] {
+        // Два возмущённых оборота из 12 дают выборочное СКО A·√(2/11).
+        let spread = perturbation * (2.0_f64 / 11.0).sqrt();
+        [amplitude - spread, amplitude + spread]
+    }
+
+    #[test]
+    fn compare_adjacent_controls_one_plane() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = session_rig::write_fixture(dir);
+        // Сеанс использует ch1. Порядок добавления отличается от порядка имён файлов.
+        session.history.entries = [
+            (24, [600.0, 40.0], false),
+            (23, [250.0, 60.0], false),
+            (21, [215.0, 50.0], false),
+            (22, [20.0, 0.0], true),
+        ]
+        .map(|(number, signal, half_speed)| {
+            Entry {
+                runs:      write_adjacent_control(dir, number, [[50.0, 0.0], signal], half_speed),
+                installed: [Vec::new()],
+            }
+        })
+        .into();
+        let file = SessionFile::Named(SessionName::parse(session_rig::NAME).unwrap());
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.app.balance.open = true;
+        let warning = ui.ctx.global_style().visuals.warn_fg_color;
+        let mut select = |index| {
+            session.history.selected = Some(ControlIndex(index));
+            session_rig::write_session(dir, &session);
+            ui.app.balance.load(&file, &ui.app.shared).unwrap();
+            ui.frame(Vec::new());
+            ui.frame(Vec::new())
+        };
+        let first = select(0);
+        let comparisons: Vec<_> = text_shapes(&first)
+            .map(|shape| shape.galley.text())
+            .filter(|label| label.starts_with("Сравнение 1×"))
+            .collect();
+        assert_eq!(
+            comparisons,
+            ["Сравнение 1× · у первого контрольного пуска нет предыдущего"]
+        );
+
+        let second_interval = adjacent_control_interval(250.0, 60.0);
+        assert_amplitude_comparison(
+            &select(1),
+            "Сравнение 1× · пуск 1 → 2 · ",
+            "снижение различимо",
+            [adjacent_control_interval(600.0, 40.0), second_interval],
+            warning,
+        );
+        assert_amplitude_comparison(
+            &select(2),
+            "Сравнение 1× · пуск 2 → 3 · ",
+            "интервалы перекрываются",
+            [second_interval, adjacent_control_interval(215.0, 50.0)],
+            warning,
+        );
+        assert_adjacent_rpm_mismatch(&select(3), "Сравнение 1× · пуск 3 → 4 · ", warning);
+    }
+
+    fn assert_adjacent_rpm_mismatch(output: &egui::FullOutput, prefix: &str, warning: egui::Color32) {
+        let mut lines = text_shapes(output)
+            .filter_map(|shape| shape.galley.text().strip_prefix(prefix).map(|text| (shape, text)));
+        let (shape, text) = lines.next().unwrap_or_else(|| panic!("нет строки {prefix}"));
+        assert_eq!(
+            text,
+            "пуски несопоставимы · обороты 3000.0 → 1500.0 об/мин (-50.00 %, превышен допуск ±1.0 %)"
+        );
+        assert_eq!(shape.galley.job.sections[0].format.color, warning);
+        assert!(lines.next().is_none(), "{prefix}");
+    }
+
+    #[test]
+    fn compare_adjacent_controls_two_plane() {
+        let rig = TwoPlaneRig::new();
+        for moved_sensor in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let acquisition = if moved_sensor {
+                Acquisition::MoveSensor(Channel::Ch0)
+            } else {
+                Acquisition::Together
+            };
+            let setup = TwoPlaneSetup {
+                acquisition,
+                calibration: [
+                    ([None, None], 30),
+                    ([Some(TRIALS[0]), None], 32),
+                    ([None, Some(TRIALS[1])], 34),
+                ]
+                .map(|(load, number)| {
+                    let mut runs = rig
+                        .run(load, moved_sensor, number, [0.0; 2])
+                        .into_iter()
+                        .map(|rec| {
+                            write_parquet(&dir.join(&rec.filename), &rec);
+                            RunRef::capture(&rec, rec.selection.as_ref()).unwrap()
+                        });
+                    RunRefs {
+                        first:  runs.next().unwrap(),
+                        second: runs.next(),
+                    }
+                }),
+                control: None,
+                trials: TRIALS.map(|mass| {
+                    Load {
+                        mass_g:    MassGrams::new(mass.grams),
+                        angle_deg: AngleDeg::new(mass.angle_deg),
+                    }
+                }),
+            };
+            let calibration = setup.calibrate(None, |run| run.recording_parquet(dir)).unwrap();
+            let controls = [
+                ([600.0, 40.0], [250.0, 60.0]),
+                ([250.0, 60.0], [215.0, 50.0]),
+                ([120.0, 0.0], [80.0, 0.0]),
+            ];
+            let mut session = TwoPlaneSession {
+                setup,
+                influence: calibration.balance.influence.components(),
+                history: SavedHistory {
+                    entries:  controls
+                        .into_iter()
+                        .zip([40, 42, 44])
+                        .map(|((first, second), number)| {
+                            let runs = if moved_sensor {
+                                RunRefs {
+                                    first:  write_adjacent_control(dir, number, [first, [0.0; 2]], false),
+                                    second: Some(write_adjacent_control(
+                                        dir,
+                                        number + 1,
+                                        [second, [0.0; 2]],
+                                        number == 44,
+                                    )),
+                                }
+                            } else {
+                                RunRefs {
+                                    first:  write_adjacent_control(dir, number, [first, second], false),
+                                    second: None,
+                                }
+                            };
+                            Entry {
+                                runs,
+                                installed: [Vec::new(), Vec::new()],
+                            }
+                        })
+                        .collect(),
+                    selected: Some(ControlIndex(1)),
+                },
+            };
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let shared = Arc::new(Mutex::new(shared));
+            for index in 1..=1 + usize::from(moved_sensor) {
+                session.history.selected = Some(ControlIndex(index));
+                fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+                let mut ui = Harness::new(dir, shared.clone());
+                ui.click("Балансировка", 0);
+                ui.click("Две плоскости", 0);
+                ui.open_legacy(LEGACY_TWO_PLANES);
+                let warning = ui.ctx.global_style().visuals.warn_fg_color;
+                let output = ui.scroll_down("Рассчитать");
+                let common_interval = adjacent_control_interval(250.0, 60.0);
+                if index == 1 {
+                    assert_amplitude_comparison(
+                        &output,
+                        "Сравнение 1× · пуск 1 → 2 · опора 1 · ",
+                        "снижение различимо",
+                        [adjacent_control_interval(600.0, 40.0), common_interval],
+                        warning,
+                    );
+                    assert_amplitude_comparison(
+                        &output,
+                        "Сравнение 1× · пуск 1 → 2 · опора 2 · ",
+                        "интервалы перекрываются",
+                        [common_interval, adjacent_control_interval(215.0, 50.0)],
+                        warning,
+                    );
+                } else {
+                    assert_amplitude_comparison(
+                        &output,
+                        "Сравнение 1× · пуск 2 → 3 · опора 1 · ",
+                        "снижение различимо",
+                        [common_interval, [120.0; 2]],
+                        warning,
+                    );
+                    assert_adjacent_rpm_mismatch(&output, "Сравнение 1× · пуск 2 → 3 · опора 2 · ", warning);
+                }
+            }
+        }
+    }
+
     fn vector_with_response(initial: VibroVector, re: f64, im: f64) -> VibroVector {
         let x = initial.amplitude * initial.phase.cos() + re;
         let y = initial.amplitude * initial.phase.sin() + im;
@@ -3583,6 +3823,7 @@ mod tests {
         ui.open_session(name);
         let output = ui.frame(Vec::new());
         assert_residual_history(&ui, &output, amplitudes, 1);
+        ui.scroll("Векторы пусков 1×", -100.0);
         ui.click("Контрольный пуск 2", 0);
         ui.click("Векторы пусков 1×", 0);
 
@@ -3739,8 +3980,9 @@ mod tests {
                 );
             };
             check(&ui.scroll_down("Векторы пусков 1×"), vectors[4], second_expected);
+            ui.scroll("История остатка 1× · LSB при PGA 1", -100.0);
             ui.click("Контрольный пуск 1", 0);
-            let output = ui.frame(Vec::new());
+            let output = ui.scroll("Контрольный пуск 1", 100.0);
             check(&output, vectors[3], first_expected);
             assert_residual_history(&ui, &output, amplitudes, 1);
         }

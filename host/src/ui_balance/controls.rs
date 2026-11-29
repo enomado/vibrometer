@@ -1,7 +1,6 @@
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::math::complex::VibroVector;
-use vibro_receiver::balancing::ResidualPrediction;
 use vibro_receiver::balancing::session::{
     ControlIndex,
     Entry,
@@ -14,6 +13,11 @@ use vibro_receiver::balancing::uncertainty::{
     AmplitudeInterval,
     ResidualComparison,
     disk_phase_half_width,
+};
+use vibro_receiver::balancing::{
+    MAX_BALANCE_RPM_CHANGE,
+    ResidualPrediction,
+    relative_rpm_change,
 };
 use vibro_receiver::run_estimate::RunMeasurement;
 
@@ -147,6 +151,38 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                     }
                 });
             });
+
+        let Some(ControlIndex(current)) = self.selected else {
+            return;
+        };
+        let Some(previous) = current.checked_sub(1) else {
+            ui.label("Сравнение 1× · у первого контрольного пуска нет предыдущего");
+            return;
+        };
+        let previous_runs = measure(&self.entries[previous].1);
+        let current_runs = measure(&self.entries[current].1);
+        for (support, (before, after)) in previous_runs.iter().zip(&current_runs).enumerate() {
+            let mut label = format!("Сравнение 1× · пуск {} → {} · ", previous + 1, current + 1);
+            if N > 1 {
+                label.push_str(&format!("опора {} · ", support + 1));
+            }
+            let change = relative_rpm_change(before.rpm, after.rpm);
+            if change.abs() > MAX_BALANCE_RPM_CHANGE {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "{label}пуски несопоставимы · обороты {:.1} → {:.1} об/мин ({:+.2} %, превышен допуск ±{:.1} %)",
+                        before.rpm.as_f64(),
+                        after.rpm.as_f64(),
+                        change * 100.0,
+                        MAX_BALANCE_RPM_CHANGE * 100.0,
+                    ),
+                );
+            } else {
+                let comparison = AmplitudeComparison::between(before, after);
+                show_amplitude_comparison(ui, format!("{label}{comparison}"), &comparison);
+            }
+        }
     }
 
     fn is_selected(&self, index: usize) -> bool {
@@ -294,6 +330,16 @@ pub(super) fn amplitude_comparison_text(support: Option<usize>, comparison: &Amp
     format!("Изменение 1× · {support}{comparison}")
 }
 
+fn show_amplitude_comparison(ui: &mut egui::Ui, text: String, comparison: &AmplitudeComparison) {
+    let mut label = egui::RichText::new(text);
+    if !comparison.is_decrease() {
+        label = label.color(ui.visuals().warn_fg_color);
+    }
+    ui.label(label).on_hover_text(
+        "Интервалы амплитуды пусков построены по радиусам разброса IQ отдельных оборотов. Изменение различимо, если интервалы лежат строго друг за другом.",
+    );
+}
+
 pub(super) fn show_prediction_preview(
     prediction: ResidualPrediction,
     ui: &mut egui::Ui,
@@ -356,13 +402,7 @@ pub(super) fn show_residual_comparison(
             .on_hover_text("Модуль разности векторов 1× и оценка её разброса по IQ отдельных оборотов.");
     }
     let comparison = AmplitudeComparison::between(initial, control);
-    let mut label = egui::RichText::new(amplitude_comparison_text(support, &comparison));
-    if !comparison.is_decrease() {
-        label = label.color(ui.visuals().warn_fg_color);
-    }
-    ui.label(label).on_hover_text(
-        "Интервалы амплитуды начального и контрольного пусков построены по радиусам разброса IQ отдельных оборотов. Изменение различимо, если интервалы лежат строго друг за другом.",
-    );
+    show_amplitude_comparison(ui, amplitude_comparison_text(support, &comparison), &comparison);
 }
 
 pub(super) fn new_session(ui: &mut egui::Ui) -> bool {
