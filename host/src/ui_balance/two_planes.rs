@@ -14,13 +14,15 @@ use vibro_analysis::balance::influence::InfluenceMatrix;
 use vibro_receiver::balancing::{
     TwoPlaneBalance,
     TwoPlaneMeasurements,
-    measure_run_pair,
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::{
+    RunChannels,
     RunRef,
+    RunSlot,
+    RunSource,
     TrialLoad,
     load_session,
     run_row,
@@ -43,8 +45,8 @@ enum Acquisition {
 
 #[derive(Default)]
 struct RunSlots {
-    first:  Option<RunRef>,
-    second: Option<RunRef>,
+    first:  RunSlot,
+    second: RunSlot,
 }
 
 impl RunSlots {
@@ -54,12 +56,28 @@ impl RunSlots {
         role: &str,
         acquisition: Acquisition,
         current: Option<&RunRef>,
+        source: &RunSource<'_>,
     ) -> bool {
         match acquisition {
-            Acquisition::Together => run_row(ui, role, &mut self.first, current),
-            Acquisition::MoveSensor(_) => {
-                let first = run_row(ui, &format!("{role} · опора 1"), &mut self.first, current);
-                let second = run_row(ui, &format!("{role} · опора 2"), &mut self.second, current);
+            Acquisition::Together => run_row(ui, role, &mut self.first, current, RunChannels::Pair, source),
+            Acquisition::MoveSensor(channel) => {
+                let channels = RunChannels::Single(channel);
+                let first = run_row(
+                    ui,
+                    &format!("{role} · опора 1"),
+                    &mut self.first,
+                    current,
+                    channels,
+                    source,
+                );
+                let second = run_row(
+                    ui,
+                    &format!("{role} · опора 2"),
+                    &mut self.second,
+                    current,
+                    channels,
+                    source,
+                );
                 first || second
             }
         }
@@ -68,6 +86,7 @@ impl RunSlots {
     fn run(&self, role: &str, acquisition: Acquisition) -> anyhow::Result<RunRefs> {
         let first = self
             .first
+            .assigned
             .clone()
             .with_context(|| format!("{role}. Назначьте первую запись"))?;
         let second = match acquisition {
@@ -75,6 +94,7 @@ impl RunSlots {
             Acquisition::MoveSensor(_) => {
                 Some(
                     self.second
+                        .assigned
                         .clone()
                         .with_context(|| format!("{role}. Назначьте запись опоры 2"))?,
                 )
@@ -84,8 +104,8 @@ impl RunSlots {
     }
 
     fn control(&self, acquisition: Acquisition) -> anyhow::Result<Option<RunRefs>> {
-        let has_first = self.first.is_some();
-        let has_second = matches!(acquisition, Acquisition::MoveSensor(_)) && self.second.is_some();
+        let has_first = self.first.assigned.is_some();
+        let has_second = matches!(acquisition, Acquisition::MoveSensor(_)) && self.second.assigned.is_some();
         (has_first || has_second)
             .then(|| self.run("Контрольный пуск", acquisition))
             .transpose()
@@ -110,10 +130,7 @@ impl RunRefs {
         shared: &Mutex<Shared>,
     ) -> anyhow::Result<[RunMeasurement; 2]> {
         match (acquisition, &self.second) {
-            (Acquisition::Together, None) => {
-                let rec = self.first.recording(dir, shared)?;
-                self.first.measurement_context(measure_run_pair(&rec, &self.first.window))
-            }
+            (Acquisition::Together, None) => self.first.measure_pair(dir, shared),
             (Acquisition::MoveSensor(channel), Some(second)) => {
                 ensure!(
                     self.first.filename != second.filename,
@@ -131,10 +148,10 @@ impl RunRefs {
 
 impl From<RunRefs> for RunSlots {
     fn from(run: RunRefs) -> Self {
-        Self {
-            first:  Some(run.first),
-            second: run.second,
-        }
+        let mut slots = Self::default();
+        slots.first.assign(Some(run.first));
+        slots.second.assign(run.second);
+        slots
     }
 }
 
@@ -267,17 +284,19 @@ impl Panel {
         )
     }
 
-    fn load(&mut self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<()> {
+    fn load(&mut self, dir: &Path) -> anyhow::Result<()> {
         let Session { setup, influence } = load_session(dir, SESSION_FILENAME)?;
         let influence = InfluenceMatrix::from_components(influence)?;
-        let report = setup.evaluate(dir, shared, Some(influence))?;
+        for run in setup.references() {
+            run.check_file(dir)?;
+        }
         self.acquisition = setup.acquisition;
         self.calibration = setup.calibration.map(RunSlots::from);
         self.control = setup.control.map(RunSlots::from).unwrap_or_default();
         self.masses = setup.trials.map(|load| load.mass_g.as_f64().to_string());
         self.angles = setup.trials.map(|load| load.angle_deg.as_f64().to_string());
         self.influence = Some(influence);
-        self.report = Some(report);
+        self.report = None;
         Ok(())
     }
 
@@ -315,15 +334,17 @@ impl Panel {
             }
         }
         let mut calibration_changed = self.acquisition != old_acquisition;
-        egui::Grid::new("balance_two_plane_runs").show(ui, |ui| {
-            for (role, slot) in CALIBRATION_LABELS.into_iter().zip(&mut self.calibration) {
-                calibration_changed |= slot.ui(ui, role, self.acquisition, current);
-            }
-            if self.control.ui(ui, "Контрольный", self.acquisition, current) {
-                self.report = None;
-                self.status = None;
-            }
-        });
+        let source = RunSource { dir, shared };
+        for (role, slot) in CALIBRATION_LABELS.into_iter().zip(&mut self.calibration) {
+            calibration_changed |= slot.ui(ui, role, self.acquisition, current, &source);
+        }
+        if self
+            .control
+            .ui(ui, "Контрольный", self.acquisition, current, &source)
+        {
+            self.report = None;
+            self.status = None;
+        }
         ui.label("Пробный груз ставьте только в указанной плоскости. Углы — от метки против вращения. Сохраняйте радиус установки в каждой плоскости.");
         for (i, (mass, angle)) in self.masses.iter_mut().zip(&mut self.angles).enumerate() {
             calibration_changed |= trial_fields(ui, &format!("Груз в плоскости {}", i + 1), mass, angle);
@@ -350,7 +371,7 @@ impl Panel {
             }
             if ui.button("Открыть JSON").clicked() {
                 self.status = Some(
-                    self.load(dir, shared)
+                    self.load(dir)
                         .map(|()| format!("Сеанс загружен из {SESSION_FILENAME}"))
                         .map_err(|e| format!("Не удалось открыть сеанс: {e:#}")),
                 );
@@ -400,25 +421,10 @@ impl Report {
             ui.small("Добавьте эти грузы к установленной коррекции.");
         }
         egui::Grid::new("balance_two_plane_vectors").show(ui, |ui| {
-            ui.label("1× при PGA 1");
+            ui.label("");
             ui.strong("Опора 1");
             ui.strong("Опора 2");
             ui.end_row();
-            let calibration = std::iter::once(self.measurements.initial).chain(self.measurements.trials);
-            let runs = CALIBRATION_LABELS
-                .into_iter()
-                .zip(calibration)
-                .chain(self.measurements.control.map(|run| ("Контрольный", run)));
-            for (role, supports) in runs {
-                ui.label(role);
-                for m in supports {
-                    ui.vertical(|ui| {
-                        ui.label(m.to_string()).on_hover_text("± показывает разброс по оборотам.");
-                        ui.small(m.capture_report());
-                    });
-                }
-                ui.end_row();
-            }
             for (i, ratios) in diag.trial_ratios().into_iter().enumerate() {
                 ui.label(format!("Отклик груза {}", i + 1));
                 for ratio in ratios {
