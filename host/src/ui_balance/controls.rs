@@ -247,6 +247,13 @@ impl<const N: usize> Default for InstalledFields<N> {
 }
 
 impl<const N: usize> InstalledFields<N> {
+    pub(super) fn is_complete(&self) -> bool {
+        self.0
+            .iter()
+            .flatten()
+            .all(|field| !field.mass.trim().is_empty() && !field.angle.trim().is_empty())
+    }
+
     pub(super) fn parse(&self) -> anyhow::Result<Installed<N>> {
         let mut installed = std::array::from_fn(|_| Vec::new());
         for (plane, (loads, fields)) in installed.iter_mut().zip(&self.0).enumerate() {
@@ -256,7 +263,7 @@ impl<const N: usize> InstalledFields<N> {
                     load.weight()?;
                     Ok::<_, anyhow::Error>(load)
                 })()
-                .with_context(|| format!("Установленный груз в плоскости {}", plane + 1))?;
+                .with_context(|| format!("Груз в плоскости {}", plane + 1))?;
                 loads.push(load);
             }
         }
@@ -264,15 +271,23 @@ impl<const N: usize> InstalledFields<N> {
     }
 
     pub(super) fn ui(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let changed = self.show_loads(ui, "Фактически установленные грузы");
+        let mut add = ui.button("Добавить контрольный пуск");
+        if changed {
+            add.mark_changed();
+        }
+        add
+    }
+
+    pub(super) fn show_loads(&mut self, ui: &mut egui::Ui, label: &str) -> bool {
         let mut changed = false;
         for (plane, fields) in self.0.iter_mut().enumerate() {
             ui.push_id(plane, |ui| {
-                let label = if N == 1 {
-                    "Фактически установленные грузы".into()
+                if N == 1 {
+                    ui.label(label);
                 } else {
-                    format!("Фактически установленные грузы · плоскость {}", plane + 1)
-                };
-                ui.label(label);
+                    ui.label(format!("{label} · плоскость {}", plane + 1));
+                }
                 if fields.is_empty() {
                     ui.label("Без груза");
                 }
@@ -297,11 +312,7 @@ impl<const N: usize> InstalledFields<N> {
                 }
             });
         }
-        let mut add = ui.button("Добавить контрольный пуск");
-        if changed {
-            add.mark_changed();
-        }
-        add
+        changed
     }
 }
 

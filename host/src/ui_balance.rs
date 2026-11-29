@@ -3643,6 +3643,62 @@ mod tests {
     }
 
     #[test]
+    fn two_plane_panel_predicts_candidate_weights_before_a_control_run() {
+        let rig = TwoPlaneRig::new();
+        let check = |output: &egui::FullOutput, predicted: [(f64, f64); 2]| {
+            for (i, ((amplitude, phase), initial)) in predicted.into_iter().zip([434.63, 465.52]).enumerate()
+            {
+                let prefix = format!("Прогноз 1× · опора {} · ", i + 1);
+                assert_shown_amplitudes(output, &prefix, &[amplitude]);
+                let row = text_shapes(output)
+                    .find_map(|shape| shape.galley.text().strip_prefix(&prefix))
+                    .unwrap();
+                let (_, ratio) = row.split_once(" LSB при PGA 1 (").unwrap();
+                let (ratio, angle) = ratio.split_once(" % начальной) · фаза ").unwrap();
+                let actual_phase: f64 = angle.strip_suffix('°').unwrap().parse().unwrap();
+                assert!((actual_phase - phase).abs() < 0.1, "{row}");
+                assert!(
+                    (ratio.parse::<f64>().unwrap() - amplitude / initial * 100.0).abs() < 0.02,
+                    "{row}"
+                );
+            }
+            assert!(
+                text_shapes(output).all(|shape| !shape.galley.text().starts_with("Черновик контрольного"))
+            );
+        };
+
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ui = two_plane_panel(dir.path(), &rig, moved_sensor, [[0.0; 2]; 4]);
+            ui.scroll_down("Рассчитать");
+            ui.click("Прогноз остатка 1×", 0);
+            let output = ui.scroll_down("Прогноз остатка 1×");
+            assert_shown_amplitudes(&output, "Прогноз 1× · ", &[]);
+            for (mass, angle) in [("3.5", "20"), ("2", "135")] {
+                ui.fill("Масса", mass);
+                ui.fill("Угол", angle);
+            }
+            // Сумма проекций сил стенда по каждой опоре. Фазы включают сдвиг метки на 9°.
+            check(&ui.frame(Vec::new()), [(45.00, -76.0), (80.92, -149.8)]);
+            ui.fill("2", "3");
+            ui.fill("135", "150");
+            check(&ui.frame(Vec::new()), [(100.89, 1.1), (131.77, 120.5)]);
+
+            ui.click("Убрать груз", 1);
+            check(&ui.frame(Vec::new()), [(154.11, -179.1), (337.96, -136.2)]);
+            ui.fill("3.5", "0");
+            let output = ui.frame(Vec::new());
+            assert_shown_amplitudes(&output, "Прогноз 1× · ", &[]);
+            assert!(text_shapes(&output).any(|shape| {
+                shape
+                    .galley
+                    .text()
+                    .contains("масса груза должна быть конечной и больше нуля")
+            }));
+        }
+    }
+
+    #[test]
     fn two_plane_panel_shows_and_copies_each_trial_response() {
         let rig = TwoPlaneRig::new();
         let scatter = [[40.0, 30.0], [15.0, 420.0], [760.0, 20.0], [0.0, 0.0]];

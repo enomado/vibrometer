@@ -12,9 +12,11 @@ use serde::{
     Serialize,
 };
 use vibro_analysis::balance::influence::{
+    BalanceError,
     InfluenceMatrix,
     TrialWeight,
 };
+use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     TrialResponse,
@@ -40,6 +42,7 @@ use super::controls::{
     installed_weights,
     new_session,
     residual_text,
+    residual_vector_text,
     show_residual_comparison,
 };
 use super::sessions::{
@@ -248,6 +251,12 @@ struct ControlResult {
     expected: Option<[ResidualPrediction; 2]>,
 }
 
+#[derive(Default)]
+struct ResidualPreview {
+    open:  bool,
+    loads: InstalledFields<2>,
+}
+
 impl Setup {
     fn references(&self) -> impl Iterator<Item = &RunRef> {
         self.calibration
@@ -315,6 +324,7 @@ pub(super) struct Panel {
     angles:            [String; 2],
     influence:         Option<InfluenceMatrix>,
     report:            Option<Report>,
+    preview:           ResidualPreview,
     sessions:          Picker,
     pub(super) status: Option<Result<String, String>>,
 }
@@ -420,6 +430,7 @@ impl Panel {
         self.calibration = setup.calibration.map(RunSlots::from);
         self.control = setup.control.map(RunSlots::from).unwrap_or_default();
         self.installed = InstalledFields::default();
+        self.preview = ResidualPreview::default();
         self.history = history;
         self.masses = setup.trials.map(|load| load.mass_g.as_f64().to_string());
         self.angles = setup.trials.map(|load| load.angle_deg.as_f64().to_string());
@@ -510,6 +521,7 @@ impl Panel {
         ui.label("Пробный груз ставьте только в указанной плоскости. Углы — от метки против вращения. Сохраняйте радиус установки в каждой плоскости.");
         if calibration_changed {
             self.installed = InstalledFields::default();
+            self.preview = ResidualPreview::default();
             self.influence = None;
             self.report = None;
             self.status = None;
@@ -554,7 +566,7 @@ impl Panel {
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
             let acquisition = report.setup.acquisition;
-            report.show(ui, &self.history);
+            report.show(ui, &self.history, &mut self.preview);
             let initial_rpm = Some(report.measurements.initial[0].rpm);
             self.history.show(
                 ui,
@@ -595,6 +607,13 @@ impl Panel {
 }
 
 impl Report {
+    fn predict_residual(&self, loads: [&[TrialWeight]; 2]) -> Result<[VibroVector; 2], BalanceError> {
+        self.balance.influence.predict_residual(
+            self.measurements.initial.map(|run| run.vector),
+            loads.map(|loads| loads.iter().copied()),
+        )
+    }
+
     fn measure_control(
         &self,
         runs: &RunRefs,
@@ -608,11 +627,8 @@ impl Report {
         let expected = installed
             .map(|[first, second]| -> anyhow::Result<_> {
                 let installed = [installed_weights(first)?, installed_weights(second)?];
-                let vectors = influence
-                    .predict_residual(
-                        self.measurements.initial.map(|run| run.vector),
-                        installed.each_ref().map(|loads| loads.iter().copied()),
-                    )
+                let vectors = self
+                    .predict_residual(installed.each_ref().map(Vec::as_slice))
                     .context("Прогноз контрольного пуска")?;
                 let spreads = control_residual_spreads(
                     &self.measurements.initial,
@@ -674,7 +690,12 @@ impl Report {
         text
     }
 
-    fn show(&self, ui: &mut egui::Ui, history: &History<RunRefs, Installed<2>, ControlResult>) {
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        history: &History<RunRefs, Installed<2>, ControlResult>,
+        preview: &mut ResidualPreview,
+    ) {
         ui.separator();
         let selected = history
             .selected()
@@ -688,6 +709,7 @@ impl Report {
             if ui.button(COPY_RESULT_LABEL).clicked() {
                 ui.ctx().copy_text(self.operator_text(selected));
             }
+            ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });
         if let Some(warning) = diag.matrix_warning() {
             ui.colored_label(ui.visuals().warn_fg_color, warning);
@@ -700,6 +722,11 @@ impl Report {
             ui.label(self.balance.uncertainty[i].to_string());
         }
         ui.small("Снимите пробный груз перед установкой коррекции.");
+        if preview.open {
+            ui.push_id("candidate_loads", |ui| {
+                self.show_residual_preview(ui, &mut preview.loads)
+            });
+        }
         if let Some(control) = &self.control {
             ui.strong("Черновик контрольного пуска");
             control.show_residuals(ui, self.measurements.initial);
@@ -743,6 +770,28 @@ impl Report {
             }
         });
         history.show_amplitudes(ui, self.measurements.initial, |control| control.measured.runs);
+    }
+
+    fn show_residual_preview(&self, ui: &mut egui::Ui, loads: &mut InstalledFields<2>) {
+        loads.show_loads(ui, "Доступные грузы");
+        ui.small("При оборотах начального пуска и радиусе установки пробного груза в каждой плоскости.");
+        if !loads.is_complete() {
+            return;
+        }
+        let predicted = loads.parse().and_then(|[first, second]| {
+            Ok(self.predict_residual([&installed_weights(&first)?, &installed_weights(&second)?])?)
+        });
+        match predicted {
+            Ok(vectors) => {
+                for (i, (vector, initial)) in vectors.into_iter().zip(self.measurements.initial).enumerate() {
+                    let residual = residual_vector_text(vector, initial.vector.amplitude);
+                    ui.label(format!("Прогноз 1× · опора {} · {residual}", i + 1));
+                }
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
+            }
+        }
     }
 }
 
