@@ -204,6 +204,7 @@ pub struct TwoPlaneBalance {
 }
 
 pub struct TwoPlaneControl {
+    pub runs:            [RunMeasurement; 2],
     /// В долях начальной амплитуды на той же опоре, если она отличается от нуля.
     pub residual_ratios: [Option<f64>; 2],
     pub trim:            [Correction; 2],
@@ -234,30 +235,12 @@ impl TwoPlaneMeasurements {
                 )
             }
         };
-        // Столбцы −A⁻¹: отклик грузов на единичную вариацию каждой опоры.
-        let bases = [
-            [VibroVector::new(1.0, 0.0), VibroVector::ZERO],
-            [VibroVector::ZERO, VibroVector::new(1.0, 0.0)],
-        ];
-        let [first, second] = bases;
-        let inverse = [influence.correction(first)?, influence.correction(second)?]
-            .map(|column| column.map(|c| c.mass_g.as_f64()));
+        let inverse = inverse_magnitudes(influence)?;
         let weights = [trial_1, trial_2];
         let uncertainty = propagate(correction, weights, inverse, self.initial, self.trials, None);
         let control = self
             .control
-            .map(|control| {
-                let [v1, v2] = vectors(control);
-                let residual_ratio = |v: VibroVector, initial: VibroVector| {
-                    (initial.amplitude > 1e-10).then(|| v.amplitude / initial.amplitude)
-                };
-                let trim = influence.correction([v1, v2])?;
-                Ok(TwoPlaneControl {
-                    residual_ratios: [residual_ratio(v1, runs.v0[0]), residual_ratio(v2, runs.v0[1])],
-                    trim,
-                    uncertainty: propagate(trim, weights, inverse, self.initial, self.trials, Some(control)),
-                })
-            })
+            .map(|control| self.control_result(control, weights, influence, inverse))
             .transpose()?;
         Ok(TwoPlaneBalance {
             correction,
@@ -265,6 +248,36 @@ impl TwoPlaneMeasurements {
             influence,
             diagnostics,
             control,
+        })
+    }
+
+    /// Докоррекция по остаткам конкретного пуска с коэффициентами той же калибровки.
+    pub fn trim(
+        &self,
+        control: [RunMeasurement; 2],
+        weights: [TrialWeight; 2],
+        influence: InfluenceMatrix,
+    ) -> Result<TwoPlaneControl, BalanceError> {
+        self.control_result(control, weights, influence, inverse_magnitudes(influence)?)
+    }
+
+    fn control_result(
+        &self,
+        control: [RunMeasurement; 2],
+        weights: [TrialWeight; 2],
+        influence: InfluenceMatrix,
+        inverse: [[f64; 2]; 2],
+    ) -> Result<TwoPlaneControl, BalanceError> {
+        let residual_ratios = std::array::from_fn(|support| {
+            let initial = self.initial[support].vector.amplitude;
+            (initial > 1e-10).then(|| control[support].vector.amplitude / initial)
+        });
+        let trim = influence.correction(control.map(|m| m.vector))?;
+        Ok(TwoPlaneControl {
+            runs: control,
+            residual_ratios,
+            trim,
+            uncertainty: propagate(trim, weights, inverse, self.initial, self.trials, Some(control)),
         })
     }
 
@@ -282,6 +295,17 @@ impl TwoPlaneMeasurements {
             max_change * 100.0
         ))
     }
+}
+
+// Столбцы −A⁻¹: отклик грузов на единичную вариацию каждой опоры.
+fn inverse_magnitudes(influence: InfluenceMatrix) -> Result<[[f64; 2]; 2], BalanceError> {
+    let unit = VibroVector::new(1.0, 0.0);
+    let zero = VibroVector::ZERO;
+    Ok([
+        influence.correction([unit, zero])?,
+        influence.correction([zero, unit])?,
+    ]
+    .map(|column| column.map(|c| c.mass_g.as_f64())))
 }
 
 #[cfg(test)]
