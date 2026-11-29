@@ -1134,6 +1134,9 @@ impl eframe::App for VibroApp {
 
         // --- Central panel: strip chart ---
         egui::CentralPanel::default().show(ui, |ui| {
+            if let Some((_, view)) = self.view_recording.zip(view_data.as_ref()) {
+                capture_plot::summary::show(ui, view);
+            }
             let vd = match &view_data {
                 Some(vd) if !vd.samples.is_empty() => vd,
                 _ => {

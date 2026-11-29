@@ -17,6 +17,7 @@ use vibro_types::SampleRateHz;
 
 use crate::ViewData;
 
+pub(crate) mod summary;
 #[cfg(test)]
 mod tests;
 

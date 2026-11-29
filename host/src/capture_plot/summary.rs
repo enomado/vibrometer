@@ -1,0 +1,203 @@
+use std::collections::BTreeMap;
+use std::ops::{
+    Range,
+    RangeInclusive,
+};
+
+use eframe::egui;
+use vibro_protocol::{
+    CaptureEpoch,
+    CaptureEvent,
+    CaptureLosses,
+    CaptureState,
+};
+use vibro_receiver::recording_file::RecordingCapture;
+use vibro_receiver::run_estimate::capture::{
+    CaptureIssue,
+    journal_cuts,
+    journal_spans,
+};
+use vibro_types::SampleRateHz;
+
+use crate::ViewData;
+
+struct Period<'a> {
+    epoch:        Option<CaptureEpoch>,
+    sample_rate:  SampleRateHz,
+    pga:          u8,
+    armed_at:     Option<u64>,
+    sample_ticks: Option<&'a RangeInclusive<u64>>,
+}
+
+fn periods(capture: &RecordingCapture) -> Vec<Period<'_>> {
+    // Номер эпохи связывает запись о допуске DRDY и настройки пакета.
+    // Допуск может предшествовать первому сэмплу или не иметь ни одного сэмпла.
+    let mut armed = BTreeMap::new();
+    for &event in &capture.events {
+        if let CaptureEvent::Transition {
+            tick,
+            state:
+                CaptureState::Armed {
+                    epoch,
+                    sample_rate,
+                    pga,
+                },
+        } = event
+        {
+            armed.insert(
+                epoch.0,
+                Period {
+                    epoch: Some(epoch),
+                    sample_rate,
+                    pga,
+                    armed_at: Some(tick),
+                    sample_ticks: None,
+                },
+            );
+        }
+    }
+    let mut periods: Vec<_> = capture
+        .periods
+        .iter()
+        .map(|period| {
+            let start = period.epoch.and_then(|epoch| armed.remove(&epoch.0));
+            Period {
+                epoch:        period.epoch,
+                sample_rate:  period.sample_rate,
+                pga:          period.pga,
+                armed_at:     start.and_then(|entry| entry.armed_at),
+                sample_ticks: Some(&period.ticks),
+            }
+        })
+        .collect();
+    periods.extend(armed.into_values());
+    periods.sort_by_key(|period| {
+        period
+            .armed_at
+            .or_else(|| period.sample_ticks.map(|ticks| *ticks.start()))
+    });
+    periods
+}
+
+fn confirmed_journal(capture: &RecordingCapture, ticks: &Range<u64>) -> Vec<Range<u64>> {
+    let Some(coverage) = &capture.journal_coverage else {
+        return Vec::new();
+    };
+    let bounds = ticks.start.max(coverage.start)..ticks.end.min(coverage.end);
+    // Паузы и потери сэмплов сами по себе не нарушают покрытие журнала.
+    let mut cuts = journal_cuts(capture, bounds.end);
+    cuts.retain(|cut| matches!(cut.issue, CaptureIssue::JournalGap(_)));
+    journal_spans(&cuts, bounds)
+}
+
+fn show_losses(ui: &mut egui::Ui, events: &[CaptureEvent], ticks: &Range<u64>) {
+    let mut totals = [0_u128; 5];
+    let mut crossing_bounds = [0_u128; 5];
+    for &event in events {
+        let (first, last, losses) = match event {
+            CaptureEvent::Loss(loss) => {
+                let mut counts = CaptureLosses::default();
+                counts.record(loss.kind, loss.count);
+                (loss.first_tick, loss.last_tick, counts)
+            }
+            CaptureEvent::JournalGap(gap) => (gap.first_tick, gap.last_tick, gap.losses),
+            CaptureEvent::Transition { .. } => continue,
+        };
+        if last < ticks.start || first >= ticks.end {
+            continue;
+        }
+        let counters = if ticks.contains(&first) && ticks.contains(&last) {
+            &mut totals
+        } else {
+            // У счётчика за весь интервал нет разбивки по тикам сэмплов.
+            &mut crossing_bounds
+        };
+        let counts = [
+            losses.sample_queue,
+            losses.keyphasor_queue,
+            losses.sample_spi,
+            losses.sample_untimed,
+            losses.drdy_timeouts,
+        ];
+        for (total, count) in counters.iter_mut().zip(counts) {
+            *total += u128::from(count);
+        }
+    }
+
+    ui.label("Потери, учтённые журналом в границах записи");
+    if crossing_bounds != [0; 5] {
+        ui.label("В скобках указаны счётчики интервалов, пересекающих границы записи. Их вклад неизвестен.");
+    }
+    ui.horizontal_wrapped(|ui| {
+        let reasons = [
+            "Очередь сэмплов",
+            "Очередь меток оборота",
+            "Ошибки RDATA",
+            "Отсчёты без тика",
+            "Таймауты DRDY",
+        ];
+        for ((reason, total), crossing) in reasons.into_iter().zip(totals).zip(crossing_bounds) {
+            let label = if crossing == 0 {
+                format!("{reason} · {total}")
+            } else {
+                format!("{reason} · {total} ({crossing})")
+            };
+            ui.label(label);
+        }
+    });
+}
+
+pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
+    const TITLE: &str = "Целостность всей записи";
+    let Some(capture) = &view.capture else {
+        ui.label(format!(
+            "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно"
+        ));
+        return;
+    };
+
+    let ticks = view.start_tick()..view.end_tick().saturating_add(1);
+    let confirmed = if view.samples.is_empty() {
+        Vec::new()
+    } else {
+        confirmed_journal(capture, &ticks)
+    };
+    let coverage = match confirmed.as_slice() {
+        [] => "нет подтверждённого покрытия журнала",
+        [span] if *span == ticks => "полное покрытие журнала",
+        _ => "неполное покрытие журнала",
+    };
+    egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
+        .id_salt("recording_integrity")
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                if !confirmed.is_empty() {
+                    ui.label("Подтверждённые тики журнала (верхняя граница исключена)");
+                    for span in confirmed {
+                        ui.monospace(format!("[{}, {})", span.start, span.end));
+                    }
+                }
+
+                ui.label("Периоды захвата");
+                for period in periods(capture) {
+                    let epoch = period
+                        .epoch
+                        .map_or_else(|| "Эпоха неизвестна".into(), |epoch| format!("Эпоха {}", epoch.0));
+                    let mut row = format!("{epoch} · PGA ×{} · {} Гц", period.pga, period.sample_rate);
+                    if let Some(tick) = period.armed_at {
+                        row.push_str(&format!(" · допуск DRDY на тике {tick}"));
+                    }
+                    if let Some(ticks) = period.sample_ticks {
+                        row.push_str(&format!(" · тики сэмплов {}–{}", ticks.start(), ticks.end()));
+                    } else {
+                        row.push_str(" · без сэмплов в записи");
+                    }
+                    ui.label(row);
+                }
+                if !view.samples.is_empty() {
+                    ui.separator();
+                    show_losses(ui, &capture.events, &ticks);
+                }
+            });
+        });
+}

@@ -8,9 +8,13 @@ use eframe::{
     egui,
 };
 use vibro_protocol::{
+    CaptureEpoch,
     CaptureEvent,
+    CaptureJournalGap,
     CaptureLoss,
     CaptureLossKind,
+    CaptureLosses,
+    CapturePause,
 };
 use vibro_receiver::recording_file::{
     self,
@@ -31,39 +35,85 @@ mod capture_rig;
 use capture_rig::{
     BASE,
     BOUNDARY,
+    END,
     REV,
     legacy_recording,
     recording_with_gain_change,
+    window_between,
 };
 
 const CH0_COLOR: egui::Color32 = egui::Color32::from_rgb(100, 200, 100);
 const AMP_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 50);
 
-fn render(rec: Recording, use_spline: bool) -> (VibroApp, egui::FullOutput) {
+fn render(rec: Recording, use_spline: bool, expand_summary: bool) -> (VibroApp, egui::FullOutput) {
+    let dir = tempfile::tempdir().unwrap();
     let mut shared = Shared::new();
     shared.recordings.push(rec);
     let mut app = VibroApp::from_shared(
         Arc::new(Mutex::new(shared)),
         Default::default(),
         Default::default(),
-        crate::recording::recordings_dir(),
+        dir.path().into(),
     );
     app.use_spline = use_spline;
     app.smooth_1x = 5;
     let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
     let mut frame = eframe::Frame::_new_kittest();
-    let mut output = ctx.run_ui(
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1400.0, 850.0),
-            )),
-            ..Default::default()
-        },
-        |ui| app.ui(ui, &mut frame),
-    );
-    output.textures_delta.clear();
+    let mut run_ui = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 850.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let mut output = run_ui(Vec::new());
+    if expand_summary {
+        let pos = text_shapes(&output)
+            .find(|shape| shape.galley.text().starts_with("Целостность всей записи"))
+            .expect("видимый заголовок сводки целостности")
+            .visual_bounding_rect()
+            .center();
+        for pressed in [true, false] {
+            output = run_ui(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    }
     (app, output)
+}
+
+fn text_shapes(output: &egui::FullOutput) -> impl Iterator<Item = &egui::epaint::TextShape> {
+    output.shapes.iter().filter_map(|clipped| {
+        match &clipped.shape {
+            egui::Shape::Text(text) if clipped.clip_rect.intersects(text.visual_bounding_rect()) => {
+                Some(text)
+            }
+            _ => None,
+        }
+    })
+}
+
+fn assert_shown(output: &egui::FullOutput, expected: &str) {
+    let shown: Vec<_> = text_shapes(output).map(|shape| shape.galley.text()).collect();
+    assert!(
+        shown.contains(&expected),
+        "ожидалось {expected:?}, показано {shown:?}"
+    );
 }
 
 fn graph_lines(
@@ -123,7 +173,8 @@ fn capture_plot_normalizes_each_period_and_breaks_at_loss() {
     let rec = parquet_round_trip(&rec);
 
     for use_spline in [false, true] {
-        let (app, output) = render(rec.clone(), use_spline);
+        let (app, output) = render(rec.clone(), use_spline, false);
+        assert_shown(&output, "Целостность всей записи · полное покрытие журнала");
         let view = app.view_data().unwrap();
         let plot = CapturePlot::new(&view);
         let ticks = keyphasor_ticks(&view.samples, &view.kp_ticks);
@@ -200,7 +251,11 @@ fn capture_plot_normalizes_each_period_and_breaks_at_loss() {
 fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
     let rec = parquet_round_trip(&legacy_recording(&recording_with_gain_change()));
     assert!(rec.capture.is_none());
-    let (app, output) = render(rec, false);
+    let (app, output) = render(rec, false, false);
+    assert_shown(
+        &output,
+        "Целостность всей записи · покрытие журнала неизвестно · число потерь неизвестно",
+    );
     let view = app.view_data().unwrap();
     let plot = CapturePlot::new(&view);
     assert!(plot.marks.is_empty());
@@ -214,4 +269,109 @@ fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
     assert!((points[0].vv_ch0_1x.amplitude - 1200.0).abs() < 0.1);
     assert!(graph_lines(&output, CH0_COLOR).count() > 400);
     assert!(graph_lines(&output, AMP_COLOR).count() >= 2);
+}
+
+#[test]
+fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
+    let mut rec = recording_with_gain_change();
+    rec.selection = Some(window_between(BOUNDARY + REV, END - REV));
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[1].epoch = Some(CaptureEpoch(3));
+    capture.journal_coverage = Some(BASE + 1..END - 1);
+    let armed = |tick, epoch, sample_rate, pga| {
+        CaptureEvent::Transition {
+            tick,
+            state: CaptureState::Armed {
+                epoch: CaptureEpoch(epoch),
+                sample_rate: SampleRateHz(sample_rate),
+                pga,
+            },
+        }
+    };
+    capture.events = vec![
+        armed(BASE - 5, 1, 2000, 2),
+        CaptureEvent::Transition {
+            tick:  BOUNDARY - 7000,
+            state: CaptureState::Paused(CapturePause::Reconfiguration),
+        },
+        armed(BOUNDARY - 6000, 2, 500, 4),
+        armed(BOUNDARY - 1000, 3, 1000, 8),
+    ];
+
+    let (_, output) = render(parquet_round_trip(&rec), false, true);
+    assert_shown(&output, "Целостность всей записи · неполное покрытие журнала");
+    assert_shown(&output, &format!("[{}, {})", BASE + 1, END - 1));
+    let epochs: Vec<_> = text_shapes(&output)
+        .map(|shape| shape.galley.text())
+        .filter(|text| text.starts_with("Эпоха "))
+        .collect();
+    assert_eq!(
+        epochs,
+        [
+            format!(
+                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{}",
+                BASE - 5,
+                BOUNDARY - 8000
+            ),
+            format!(
+                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · без сэмплов в записи",
+                BOUNDARY - 6000
+            ),
+            format!(
+                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END}",
+                BOUNDARY - 1000
+            ),
+        ]
+    );
+}
+
+#[test]
+fn capture_plot_shows_loss_counts_and_holes_in_journal_coverage() {
+    let mut rec = recording_with_gain_change();
+    let capture = rec.capture.as_mut().unwrap();
+    capture.journal_coverage = Some(BASE - 100..END + 100);
+    let gap_from = BASE + 3 * REV;
+    let gap_to = BASE + 4 * REV;
+    capture.events = vec![
+        CaptureEvent::Loss(CaptureLoss {
+            kind:       CaptureLossKind::SampleQueue,
+            first_tick: BASE + REV,
+            last_tick:  BASE + REV,
+            count:      2,
+        }),
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          gap_from,
+            last_tick:           gap_to,
+            omitted_transitions: 2,
+            losses:              CaptureLosses {
+                sample_queue:    3,
+                keyphasor_queue: 4,
+                sample_spi:      5,
+                sample_untimed:  6,
+                drdy_timeouts:   7,
+            },
+        }),
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          END - 99,
+            last_tick:           END + 1,
+            omitted_transitions: 1,
+            losses:              CaptureLosses {
+                sample_queue: 8,
+                ..Default::default()
+            },
+        }),
+    ];
+    let (_, output) = render(parquet_round_trip(&rec), false, true);
+    for expected in [
+        "Целостность всей записи · неполное покрытие журнала",
+        &format!("[{BASE}, {gap_from})"),
+        &format!("[{}, {})", gap_to + 1, END - 99),
+        "Очередь сэмплов · 5 (8)",
+        "Очередь меток оборота · 4",
+        "Ошибки RDATA · 5",
+        "Отсчёты без тика · 6",
+        "Таймауты DRDY · 7",
+    ] {
+        assert_shown(&output, expected);
+    }
 }
