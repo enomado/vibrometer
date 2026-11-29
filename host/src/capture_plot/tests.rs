@@ -44,6 +44,9 @@ use capture_rig::{
 
 const CH0_COLOR: egui::Color32 = egui::Color32::from_rgb(100, 200, 100);
 const AMP_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 50);
+const RPM_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 200, 50);
+const PLL_COLOR: egui::Color32 = egui::Color32::from_rgb(50, 255, 150);
+const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(244, 178, 94);
 
 fn render(rec: Recording, use_spline: bool, expand_summary: bool) -> (VibroApp, egui::FullOutput) {
     let dir = tempfile::tempdir().unwrap();
@@ -176,7 +179,7 @@ fn capture_plot_normalizes_each_period_and_breaks_at_loss() {
         let (app, output) = render(rec.clone(), use_spline, false);
         assert_shown(&output, "Целостность всей записи · полное покрытие журнала");
         let view = app.view_data().unwrap();
-        let plot = CapturePlot::new(&view);
+        let plot = CapturePlot::new(&view, true);
         let ticks = keyphasor_ticks(&view.samples, &view.kp_ticks);
         let good: Vec<_> = plot
             .spans
@@ -196,12 +199,12 @@ fn capture_plot_normalizes_each_period_and_breaks_at_loss() {
         assert!(
             plot.marks
                 .iter()
-                .any(|mark| mark.is_loss && mark.label.contains("очереди меток оборота"))
+                .any(|mark| mark.is_warning && mark.label.contains("очереди меток оборота"))
         );
         assert!(
             plot.marks
                 .iter()
-                .any(|mark| mark.is_loss && mark.label.contains("разрыв между сэмплами"))
+                .any(|mark| mark.is_warning && mark.label.contains("разрыв между сэмплами"))
         );
 
         for span in good {
@@ -230,8 +233,8 @@ fn capture_plot_normalizes_each_period_and_breaks_at_loss() {
             egui::Color32::from_rgb(150, 130, 255),
             egui::Color32::from_rgb(255, 100, 120),
             egui::Color32::from_rgb(120, 220, 255),
-            egui::Color32::from_rgb(255, 200, 50),
-            egui::Color32::from_rgb(50, 255, 150),
+            RPM_COLOR,
+            PLL_COLOR,
             egui::Color32::from_rgb(100, 180, 255),
         ] {
             assert_disconnected_lines(&output, color, duration, &breaks);
@@ -248,16 +251,146 @@ fn capture_plot_normalizes_each_period_and_breaks_at_loss() {
 }
 
 #[test]
+fn capture_plot_marks_unconfirmed_edges_and_limits_rpm_and_iq() {
+    let mut rec = recording_with_gain_change();
+    let from = BASE + 3 * REV;
+    let to = END - 3 * REV;
+    rec.capture.as_mut().unwrap().journal_coverage = Some(from..to);
+    // У АЦП и метки независимые фронты. Разносим их во времени, чтобы
+    // округление тиков сплайна не меняло состав сэмплов на границе оборота.
+    let kp_offset = 2000;
+    for tick in &mut rec.kp_ticks {
+        *tick += kp_offset;
+    }
+    let expected_phase = 0.6 - std::f64::consts::TAU * kp_offset as f64 / REV as f64;
+    // Лишние фронты за границами изменили бы начальную оценку и сплайн,
+    // если подать их вместе с подтверждёнными метками.
+    rec.kp_ticks.extend([from - 8000, to, to + 16_000]);
+    rec.kp_ticks.sort_unstable();
+    let rec = parquet_round_trip(&rec);
+
+    for use_spline in [false, true] {
+        let (app, output) = render(rec.clone(), use_spline, false);
+        assert_shown(&output, "Захват");
+        let view = app.view_data().unwrap();
+        let plot = CapturePlot::new(&view, true);
+        let warnings: Vec<_> = plot.marks.iter().filter(|mark| mark.is_warning).collect();
+        let duration = seconds(END, BASE);
+        let from_sec = seconds(from, BASE);
+        let to_sec = seconds(to, BASE);
+        assert_eq!(
+            warnings
+                .iter()
+                .map(|mark| (mark.from, mark.to))
+                .collect::<Vec<_>>(),
+            [(0.0, from_sec), (to_sec, duration)]
+        );
+        assert_eq!(
+            warnings[0].label,
+            format!("Покрытие журнала не подтверждено · тики [{BASE}, {from})")
+        );
+        assert_eq!(
+            warnings[1].label,
+            format!("Покрытие журнала не подтверждено · тики [{to}, {})", END + 1)
+        );
+
+        let [leading, first, second, trailing] = plot.spans.as_slice() else {
+            panic!("ожидались два края журнала и два подтверждённых периода");
+        };
+        assert!(!leading.has_continuous_capture && !trailing.has_continuous_capture);
+        assert_eq!(leading.samples[0].tick, BASE);
+        assert_eq!(first.samples[0].tick, from);
+        assert_eq!(second.samples.last().unwrap().tick, to - 16_000);
+        assert_eq!(trailing.samples[0].tick, to);
+        assert_eq!(trailing.samples.last().unwrap().tick, END);
+        for span in [first, second] {
+            assert!(span.has_continuous_capture);
+            let ticks = span.keyphasor_ticks(&view.kp_ticks);
+            assert!(ticks.len() >= 8 && ticks.iter().all(|tick| (from..to).contains(tick)));
+            let pll = app.compute_phase_points(ticks);
+            let points = app.compute_order_points(span, &pll, BASE);
+            assert!(points.len() >= 6);
+            for point in points {
+                assert!(point.t_from >= from_sec && point.t_to < to_sec);
+                assert!((point.rpm - 3000.0).abs() < 0.01);
+                assert!((point.vv_ch0_1x.amplitude - 1200.0).abs() < 0.1);
+                assert!((point.vv_ch0_1x.phase - expected_phase).abs() < 0.001);
+                assert!(point.vv_ch0_2x.amplitude < 0.1);
+            }
+        }
+
+        let (rect, _) = graph_lines(&output, CH0_COLOR).next().expect("видимый CH0");
+        let x = |t| rect.left() + (t / duration) as f32 * rect.width();
+        let from_x = x(from_sec);
+        let to_x = x(to_sec);
+        let warning_lines: Vec<_> = graph_lines(&output, WARNING_COLOR)
+            .map(|(_, points)| points)
+            .collect();
+        assert_eq!(warning_lines.len(), 2);
+        for (points, (left, right)) in warning_lines.iter().zip([(x(0.0), from_x), (to_x, x(duration))]) {
+            // Шкала «Захват» добавляет по 1,5 пикселя по бокам каждой полосы.
+            assert!((points[0].x + 1.5 - left).abs() < 0.1);
+            assert!((points[1].x - 1.5 - right).abs() < 0.1);
+        }
+        assert_disconnected_lines(&output, CH0_COLOR, duration, &[from_sec, to_sec]);
+        for color in [
+            RPM_COLOR,
+            PLL_COLOR,
+            AMP_COLOR,
+            egui::Color32::from_rgb(150, 130, 255),
+            egui::Color32::from_rgb(255, 100, 120),
+            egui::Color32::from_rgb(120, 220, 255),
+        ] {
+            let lines: Vec<_> = graph_lines(&output, color).collect();
+            assert!(!lines.is_empty(), "ожидалась линия {color:?}");
+            assert!(
+                lines
+                    .iter()
+                    .all(|(_, points)| points.iter().all(|p| (from_x - 0.1..to_x).contains(&p.x)))
+            );
+        }
+    }
+}
+
+#[test]
+fn capture_plot_keeps_wave_when_journal_has_no_confirmed_ticks() {
+    let mut rec = recording_with_gain_change();
+    for coverage in [None, Some(BASE..BASE), Some(END + 1..END + REV)] {
+        rec.capture.as_mut().unwrap().journal_coverage = coverage;
+        let (app, output) = render(parquet_round_trip(&rec), false, false);
+        assert_shown(
+            &output,
+            "Целостность всей записи · нет подтверждённого покрытия журнала",
+        );
+        let view = app.view_data().unwrap();
+        let plot = CapturePlot::new(&view, true);
+        let warnings: Vec<_> = plot.marks.iter().filter(|mark| mark.is_warning).collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!((warnings[0].from, warnings[0].to), (0.0, seconds(END, BASE)));
+        assert!(plot.spans.iter().all(|span| !span.has_continuous_capture));
+        assert!(graph_lines(&output, CH0_COLOR).count() > 400);
+        for color in [RPM_COLOR, PLL_COLOR, AMP_COLOR] {
+            assert_eq!(graph_lines(&output, color).count(), 0);
+        }
+
+        let live = CapturePlot::new(&view, false);
+        assert!(live.marks.iter().all(|mark| !mark.is_warning));
+        assert!(live.spans.iter().all(|span| span.has_continuous_capture));
+    }
+}
+
+#[test]
 fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
     let rec = parquet_round_trip(&legacy_recording(&recording_with_gain_change()));
     assert!(rec.capture.is_none());
     let (app, output) = render(rec, false, false);
+    assert!(!text_shapes(&output).any(|shape| shape.galley.text() == "Захват"));
     assert_shown(
         &output,
         "Целостность всей записи · покрытие журнала неизвестно · число потерь неизвестно",
     );
     let view = app.view_data().unwrap();
-    let plot = CapturePlot::new(&view);
+    let plot = CapturePlot::new(&view, true);
     assert!(plot.marks.is_empty());
     let [span] = plot.spans.as_slice() else {
         panic!("ожидался непрерывный участок")
@@ -268,6 +401,8 @@ fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
     assert!(points.len() >= 2);
     assert!((points[0].vv_ch0_1x.amplitude - 1200.0).abs() < 0.1);
     assert!(graph_lines(&output, CH0_COLOR).count() > 400);
+    assert!(graph_lines(&output, RPM_COLOR).count() >= 2);
+    assert!(graph_lines(&output, PLL_COLOR).count() >= 2);
     assert!(graph_lines(&output, AMP_COLOR).count() >= 2);
 }
 

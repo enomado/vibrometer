@@ -19,6 +19,7 @@ use vibro_receiver::run_estimate::capture::{
 };
 use vibro_types::SampleRateHz;
 
+use super::journal_bounds;
 use crate::ViewData;
 
 struct Period<'a> {
@@ -80,10 +81,10 @@ fn periods(capture: &RecordingCapture) -> Vec<Period<'_>> {
 }
 
 fn confirmed_journal(capture: &RecordingCapture, ticks: &Range<u64>) -> Vec<Range<u64>> {
-    let Some(coverage) = &capture.journal_coverage else {
+    let bounds = journal_bounds(capture, ticks);
+    if bounds.is_empty() {
         return Vec::new();
-    };
-    let bounds = ticks.start.max(coverage.start)..ticks.end.min(coverage.end);
+    }
     // Паузы и потери сэмплов сами по себе не нарушают покрытие журнала.
     let mut cuts = journal_cuts(capture, bounds.end);
     cuts.retain(|cut| matches!(cut.issue, CaptureIssue::JournalGap(_)));

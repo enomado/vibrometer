@@ -693,7 +693,10 @@ impl eframe::App for VibroApp {
             .as_deref()
             .filter(|ticks| ticks.is_sorted_by(|a, b| a < b))
             .unwrap_or_default();
-        let capture_plot = view_data.as_ref().map(CapturePlot::new).unwrap_or_default();
+        let capture_plot = view_data
+            .as_ref()
+            .map(|view| CapturePlot::new(view, self.view_recording.is_some()))
+            .unwrap_or_default();
         let start_tick = view_data.as_ref().map_or(0, ViewData::start_tick);
         let keep_phase_history =
             view_data.as_ref().is_some_and(|vd| vd.capture.is_none()) && capture_plot.spans.len() == 1;
@@ -1158,7 +1161,7 @@ impl eframe::App for VibroApp {
             let mut step_data = Vec::new();
             let mut pll_rpm_lines = Vec::new();
             let mut pll_aligned_kp = Vec::new();
-            for (_, ticks, pll) in &phase_spans {
+            for (span, ticks, pll) in &phase_spans {
                 step_data.push(
                     tacho_steps(ticks, start_tick, end_tick)
                         .into_iter()
@@ -1166,9 +1169,19 @@ impl eframe::App for VibroApp {
                         .collect::<Vec<_>>(),
                 );
                 pll_rpm_lines.push(pll_rpm_in_window(pll, start_tick, end_tick));
-                pll_aligned_kp.extend(aligned_kp_times(pll, start_tick, SYSTIMER_HZ));
+                let aligned_bounds = if self.view_recording.is_some() && vd.capture.is_some() {
+                    let first = span.samples[0].tick;
+                    let last = span.samples.last().unwrap().tick;
+                    (first - start_tick) as f64 / SYSTIMER_HZ..=(last - start_tick) as f64 / SYSTIMER_HZ
+                } else {
+                    0.0..=sample_duration
+                };
+                pll_aligned_kp.extend(
+                    aligned_kp_times(pll, start_tick, SYSTIMER_HZ)
+                        .into_iter()
+                        .filter(|t| aligned_bounds.contains(t)),
+                );
             }
-            pll_aligned_kp.retain(|t| (0.0..=sample_duration).contains(t));
 
             let (rpm_min, rpm_max) = {
                 // Y-range из всех источников RPM через квантили —

@@ -5,7 +5,10 @@ use vibro_protocol::{
     Sample,
 };
 use vibro_receiver::order_tracking::Channel;
-use vibro_receiver::recording_file::SYSTIMER_HZ;
+use vibro_receiver::recording_file::{
+    RecordingCapture,
+    SYSTIMER_HZ,
+};
 use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
     journal_cuts,
@@ -22,17 +25,17 @@ pub(crate) mod summary;
 mod tests;
 
 pub(crate) struct CaptureMark {
-    pub from:    f64,
-    pub to:      f64,
-    pub label:   String,
-    pub is_loss: bool,
+    pub from:       f64,
+    pub to:         f64,
+    pub label:      String,
+    pub is_warning: bool,
 }
 
 pub(crate) struct PlotSpan<'a> {
     pub samples: &'a [Sample],
     pub pga: u8,
-    // В интервале свёрнутых потерь могут быть принятые сэмплы. Показываем
-    // их отдельно, но не используем для расчёта фазы и оборотов.
+    // В интервале потерь или неполного покрытия могут быть принятые сэмплы.
+    // Они видны на осциллограмме и исключены из расчёта фазы и оборотов.
     pub has_continuous_capture: bool,
 }
 
@@ -72,7 +75,7 @@ pub(crate) struct CapturePlot<'a> {
 }
 
 impl<'a> CapturePlot<'a> {
-    pub fn new(view: &'a ViewData) -> Self {
+    pub fn new(view: &'a ViewData, saved_recording: bool) -> Self {
         let mut plot = Self::default();
         if view.samples.is_empty() || !view.samples.is_sorted_by(|a, b| a.tick < b.tick) {
             return plot;
@@ -92,13 +95,34 @@ impl<'a> CapturePlot<'a> {
 
         let bounds = start..end.saturating_add(1);
         let cuts = journal_cuts(capture, bounds.end);
-        let spans = journal_spans(&cuts, bounds);
+        // В живом потоке подтверждение журнала приходит следом за данными.
+        // Для сохранённой записи границы уже окончательны.
+        let analysis_bounds = if saved_recording {
+            let confirmed = journal_bounds(capture, &bounds);
+            for ticks in [bounds.start..confirmed.start, confirmed.end..bounds.end] {
+                if !ticks.is_empty() {
+                    plot.marks.push(CaptureMark {
+                        from:       seconds(ticks.start, start),
+                        to:         seconds(ticks.end.min(end), start),
+                        label:      format!(
+                            "Покрытие журнала не подтверждено · тики [{}, {})",
+                            ticks.start, ticks.end
+                        ),
+                        is_warning: true,
+                    });
+                }
+            }
+            confirmed
+        } else {
+            bounds
+        };
+        let spans = journal_spans(&cuts, analysis_bounds);
         for cut in cuts {
             let ticks = cut.ticks;
             if ticks.start > end || (ticks.end <= start && ticks.start < start) {
                 continue;
             }
-            let is_loss = !matches!(
+            let is_warning = !matches!(
                 cut.issue,
                 CaptureIssue::Transition {
                     state: CaptureState::Armed { .. },
@@ -109,7 +133,7 @@ impl<'a> CapturePlot<'a> {
                 from: seconds(ticks.start.max(start), start),
                 to: seconds(ticks.end.min(end), start),
                 label: cut.issue.to_string(),
-                is_loss,
+                is_warning,
             });
         }
         for (period, ticks) in period_spans(&capture.periods) {
@@ -117,10 +141,10 @@ impl<'a> CapturePlot<'a> {
             if *period.ticks.start() > start && *period.ticks.start() <= end {
                 let t = seconds(*period.ticks.start(), start);
                 plot.marks.push(CaptureMark {
-                    from:    t,
-                    to:      t,
-                    label:   format!("Новый период · PGA ×{} · {} Гц", period.pga, period.sample_rate),
-                    is_loss: false,
+                    from:       t,
+                    to:         t,
+                    label:      format!("Новый период · PGA ×{} · {} Гц", period.pga, period.sample_rate),
+                    is_warning: false,
                 });
             }
             plot.add_period(samples, start, period.sample_rate, period.pga, &spans);
@@ -128,13 +152,13 @@ impl<'a> CapturePlot<'a> {
         if capture.ended_by_disconnect {
             let t = seconds(end, start);
             plot.marks.push(CaptureMark {
-                from:    t,
-                to:      t,
-                label:   CaptureIssue::Disconnected {
+                from:       t,
+                to:         t,
+                label:      CaptureIssue::Disconnected {
                     last_sample_tick: end,
                 }
                 .to_string(),
-                is_loss: true,
+                is_warning: true,
             });
         }
         plot
@@ -154,14 +178,14 @@ impl<'a> CapturePlot<'a> {
             let last = chunk.last().unwrap().tick;
             if let Some(previous_tick) = previous_tick {
                 self.marks.push(CaptureMark {
-                    from:    seconds(previous_tick, start_tick),
-                    to:      seconds(first, start_tick),
-                    label:   CaptureIssue::SampleGap {
+                    from:       seconds(previous_tick, start_tick),
+                    to:         seconds(first, start_tick),
+                    label:      CaptureIssue::SampleGap {
                         previous_tick,
                         next_tick: first,
                     }
                     .to_string(),
-                    is_loss: true,
+                    is_warning: true,
                 });
             }
             previous_tick = Some(last);
@@ -190,6 +214,17 @@ impl<'a> CapturePlot<'a> {
             });
         }
     }
+}
+
+/// Границы выгрузки журнала внутри записи. Пустой диапазон у правого
+/// края позволяет отметить всю запись одним интервалом предупреждения.
+fn journal_bounds(capture: &RecordingCapture, ticks: &Range<u64>) -> Range<u64> {
+    capture
+        .journal_coverage
+        .as_ref()
+        .map(|coverage| ticks.start.max(coverage.start)..ticks.end.min(coverage.end))
+        .filter(|bounds| !bounds.is_empty())
+        .unwrap_or(ticks.end..ticks.end)
 }
 
 fn samples_in<'a>(samples: &'a [Sample], ticks: &Range<u64>) -> &'a [Sample] {

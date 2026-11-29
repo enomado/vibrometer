@@ -591,7 +591,7 @@ const SELECTION_COLOR: Color32 = Color32::from_rgba_premultiplied(20, 40, 80, 9)
 const SELECTION_BORDER: Color32 = Color32::from_rgba_premultiplied(35, 65, 128, 50);
 const AXIS_COLOR: Color32 = Color32::from_rgb(120, 120, 130);
 const CAPTURE_BOUNDARY_COLOR: Color32 = Color32::from_rgb(105, 170, 235);
-const CAPTURE_LOSS_COLOR: Color32 = Color32::from_rgb(244, 178, 94);
+const CAPTURE_WARNING_COLOR: Color32 = Color32::from_rgb(244, 178, 94);
 
 pub(crate) fn show_strip_chart(
     ui: &mut egui::Ui,
@@ -773,8 +773,8 @@ fn draw_capture_marks(
         }
         let from = x_axis.to_screen(mark.from.max(x_axis.world_min));
         let to = x_axis.to_screen(mark.to.min(x_axis.world_max));
-        let color = if mark.is_loss {
-            CAPTURE_LOSS_COLOR
+        let color = if mark.is_warning {
+            CAPTURE_WARNING_COLOR
         } else {
             CAPTURE_BOUNDARY_COLOR
         };
