@@ -40,6 +40,7 @@ use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
     Recording,
     Selection,
+    try_load_recording,
 };
 use vibro_receiver::run_estimate::{
     RunError,
@@ -149,6 +150,12 @@ impl RunRef {
         channel: Channel,
     ) -> anyhow::Result<RunMeasurement> {
         let rec = self.recording(dir, shared)?;
+        self.measurement_context(measure_run(&rec, &self.window, channel))
+    }
+
+    fn measure_parquet(&self, dir: &Path, channel: Channel) -> anyhow::Result<RunMeasurement> {
+        self.check_file(dir)?;
+        let rec = try_load_recording(&dir.join(&self.filename), None)?;
         self.measurement_context(measure_run(&rec, &self.window, channel))
     }
 
@@ -409,46 +416,53 @@ impl Setup {
             .chain(self.control.as_ref())
     }
 
-    fn evaluate(
+    fn calibrate(
         &self,
-        dir: &Path,
-        shared: &Mutex<Shared>,
+        source: &RunSource<'_>,
         saved: Option<InfluenceCoefficient>,
-        installed: Option<&Installed<1>>,
     ) -> anyhow::Result<Report> {
         let trial = self.trial.weight()?;
-        let initial = self
-            .initial
-            .measure(dir, shared, self.channel)
-            .context("Начальный пуск")?;
-        let with_trial = self
-            .with_trial
-            .measure(dir, shared, self.channel)
-            .context("Пробный пуск")?;
+        let measure = |run: &RunRef| {
+            // Запись в памяти могла остаться от файла, который заменили под тем же именем.
+            if saved.is_some() {
+                run.measure_parquet(source.dir, self.channel)
+            } else {
+                run.measure(source.dir, source.shared, self.channel)
+            }
+        };
+        let initial = measure(&self.initial).context("Начальный пуск")?;
+        let with_trial = measure(&self.with_trial).context("Пробный пуск")?;
         let balance = match saved {
-            Some(influence) => balance_with_influence(&initial, &with_trial, trial, influence)?,
+            Some(influence) => {
+                let recalculated = InfluenceCoefficient::from_trial(initial.vector, with_trial.vector, trial)
+                    .context("Не удалось пересчитать сохранённый коэффициент влияния")?;
+                ensure!(
+                    same_influence(influence, recalculated),
+                    "Сохранённый коэффициент влияния расходится с расчётом по закреплённым окнам ({}; {})",
+                    self.initial.label(),
+                    self.with_trial.label(),
+                );
+                balance_with_influence(&initial, &with_trial, trial, influence)?
+            }
             None => balance_1plane(&initial, &with_trial, trial)?,
         };
-        let mut report = Report {
+        Ok(Report {
             setup: self.clone(),
             initial,
             with_trial,
             trial,
             control: None,
             balance,
-        };
-        let source = RunSource { dir, shared };
-        report.control = self
-            .control
-            .as_ref()
-            .map(|run| {
-                report
-                    .measure_control(run, self.channel, &source, installed)
-                    .context("Контрольный пуск")
-            })
-            .transpose()?;
-        Ok(report)
+        })
     }
+}
+
+fn same_influence(saved: InfluenceCoefficient, recalculated: InfluenceCoefficient) -> bool {
+    let [re, im] = saved.components();
+    let [calc_re, calc_im] = recalculated.components();
+    // Допуск на округление JSON и вычислений. Общий масштаб сохраняет чувствительность к фазе.
+    let scale = re.abs().max(im.abs()).max(calc_re.abs()).max(calc_im.abs());
+    (re / scale - calc_re / scale).hypot(im / scale - calc_im / scale) <= 1e-9
 }
 
 pub(crate) struct BalancePanel {
@@ -518,7 +532,14 @@ impl BalancePanel {
         let mut setup = self.setup()?;
         setup.control = self.control.assigned.clone();
         check_distinct(setup.runs().chain(self.history.runs()))?;
-        let report = setup.evaluate(&self.dir, shared, self.influence, installed)?;
+        let source = RunSource {
+            dir: &self.dir,
+            shared,
+        };
+        let mut report = setup
+            .calibrate(&source, self.influence)
+            .inspect_err(|_| self.report = None)?;
+        report.measure_draft(&source, installed)?;
         self.influence = Some(report.balance.influence);
         self.report = Some(report);
         Ok(())
@@ -568,15 +589,17 @@ impl BalancePanel {
         for run in runs() {
             run.check_file(&self.dir)?;
         }
-        let report = (!history.is_empty())
-            .then(|| {
-                check_distinct(runs())?;
-                setup.evaluate(&self.dir, shared, Some(influence), None)
-            })
-            .transpose()?;
+        check_distinct(runs())?;
         let source = RunSource {
             dir: &self.dir,
             shared,
+        };
+        let mut calibration = setup.calibrate(&source, Some(influence))?;
+        let report = if history.is_empty() {
+            None
+        } else {
+            calibration.measure_draft(&source, None)?;
+            Some(calibration)
         };
         let history = History::restore(history, |run, installed| {
             report
@@ -1077,6 +1100,23 @@ fn show_rpm_warning(ui: &mut egui::Ui, role: &str, reference: Option<Rpm>, rpm: 
 }
 
 impl Report {
+    fn measure_draft(
+        &mut self,
+        source: &RunSource<'_>,
+        installed: Option<&Installed<1>>,
+    ) -> anyhow::Result<()> {
+        self.control = self
+            .setup
+            .control
+            .as_ref()
+            .map(|run| {
+                self.measure_control(run, self.setup.channel, source, installed)
+                    .context("Контрольный пуск")
+            })
+            .transpose()?;
+        Ok(())
+    }
+
     fn measure_control(
         &self,
         run: &RunRef,
@@ -1687,20 +1727,34 @@ mod tests {
         let mut trial = recording_with_gain_change();
         let mut initial = legacy_recording(&trial);
         initial.filename = "010.parquet".into();
+        for sample in &mut initial.samples {
+            sample.ch1.0 /= 2;
+        }
         trial.filename = "011.parquet".into();
         // Выделение записи относится к первому периоду, а назначение — ко второму.
         let original = window_between(BASE + REV, BOUNDARY - 8000);
         trial.selection = Some(original.clone());
         let run = RunRef::capture(&trial, Some(&window_between(BOUNDARY + REV, END))).unwrap();
+        let initial_run = RunRef::capture(&initial, None).unwrap();
+        let weight = Load::parse("3", "60").unwrap();
+        let channel = Channel::Ch1;
+        let influence = InfluenceCoefficient::from_trial(
+            measure_run(&initial, &initial_run.window, channel)
+                .unwrap()
+                .vector,
+            measure_run(&trial, &run.window, channel).unwrap().vector,
+            weight.weight().unwrap(),
+        )
+        .unwrap();
         let session = Session {
             setup:     Setup {
-                initial:    RunRef::capture(&initial, None).unwrap(),
+                initial: initial_run,
                 with_trial: run.clone(),
-                control:    None,
-                channel:    Channel::Ch1,
-                trial:      Load::parse("3", "60").unwrap(),
+                control: None,
+                channel,
+                trial: weight,
             },
-            influence: [20.0, 0.0],
+            influence: influence.components(),
             history:   Default::default(),
         };
         fs::write(
@@ -2359,11 +2413,11 @@ mod tests {
         fs::write(dir.join(LEGACY_ONE_PLANE), serde_json::to_vec(&session).unwrap()).unwrap();
         ui.open_legacy(LEGACY_ONE_PLANE);
         let panel = ui.frame(Vec::new());
-        assert!(contains(&panel, "Сеанс загружен"));
-        assert!(contains(&panel, "Пуск отклонён"));
+        assert!(contains(&panel, "Не удалось открыть сеанс"));
+        assert!(contains(&panel, "Начальный пуск"));
         assert!(contains(&panel, &refused_ticks));
-        assert_shown_amplitudes(&panel, "Готов · 1× ", &[2400.0]);
-        assert!(ui.app.balance.report.is_none());
+        assert_shown_amplitudes(&panel, "Готов · 1× ", &[1200.0, 2400.0]);
+        assert!(ui.app.balance.report.is_some());
     }
 
     #[test]
@@ -3136,11 +3190,32 @@ mod tests {
         assert_copied_residual(&draft, "Остаток 1× · ", 75.0);
 
         ui.click("Обновить сеанс", 0);
-        let mut session: Session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        // Проверяем, что при открытии α берётся из JSON, даже если его можно пересчитать по записям.
-        session.influence = session.influence.map(|part| 2.0 * part);
-        fs::write(dir.join(LEGACY_ONE_PLANE), serde_json::to_vec(&session).unwrap()).unwrap();
+        let legacy = fs::read(&path).unwrap();
+        let session: Session = serde_json::from_slice(&legacy).unwrap();
+        assert!(session.history.is_empty());
+        fs::write(dir.join(LEGACY_ONE_PLANE), legacy).unwrap();
+        let changed_selection = Selection {
+            t_from: 0.42,
+            t_to:   0.44,
+        };
+        // Одного оборота не хватит для калибровки, но окно в JSON остаётся прежним.
+        for run in [&session.setup.initial, &session.setup.with_trial] {
+            let path = dir.join(&run.filename);
+            let mut recording = load_recording(&path, None);
+            recording.selection = Some(changed_selection.clone());
+            write_parquet(&path, &recording);
+            assert_eq!(load_recording(&path, None).selection, recording.selection);
+        }
         ui.open_legacy(LEGACY_ONE_PLANE);
+        assert!(matches!(&ui.app.balance.status, Some(Ok(message)) if message.contains("Сеанс загружен")));
+        assert_eq!(
+            ui.app.balance.initial.assigned.as_ref(),
+            Some(&session.setup.initial)
+        );
+        assert_eq!(
+            ui.app.balance.with_trial.assigned.as_ref(),
+            Some(&session.setup.with_trial)
+        );
         ui.fill("Масса", "3,5");
         ui.fill("Угол", "20");
         ui.click("Рассчитать", 0);
@@ -3154,10 +3229,10 @@ mod tests {
             .as_ref()
             .unwrap()
             .trim;
-        assert_correction(trim, 0.25, 20.0);
+        assert_correction(trim, 0.5, 20.0);
         let output = ui.frame(Vec::new());
-        assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[450.0]);
-        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[525.0]);
+        assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0]);
+        assert_shown_amplitudes(&output, "Расхождение 1× · ", &[0.0]);
 
         ui.open_session(first);
         ui.view_run(6, Some(window));
@@ -3322,6 +3397,90 @@ mod tests {
         VibroVector::new(x.hypot(y), y.atan2(x))
     }
 
+    #[test]
+    fn refuses_saved_influence_when_trial_phase_changes_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let window = Selection {
+            t_from: 0.30,
+            t_to:   0.56,
+        };
+        let trial_recording = |direction: f64| {
+            phase_aligned_recording(1, "011.parquet", 5, |psi| {
+                // Округляем вклады отдельно, чтобы смена фазы меняла знак только отклика.
+                [
+                    (600.0 * psi.cos()).round() + direction * (450.0 * psi.sin()).round(),
+                    0.0,
+                ]
+            })
+        };
+        let initial = phase_aligned_recording(1, "010.parquet", 5, |psi| [(600.0 * psi.cos()).round(), 0.0]);
+        let with_trial = trial_recording(1.0);
+        let mut shared = Shared::new();
+        for rec in [&initial, &with_trial] {
+            let path = dir.join(&rec.filename);
+            write_parquet(&path, rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let channel = Channel::Ch0;
+        let trial = Load::parse("3", "60").unwrap();
+        let measure = |rec| measure_run(rec, &window, channel).unwrap().vector;
+        let influence_for = |rec| {
+            InfluenceCoefficient::from_trial(measure(&initial), measure(rec), trial.weight().unwrap())
+                .unwrap()
+                .components()
+        };
+        let influence = influence_for(&with_trial);
+        let session = Session {
+            setup: Setup {
+                initial: RunRef::capture(&initial, Some(&window)).unwrap(),
+                with_trial: RunRef::capture(&with_trial, Some(&window)).unwrap(),
+                control: None,
+                channel,
+                trial,
+            },
+            influence,
+            history: Default::default(),
+        };
+        let session_path = dir.join(LEGACY_ONE_PLANE);
+        let json = serde_json::to_vec(&session).unwrap();
+        fs::write(&session_path, &json).unwrap();
+
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_legacy(LEGACY_ONE_PLANE);
+        assert!(matches!(&ui.app.balance.status, Some(Ok(_))));
+
+        let replacement = trial_recording(-1.0);
+        let [re, im] = influence;
+        let [new_re, new_im] = influence_for(&replacement);
+        // Модуль α совпадает, а фаза меняется на 180°.
+        assert!((re + new_re).hypot(im + new_im) < 1e-9 * re.hypot(im));
+        let trial_path = dir.join(&replacement.filename);
+        write_parquet(&trial_path, &replacement);
+
+        // Та же запущенная панель всё ещё держит исходную запись в памяти.
+        ui.click("Рассчитать", 0);
+        assert!(
+            matches!(&ui.app.balance.status, Some(Err(error)) if error.contains("коэффициент влияния расходится"))
+        );
+        assert!(ui.app.balance.report.is_none());
+
+        let mut fresh = Harness::new(dir, ui.app.shared.clone());
+        fresh.click("Балансировка", 0);
+        fresh.open_legacy(LEGACY_ONE_PLANE);
+        let output = fresh.frame(Vec::new());
+        assert!(text_shapes(&output).any(|shape| {
+            let text = &shape.galley.job.text;
+            text.contains("Не удалось открыть сеанс")
+                && text.contains("коэффициент влияния расходится")
+                && text.contains("011.parquet")
+        }));
+        assert!(fresh.app.balance.report.is_none());
+        assert!(fresh.app.balance.influence.is_none());
+        assert_eq!(fs::read(session_path).unwrap(), json);
+    }
+
     fn assert_balance_rays<const N: usize>(
         output: &egui::FullOutput,
         scales: [f64; N],
@@ -3403,9 +3562,10 @@ mod tests {
         let vectors = [(600.0, 0.5), (700.0, 1.4), (120.0, -0.8), (1100.0, 2.2)]
             .map(|(amplitude, phase)| VibroVector::new(amplitude, phase));
         // Порядок контрольных пусков в сеансе отличается от порядка имён файлов.
+        // Грузы усиливают погрешность квантизации калибровочных векторов в прогнозе.
         let mut sources = [
-            ("010.parquet", 8),
-            ("011.parquet", 2),
+            ("010.parquet", 32),
+            ("011.parquet", 64),
             ("013.parquet", 4),
             ("012.parquet", 16),
         ]
@@ -3420,6 +3580,14 @@ mod tests {
             shared.recordings.push(load_recording(&path, None));
             RunRef::capture(&rec, Some(&window)).unwrap()
         });
+        let trial = TrialWeight::new(3.0, AngleDeg(60.0).to_radians());
+        let measure = |rec| measure_run(rec, &window, Channel::Ch0).unwrap().vector;
+        let influence = InfluenceCoefficient::from_trial(
+            measure(&shared.recordings[0]),
+            measure(&shared.recordings[1]),
+            trial,
+        )
+        .unwrap();
         let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
         let session = serde_json::json!({
             "setup": {
@@ -3428,7 +3596,7 @@ mod tests {
                 "channel": Channel::Ch0,
                 "trial": { "mass_g": 3.0, "angle_deg": 60.0 },
             },
-            "influence": [90.0, 120.0],
+            "influence": influence.components(),
             "history": {
                 "entries": [
                     { "runs": first, "installed": [[{ "mass_g": 2.0, "angle_deg": 90.0 }]] },
@@ -3462,8 +3630,9 @@ mod tests {
         ui.click("Векторы пусков 1×", 0);
 
         // Грузы направлены вдоль мнимой и действительной осей соответственно.
-        let first_expected = vector_with_response(vectors[0], -240.0, 180.0);
-        let second_expected = vector_with_response(vectors[0], 810.0, 1080.0);
+        let alpha = (vectors[1].to_complex() - vectors[0].to_complex()) / trial.to_complex();
+        let first_expected = vector_with_response(vectors[0], -2.0 * alpha.im, 2.0 * alpha.re);
+        let second_expected = vector_with_response(vectors[0], 9.0 * alpha.re, 9.0 * alpha.im);
         let check = |output: &egui::FullOutput, measured, expected| {
             assert_balance_rays(
                 output,
