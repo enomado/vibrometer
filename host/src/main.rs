@@ -47,7 +47,8 @@ use vibro_receiver::run_estimate::{
     RunError,
     RunLimits,
     RunMeasurement,
-    measure_recording,
+    SteadyWindow,
+    find_steady_windows,
 };
 use vibro_types::SampleRateHz;
 
@@ -345,7 +346,7 @@ struct VibroApp {
     /// Заполняется при просмотре записи с выделением.
     rec_mean_1x:         std::collections::HashMap<usize, vibro_analysis::math::complex::VibroVector>,
     run_estimate:        Option<ViewedRunEstimate>,
-    steady_window_error: Option<RunError>,
+    steady_windows:      Option<Result<Vec<SteadyWindow>, RunError>>,
     /// Длина recordings на предыдущем кадре — для детекции завершения записи.
     prev_rec_count:      usize,
 }
@@ -424,7 +425,7 @@ impl VibroApp {
             rec_list_cached_len: n_loaded + 1, // +1 чтобы первый кадр пересчитал кеш
             rec_mean_1x: std::collections::HashMap::new(),
             run_estimate: None,
-            steady_window_error: None,
+            steady_windows: None,
             prev_rec_count: n_loaded,
         }
     }
@@ -445,7 +446,7 @@ impl VibroApp {
         self.flush_selection();
 
         self.view_recording = new_idx;
-        self.steady_window_error = None;
+        self.steady_windows = None;
         self.chart.run_preview = None;
         // Восстановить выделение новой записи.
         let (selection, comment) = {
@@ -494,18 +495,27 @@ impl VibroApp {
         }
     }
 
-    fn select_steady_window(&mut self, idx: usize) {
+    fn search_steady_windows(&mut self, idx: usize) {
         let rec = self.shared.lock().unwrap().recordings[idx].clone();
-        match measure_recording(&rec, None, RunLimits::default(), [Channel::Ch0]) {
-            Ok((_, window)) => {
-                self.chart.fit_x();
-                self.chart.run_preview = None;
-                self.chart.selection = Some(window);
-                self.run_estimate = None;
-                self.steady_window_error = None;
-            }
-            Err(error) => self.steady_window_error = Some(error),
+        let result = find_steady_windows(&rec, RunLimits::default());
+        if let Ok(windows) = &result {
+            // max_by_key при равенстве берёт последний элемент. Обратный
+            // порядок сохраняет более раннее окно, как в автовыборе CLI.
+            let best = windows
+                .iter()
+                .rev()
+                .max_by_key(|window| window.revolutions)
+                .unwrap();
+            self.select_steady_window(best.bounds.clone());
         }
+        self.steady_windows = Some(result);
+    }
+
+    fn select_steady_window(&mut self, window: Selection) {
+        self.chart.fit_x();
+        self.chart.run_preview = None;
+        self.chart.selection = Some(window);
+        self.run_estimate = None;
     }
 
     /// Записать текущее chart.selection в Recording и перезаписать parquet.
@@ -990,11 +1000,36 @@ impl eframe::App for VibroApp {
                         if let Some(idx) = self.view_recording
                             && ui.button("Найти стационарное окно").clicked()
                         {
-                            self.select_steady_window(idx);
+                            self.search_steady_windows(idx);
                             ui.ctx().request_repaint();
                         }
-                        if let Some(error) = &self.steady_window_error {
-                            ui.colored_label(ui.visuals().warn_fg_color, format!("Поиск окна · {error}"));
+                        match &self.steady_windows {
+                            Some(Ok(windows)) if windows.len() > 1 => {
+                                let mut selection = None;
+                                for window in windows {
+                                    let selected = self.chart.run_preview.is_none()
+                                        && self.chart.selection.as_ref() == Some(&window.bounds);
+                                    let label = format!(
+                                        "{:.3}–{:.3} с\n{:.1} об/мин · {} обор. · CV {:.2} %",
+                                        window.bounds.t_from,
+                                        window.bounds.t_to,
+                                        window.rpm.as_f64(),
+                                        window.revolutions,
+                                        100.0 * window.rpm_cv,
+                                    );
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        selection = Some(window.bounds.clone());
+                                    }
+                                }
+                                if let Some(window) = selection {
+                                    self.select_steady_window(window);
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                            Some(Err(error)) => {
+                                ui.colored_label(ui.visuals().warn_fg_color, format!("Поиск окна · {error}"));
+                            }
+                            _ => {}
                         }
                         if let Some(sel) = self.chart.visible_selection() {
                             let label = if self.chart.run_preview.is_some() { "Окно пуска" } else { "Sel" };

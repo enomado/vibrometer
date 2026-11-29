@@ -991,6 +991,10 @@ mod rig;
 mod capture_rig;
 
 #[cfg(test)]
+#[path = "../tests/support/steady_rig.rs"]
+mod steady_rig;
+
+#[cfg(test)]
 use vibro_receiver::recording_file;
 
 #[cfg(test)]
@@ -1341,6 +1345,37 @@ mod tests {
                 .text
                 .contains("Поиск окна · нет стационарного участка")
         }));
+    }
+
+    #[test]
+    fn second_steady_window_can_be_assigned_to_balance_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let rec = super::steady_rig::recording_with_two_plateaus();
+        let path = dir.join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let [first, second] = super::steady_rig::plateau_windows();
+        let expected = measure_run(&rec, &second, Channel::Ch0).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let shared = Arc::new(Mutex::new(shared));
+        let mut ui = Harness::new(dir, shared.clone());
+
+        ui.click("Найти стационарное окно", 0);
+        assert_eq!(ui.app.chart.selection, Some(first));
+        ui.click("0.280–0.520 с\n1500.0 об/мин · 6 обор. · CV 0.00 %", 0);
+        assert_eq!(ui.app.chart.selection.as_ref(), Some(&second));
+
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        let assigned = ui.app.balance.initial.assigned.as_ref().unwrap();
+        assert_eq!(assigned.window, second);
+        let run = assigned.measure(dir, &shared, Channel::Ch0).unwrap();
+        assert_eq!(run.revolutions, 6);
+        assert_eq!(run.vector, expected.vector);
+        assert!((run.vector.amplitude - 700.0).abs() < 0.2);
+        assert!((run.vector.phase - (-0.4)).abs() < 0.001);
     }
 
     #[test]

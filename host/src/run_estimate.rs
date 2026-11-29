@@ -22,6 +22,8 @@ use crate::order_tracking::{
     OrderPoint,
     order_track,
 };
+#[cfg(test)]
+use crate::recording_file;
 use crate::recording_file::{
     Recording,
     RecordingCapture,
@@ -29,6 +31,9 @@ use crate::recording_file::{
     Selection,
     keyphasor_ticks,
 };
+#[cfg(test)]
+#[path = "../tests/support/steady_rig.rs"]
+mod steady_rig;
 
 pub mod capture;
 
@@ -180,6 +185,48 @@ impl std::fmt::Display for RunMeasurement {
     }
 }
 
+#[derive(Debug)]
+pub struct SteadyWindow {
+    pub bounds:      Selection,
+    pub revolutions: usize,
+    pub rpm:         Rpm,
+    pub rpm_cv:      f64,
+}
+
+/// По одному лучшему окну на подтверждённый участок, в порядке времени.
+/// Длина измеряется числом полных оборотов. При равенстве берётся раннее окно.
+/// Для старой записи без журнала доступен только прежний автовыбор по всей записи.
+pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<SteadyWindow>, RunError> {
+    let Some(capture) = &rec.capture else {
+        let ([run], bounds) = measure_recording(rec, None, limits, [Channel::Ch0])?;
+        return Ok(vec![SteadyWindow {
+            bounds,
+            revolutions: run.revolutions,
+            rpm: run.rpm,
+            rpm_cv: run.rpm_cv,
+        }]);
+    };
+    let start = rec.samples.first().ok_or(RunError::EmptyRecording)?.tick;
+    let full_window = CaptureWindow {
+        recording_start_tick: start,
+        from: start as f64,
+        to: rec.samples.last().unwrap().tick as f64,
+    };
+    let mut windows = Vec::new();
+    visit_verified_steady_windows(rec, capture, full_window, limits, |window, _| {
+        windows.push(SteadyWindow {
+            bounds:      window.bounds(),
+            revolutions: window.speed.n,
+            rpm:         Rpm::new(window.speed.mean),
+            rpm_cv:      window.speed.cv(),
+        });
+    })?;
+    if windows.is_empty() {
+        return Err(limits.no_steady_window());
+    }
+    Ok(windows)
+}
+
 fn run_points(samples: &[Sample], ticks: &[u64], start: u64, pga: u8) -> Vec<OrderPoint> {
     let pll = run_pll(ticks, &PllParams::default_16mhz());
     order_track(samples, &pll, start, SYSTIMER_HZ, pga, false, false)
@@ -293,6 +340,32 @@ fn measure_longest_verified<const N: usize>(
     limits: RunLimits,
     channels: [Channel; N],
 ) -> Result<([RunMeasurement; N], Selection), RunError> {
+    let start = full_window.recording_start_tick;
+    let mut best = None;
+    visit_verified_steady_windows(rec, capture, full_window, limits, |window, next_min_revs| {
+        // Для автовыбора достаточно просматривать окна длиннее текущего.
+        *next_min_revs = window.speed.n + 1;
+        let bounds = window.bounds();
+        let capture_window = CaptureWindow {
+            recording_start_tick: start,
+            from: selection_tick(start, bounds.t_from),
+            to: selection_tick(start, bounds.t_to),
+        };
+        best = Some((
+            channels.map(|channel| window.measure(channel, CaptureIntegrity::Verified, capture_window)),
+            bounds,
+        ));
+    })?;
+    best.ok_or_else(|| limits.no_steady_window())
+}
+
+fn visit_verified_steady_windows(
+    rec: &Recording,
+    capture: &RecordingCapture,
+    full_window: CaptureWindow,
+    mut limits: RunLimits,
+    mut visit: impl FnMut(RunWindow<'_>, &mut usize),
+) -> Result<(), RunError> {
     let segments = verified_segments(rec, capture).map_err(|issue| {
         RunError::Capture {
             window: full_window,
@@ -302,33 +375,21 @@ fn measure_longest_verified<const N: usize>(
     let ticks = keyphasor_ticks(&rec.samples, &rec.kp_ticks);
     check_mark_order(&ticks)?;
     let start = full_window.recording_start_tick;
-    let mut best = None;
-    let mut search_limits = limits;
     for segment in segments {
         let ticks = segment.keyphasor_ticks(&ticks);
         // Первая метка инициализирует PLL. Между оставшимися метками должно
-        // хватить оборотов, чтобы улучшить уже найденный участок.
-        if segment.pga == 0 || ticks.len().saturating_sub(2) < search_limits.min_revs {
+        // хватить оборотов для окна.
+        if segment.pga == 0 || ticks.len().saturating_sub(2) < limits.min_revs {
             continue;
         }
         // PLL получает метки только этого участка, поэтому пропущенная
         // метка между участками не растягивает оценку периода следующего.
         let points = run_points(segment.samples, ticks, start, segment.pga);
-        if let Some(window) = RunWindow::longest_steady(&points, search_limits) {
-            search_limits.min_revs = window.speed.n + 1;
-            let bounds = window.bounds();
-            let capture_window = CaptureWindow {
-                recording_start_tick: start,
-                from: selection_tick(start, bounds.t_from),
-                to: selection_tick(start, bounds.t_to),
-            };
-            best = Some((
-                channels.map(|channel| window.measure(channel, CaptureIntegrity::Verified, capture_window)),
-                bounds,
-            ));
+        if let Some(window) = RunWindow::longest_steady(&points, limits) {
+            visit(window, &mut limits.min_revs);
         }
     }
-    best.ok_or_else(|| limits.no_steady_window())
+    Ok(())
 }
 
 fn check_mark_order(ticks: &[u64]) -> Result<(), RunError> {
@@ -520,6 +581,38 @@ mod tests {
         assert_eq!(selection_tick(0, tick / SYSTIMER_HZ), tick);
         let seconds = (tick + 0.25) / SYSTIMER_HZ;
         assert_eq!(selection_tick(0, seconds), seconds * SYSTIMER_HZ);
+    }
+
+    #[test]
+    fn verified_search_finds_both_plateaus_across_adc_loss() {
+        let rec = steady_rig::recording_with_two_plateaus();
+        let limits = RunLimits::default();
+        let expected = steady_rig::plateau_windows();
+        let windows = find_steady_windows(&rec, limits).unwrap();
+        assert_eq!(windows.len(), 2);
+        for ((window, bounds), (rpm, revolutions)) in
+            windows.iter().zip(&expected).zip([(3000.0, 10), (1500.0, 6)])
+        {
+            assert_eq!(&window.bounds, bounds);
+            assert_eq!(window.revolutions, revolutions);
+            assert!((window.rpm.as_f64() - rpm).abs() < 0.01);
+            assert!(window.rpm_cv < 1e-10);
+
+            let ([manual], used) = measure_recording(&rec, Some(bounds), limits, [Channel::Ch0]).unwrap();
+            assert_eq!(&used, bounds);
+            assert_eq!(manual.capture_integrity, CaptureIntegrity::Verified);
+            assert_eq!(manual.revolutions, window.revolutions);
+            assert_eq!(manual.rpm, window.rpm);
+            assert_eq!(manual.rpm_cv, window.rpm_cv);
+        }
+        // Медленное плато длится дольше в секундах, но содержит меньше оборотов.
+        assert!(expected[0].t_to - expected[0].t_from < expected[1].t_to - expected[1].t_from);
+        let ([auto], used) = measure_recording(&rec, None, limits, [Channel::Ch0]).unwrap();
+        assert_eq!(used, expected[0]);
+        assert_eq!(auto.capture_integrity, CaptureIntegrity::Verified);
+        assert_eq!(auto.revolutions, windows[0].revolutions);
+        assert_eq!(auto.rpm, windows[0].rpm);
+        assert_eq!(auto.rpm_cv, windows[0].rpm_cv);
     }
 
     #[test]
