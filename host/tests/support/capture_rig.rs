@@ -66,6 +66,7 @@ pub(super) fn recording_with_gain_change() -> Recording {
         capture: Some(RecordingCapture {
             periods,
             events: Vec::new(),
+            frame_gaps: None,
             journal_coverage: Some(BASE..END + 1),
             ended_by_disconnect: false,
         }),

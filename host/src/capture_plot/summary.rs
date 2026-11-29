@@ -12,7 +12,10 @@ use vibro_protocol::{
     CapturePause,
     CaptureState,
 };
-use vibro_receiver::recording_file::RecordingCapture;
+use vibro_receiver::recording_file::{
+    ReceivedFrameGap,
+    RecordingCapture,
+};
 use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
     journal_cuts,
@@ -196,6 +199,34 @@ fn show_journal_timeline(ui: &mut egui::Ui, capture: &RecordingCapture, ticks: R
     });
 }
 
+fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<&[ReceivedFrameGap]>) {
+    let Some(gaps) = gaps else {
+        ui.label("Число пропущенных кадров данных неизвестно");
+        return;
+    };
+    if gaps.is_empty() {
+        ui.label("Пропущено кадров данных · 0");
+        return;
+    }
+    let total: u128 = gaps.iter().map(|gap| u128::from(gap.missing_frames)).sum();
+    egui::CollapsingHeader::new(format!("Пропущено кадров данных · {total}"))
+        .id_salt("receiver_frame_gaps")
+        .show(ui, |ui| {
+            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::vertical()
+                .id_salt("receiver_frame_gap_rows")
+                .max_height(180.0)
+                .show_rows(ui, row_height, gaps.len(), |ui, rows| {
+                    for gap in &gaps[rows] {
+                        ui.label(format!(
+                            "Кадров {} · тики соседних сэмплов {}–{}",
+                            gap.missing_frames, gap.before_tick, gap.after_tick
+                        ));
+                    }
+                });
+        });
+}
+
 pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
     const TITLE: &str = "Целостность всей записи";
     let Some(capture) = &view.capture else {
@@ -249,6 +280,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
                 }
             });
             if !view.samples.is_empty() {
+                show_frame_gaps(ui, capture.frame_gaps.as_deref());
                 show_journal_timeline(ui, capture, view.start_tick()..=view.end_tick());
             }
         });

@@ -14,6 +14,7 @@ use vibro_protocol::{
     KpEvent,
     MAX_PACKED_BATCH_SIZE,
     PackedPacket,
+    Packet,
 };
 use vibro_receiver::recording_file::{
     Recording,
@@ -350,6 +351,113 @@ fn parquet_keeps_capture_boundaries_and_losses_with_tcp_backlog() {
 }
 
 #[test]
+fn parquet_keeps_frame_sequence_gaps_separate_from_adc_losses() {
+    const BASE: u64 = 1 << 32;
+    let rate = SampleRateHz(2000);
+    let sample = |tick| {
+        Sample {
+            tick,
+            ch0: AdcCount(17),
+            ch1: AdcCount::ZERO,
+            flags: 0,
+        }
+    };
+    let first_samples = [sample(BASE), sample(BASE + 8_000)];
+    let data = |seq, samples| {
+        Frame::Data(Packet {
+            seq: PacketSeq(seq),
+            sample_rate: rate,
+            pga: 1,
+            samples,
+        })
+    };
+    let packed = |seq, tick| {
+        PackedPacket {
+            seq:         PacketSeq(seq),
+            sample_rate: rate,
+            pga:         1,
+            base_tick:   tick,
+            samples:     &[0, 0, 17, 0, 0, 0],
+        }
+    };
+    let loss = CaptureEvent::Loss(CaptureLoss {
+        kind:       CaptureLossKind::SampleQueue,
+        first_tick: BASE + 16_000,
+        last_tick:  BASE + 16_000,
+        count:      1,
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut firmware = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    firmware.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    let shared = Mutex::new(Shared::new());
+
+    std::thread::scope(|scope| {
+        let session =
+            scope.spawn(|| receive_session(&mut stream, &shared, &egui::Context::default(), "test"));
+        read_subscription(&mut firmware);
+        send_frame(&mut firmware, Frame::CaptureJournalSubscribed);
+        send_frame(
+            &mut firmware,
+            Frame::DataPacked(packed(u32::MAX - 8, BASE - 24_000)),
+        );
+        wait_for_receiver(&shared, |sh| sh.total_samples == 1);
+        shared.lock().unwrap().recording = true;
+
+        // Первый обнаруженный пропуск начался до записи.
+        send_frame(&mut firmware, data(u32::MAX - 5, &first_samples));
+        send_frame(&mut firmware, Frame::CaptureEvent(loss));
+        send_frame(
+            &mut firmware,
+            Frame::CaptureData(CaptureEpoch(1), packed(u32::MAX - 3, BASE + 32_000)),
+        );
+        // Пустой кадр продвигает seq, но правую границу даёт только следующий сэмпл.
+        send_frame(&mut firmware, data(u32::MAX - 1, &[]));
+        send_frame(&mut firmware, Frame::DataPacked(packed(1, BASE + 72_000)));
+        send_frame(&mut firmware, Frame::DataPacked(packed(2, BASE + 80_000)));
+        wait_for_receiver(&shared, |sh| sh.total_samples == 6);
+        finish_recording(&mut shared.lock().unwrap());
+        send_frame(&mut firmware, Frame::DataPacked(packed(4, BASE + 96_000)));
+        send_frame(&mut firmware, Frame::CaptureJournalBefore(BASE + 96_001));
+        wait_for_receiver(&shared, |sh| sh.recordings.len() == 1);
+        drop(firmware);
+        assert!(session.join().unwrap().is_err());
+    });
+
+    let sh = shared.into_inner().unwrap();
+    let mut rec = through_parquet(&sh.recordings[0]);
+    assert_eq!(
+        rec.samples.iter().map(|sample| sample.tick).collect::<Vec<_>>(),
+        [BASE, BASE + 8_000, BASE + 32_000, BASE + 72_000, BASE + 80_000]
+    );
+    let capture = rec.capture.as_mut().unwrap();
+    assert_eq!(capture.events, [loss]);
+    assert_eq!(
+        capture.frame_gaps.as_deref(),
+        Some(
+            [
+                ReceivedFrameGap {
+                    missing_frames: 1,
+                    before_tick:    BASE + 8_000,
+                    after_tick:     BASE + 32_000,
+                },
+                ReceivedFrameGap {
+                    missing_frames: 3,
+                    before_tick:    BASE + 32_000,
+                    after_tick:     BASE + 72_000,
+                },
+            ]
+            .as_slice(),
+        ),
+    );
+
+    // Старый capture_v1 содержит журнал, но не содержит поля frame_gaps.
+    capture.frame_gaps = None;
+    let legacy = through_parquet(&rec);
+    assert_eq!(legacy.capture, rec.capture);
+}
+
+#[test]
 fn parquet_keeps_disconnected_tcp_sessions_separate() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let shared = Mutex::new(Shared::new());
@@ -416,6 +524,7 @@ fn parquet_keeps_disconnected_tcp_sessions_separate() {
         assert_eq!(rec.samples[0].ch0, AdcCount(i32::from(pga)));
         let capture = rec.capture.unwrap();
         assert!(capture.ended_by_disconnect);
+        assert_eq!(capture.frame_gaps, Some(Vec::new()));
         assert_eq!(capture.journal_coverage, None);
         assert_eq!(
             capture.periods,

@@ -1570,6 +1570,7 @@ mod tests {
             1,
             vibro_types::PacketSeq(1),
             None,
+            0,
             [sample(11, 21, false), sample(12, 22, false)].into_iter(),
         );
         // Следующий keyphasor-фронт → оборот завершён.

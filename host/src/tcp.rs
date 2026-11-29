@@ -26,6 +26,7 @@ use vibro_protocol::{
     Sample,
 };
 use vibro_receiver::recording_file::{
+    ReceivedFrameGap,
     ReceivedPeriod,
     RecordingCapture,
 };
@@ -59,11 +60,13 @@ const REPAINT_PERIOD: std::time::Duration = std::time::Duration::from_millis(33)
 /// эпохи и абсолютные тики. В журнале возможны периоды без сэмплов.
 #[derive(Default)]
 pub(crate) struct CaptureTimeline {
-    pub(crate) events:             Vec<CaptureEvent>,
-    pub(crate) periods:            Vec<ReceivedPeriod>,
+    pub(crate) events: Vec<CaptureEvent>,
+    pub(crate) periods: Vec<ReceivedPeriod>,
     pub(crate) journal_subscribed: bool,
-    first_boundary:                Option<u64>,
-    last_boundary:                 Option<u64>,
+    frame_gaps: Vec<ReceivedFrameGap>,
+    pending_missing_frames: u64,
+    first_boundary: Option<u64>,
+    last_boundary: Option<u64>,
 }
 
 impl CaptureTimeline {
@@ -74,6 +77,16 @@ impl CaptureTimeline {
         pga: u8,
         ticks: RangeInclusive<u64>,
     ) {
+        let missing_frames = std::mem::take(&mut self.pending_missing_frames);
+        if missing_frames > 0
+            && let Some(previous) = self.periods.last()
+        {
+            self.frame_gaps.push(ReceivedFrameGap {
+                missing_frames,
+                before_tick: *previous.ticks.end(),
+                after_tick: *ticks.start(),
+            });
+        }
         if let Some(last) = self.periods.last_mut()
             && (last.epoch, last.sample_rate, last.pga) == (epoch, sample_rate, pga)
         {
@@ -146,6 +159,13 @@ impl CaptureTimeline {
         RecordingCapture {
             periods,
             events,
+            frame_gaps: Some(
+                self.frame_gaps
+                    .iter()
+                    .filter(|gap| ticks.contains(&gap.before_tick) && ticks.contains(&gap.after_tick))
+                    .cloned()
+                    .collect(),
+            ),
             journal_coverage: self
                 .first_boundary
                 .zip(self.last_boundary)
@@ -180,18 +200,18 @@ impl SessionDiag {
         }
     }
 
-    fn note_packet(&mut self, seq: PacketSeq, sample_count: usize) {
+    fn note_packet(&mut self, seq: PacketSeq, sample_count: usize) -> u32 {
         let seq = seq.as_u32();
-        if let Some(expected) = self.expected_seq
-            && seq != expected
-        {
-            let gap = seq.wrapping_sub(expected);
+        // Первый кадр задаёт начало отсчёта в этом TCP-сеансе.
+        let expected = self.expected_seq.replace(seq.wrapping_add(1)).unwrap_or(seq);
+        let gap = seq.wrapping_sub(expected);
+        if gap > 0 {
             self.seq_gaps += u64::from(gap);
             println!("WARNING: seq gap! expected={expected} got={seq} (lost {gap} packets)");
         }
-        self.expected_seq = Some(seq.wrapping_add(1));
         self.packets += 1;
         self.samples += sample_count as u64;
+        gap
     }
 
     fn note_keyphasor(&mut self) {
@@ -288,6 +308,7 @@ pub(super) fn receive_samples(
     pga: u8,
     seq: PacketSeq,
     epoch: Option<CaptureEpoch>,
+    missing_frames: u32,
     samples: impl ExactSizeIterator<Item = Sample>,
 ) {
     if sh.sample_rate != rate && sh.sample_rate != SampleRateHz::ZERO {
@@ -300,6 +321,8 @@ pub(super) fn receive_samples(
     sh.last_seq = seq;
     sh.last_packet_at = Some(Instant::now());
     sh.total_samples += samples.len() as u64;
+    // Если кадр пуст, правая граница появится с первым следующим сэмплом.
+    sh.capture_timeline.pending_missing_frames += u64::from(missing_frames);
 
     let mut samples = samples.peekable();
     let first_tick = samples.peek().map(|sample| sample.tick);
@@ -337,8 +360,16 @@ fn receive_packed(
         pkt.samples.len()
     );
     let samples = unpack_samples_ch0(pkt.base_tick, &pkt.samples);
-    diag.note_packet(pkt.seq, samples.len());
-    receive_samples(sh, pkt.sample_rate, pkt.pga, pkt.seq, epoch, samples);
+    let missing_frames = diag.note_packet(pkt.seq, samples.len());
+    receive_samples(
+        sh,
+        pkt.sample_rate,
+        pkt.pga,
+        pkt.seq,
+        epoch,
+        missing_frames,
+        samples,
+    );
     Ok(())
 }
 
@@ -394,13 +425,14 @@ fn receive_frames(
             let mut sh = shared.lock().unwrap();
             match frame {
                 FrameOwned::Data(pkt) => {
-                    diag.note_packet(pkt.seq, pkt.samples.len());
+                    let missing_frames = diag.note_packet(pkt.seq, pkt.samples.len());
                     receive_samples(
                         &mut sh,
                         pkt.sample_rate,
                         pkt.pga,
                         pkt.seq,
                         None,
+                        missing_frames,
                         pkt.samples.into_iter(),
                     );
                 }

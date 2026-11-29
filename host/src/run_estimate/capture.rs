@@ -541,6 +541,7 @@ mod tests {
                 tick:  20,
                 state: CaptureState::Paused(CapturePause::Retry),
             }],
+            frame_gaps:          None,
             journal_coverage:    Some(10..90),
             ended_by_disconnect: false,
         };

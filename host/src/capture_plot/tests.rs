@@ -19,6 +19,7 @@ use vibro_protocol::{
 };
 use vibro_receiver::recording_file::{
     self,
+    ReceivedFrameGap,
     Recording,
     keyphasor_ticks,
     load_recording,
@@ -401,6 +402,50 @@ fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
     assert!(graph_lines(&output, RPM_COLOR).count() >= 2);
     assert!(graph_lines(&output, PLL_COLOR).count() >= 2);
     assert!(graph_lines(&output, AMP_COLOR).count() >= 2);
+}
+
+#[test]
+fn capture_plot_shows_frame_gaps_separately_from_adc_losses() {
+    let mut rec = recording_with_gain_change();
+    let before_tick = BASE + 32_000;
+    let after_tick = BASE + 56_000;
+    rec.samples
+        .retain(|sample| sample.tick <= before_tick || sample.tick >= after_tick);
+    let capture = rec.capture.as_mut().unwrap();
+    capture.events.push(CaptureEvent::Loss(CaptureLoss {
+        kind:       CaptureLossKind::SampleQueue,
+        first_tick: BASE + 16_000,
+        last_tick:  BASE + 16_000,
+        count:      1,
+    }));
+    // Две независимые потери в синтетической записи.
+    rec.samples.retain(|sample| sample.tick != BASE + 16_000);
+    capture.frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 2,
+        before_tick,
+        after_tick,
+    }]);
+    let (_, output) = render(
+        parquet_round_trip(&rec),
+        false,
+        &[SUMMARY_TITLE, "Пропущено кадров данных"],
+    );
+    assert_shown(&output, "Очередь сэмплов · 1");
+    assert_shown(&output, "Пропущено кадров данных · 2");
+    assert_shown(
+        &output,
+        &format!("Кадров 2 · тики соседних сэмплов {before_tick}–{after_tick}"),
+    );
+
+    for (gaps, expected) in [
+        (None, "Число пропущенных кадров данных неизвестно"),
+        (Some(Vec::new()), "Пропущено кадров данных · 0"),
+    ] {
+        rec.capture.as_mut().unwrap().frame_gaps = gaps;
+        let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+        assert_shown(&output, expected);
+        assert_shown(&output, "Очередь сэмплов · 1");
+    }
 }
 
 #[test]

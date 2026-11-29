@@ -94,6 +94,7 @@ fn two_plateaus(fast_end: u64, slow_start: u64, end: u64) -> Recording {
                 ticks: BASE..=end,
             }],
             events,
+            frame_gaps: None,
             journal_coverage: Some(BASE..end + 1),
             ended_by_disconnect: false,
         }),

@@ -78,11 +78,23 @@ pub struct ReceivedPeriod {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReceivedFrameGap {
+    pub missing_frames: u64,
+    /// Тики соседних принятых сэмплов по обе стороны пропуска.
+    pub before_tick:    u64,
+    pub after_tick:     u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecordingCapture {
     pub periods:             Vec<ReceivedPeriod>,
     /// События в окне сэмплов и последний достоверный переход перед окном.
     /// Диапазоны потерь сохраняются целиком: счётчики относятся ко всему диапазону.
     pub events:              Vec<CaptureEvent>,
+    /// Пропуски последовательности кадров данных приёмника.
+    /// Отсутствие поля в старой записи означает неизвестное число пропусков.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_gaps:          Option<Vec<ReceivedFrameGap>>,
     /// Полуоткрытый интервал между первой и последней подтверждёнными
     /// границами выгрузки журнала в этом TCP-сеансе. Потери самого журнала
     /// внутри интервала обозначены событиями JournalGap.
