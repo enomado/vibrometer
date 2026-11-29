@@ -6080,16 +6080,48 @@ mod tests {
     }
 
     #[test]
-    fn balance_panel_warns_about_poor_condition() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ui = two_plane_panel(dir.path(), &TwoPlaneRig::nearly_singular(), false, [[0.0; 2]; 4]);
-        let output = ui.frame(Vec::new());
-        assert!(text_shapes(&output).any(|shape| {
-            shape
-                .galley
-                .job
-                .text
-                .contains("Матрица коэффициентов влияния плохо обусловлена")
-        }));
+    fn copied_matrix_conditioning_matches_panel() {
+        const PREFIX: &str = "Обусловленность матрицы κ_F = ";
+        const WARNING: &str = "Матрица коэффициентов влияния плохо обусловлена. Масса и угол чувствительны к погрешностям измерения.";
+        // κ_F = Σ|aᵢⱼ|² / |det A| для коэффициентов синтетических стендов.
+        for (rig, expected, tolerance, quality, warns) in [
+            (TwoPlaneRig::new(), 2.104, 0.02, "OK", false),
+            (
+                TwoPlaneRig::nearly_singular(),
+                467.41,
+                20.0,
+                "плохо: слабый отклик или слабая разделимость плоскостей",
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ui = two_plane_panel(dir.path(), &rig, false, [[0.0; 2]; 4]);
+            let output = ui.frame(Vec::new());
+            let panel_line = text_shapes(&output)
+                .map(|shape| shape.galley.text())
+                .find(|line| line.starts_with(PREFIX))
+                .expect("панель показывает обусловленность матрицы");
+            let (condition, panel_quality) = panel_line[PREFIX.len()..].split_once(" · ").unwrap();
+            let condition: f64 = condition.parse().unwrap();
+            assert!((condition - expected).abs() < tolerance, "{panel_line}");
+            assert_eq!(panel_quality, quality);
+            assert_eq!(
+                text_shapes(&output).any(|shape| shape.galley.text() == WARNING),
+                warns
+            );
+
+            let copied = ui.copy_balance_result();
+            assert_eq!(
+                copied
+                    .lines()
+                    .filter(|line| line.starts_with(PREFIX))
+                    .collect::<Vec<_>>(),
+                [panel_line]
+            );
+            assert_eq!(
+                copied.lines().filter(|&line| line == WARNING).count(),
+                usize::from(warns)
+            );
+        }
     }
 }

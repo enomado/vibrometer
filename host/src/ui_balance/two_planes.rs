@@ -553,8 +553,20 @@ impl Report {
         Ok(ControlResult { measured, expected })
     }
 
+    fn matrix_conditioning_text(&self) -> String {
+        let diag = self.balance.diagnostics;
+        format!(
+            "Обусловленность матрицы κ_F = {:.2} · {}",
+            diag.condition_number, diag.quality
+        )
+    }
+
     fn operator_text(&self, selected: Option<(&Entry<RunRefs, Installed<2>>, &ControlResult)>) -> String {
         let mut text = format!("Двухплоскостная балансировка\n{LOAD_ANGLE_CONVENTION}\n");
+        writeln!(text, "{}", self.matrix_conditioning_text()).unwrap();
+        if let Some(warning) = self.balance.diagnostics.matrix_warning() {
+            writeln!(text, "{warning}").unwrap();
+        }
         for (i, correction) in self.balance.correction.into_iter().enumerate() {
             writeln!(text, "Корректирующий груз в плоскости {} · {correction}°", i + 1).unwrap();
         }
@@ -635,10 +647,7 @@ impl Report {
         let draft = self.control.as_ref().map(|draft| &draft.result);
         let diag = self.balance.diagnostics;
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "Обусловленность матрицы κ_F = {:.2} · {}",
-                diag.condition_number, diag.quality
-            ));
+            ui.label(self.matrix_conditioning_text());
             if ui.button(COPY_RESULT_LABEL).clicked() {
                 ui.ctx().copy_text(self.operator_text(selected));
             }

@@ -19,6 +19,7 @@ use vibro_protocol::{
 };
 use vibro_types::SampleRateHz;
 
+use crate::order_tracking::is_ads1256_saturated;
 use crate::recording_file::{
     ReceivedFrameGap,
     RecordingCapture,
@@ -430,6 +431,7 @@ pub struct Period<'a> {
     armed_at:     Option<u64>,
     sample_ticks: Option<&'a RangeInclusive<u64>>,
     sample_count: usize,
+    saturated:    [usize; 2],
 }
 
 impl Period<'_> {
@@ -468,13 +470,27 @@ impl fmt::Display for Period<'_> {
         if let Some(ticks) = self.sample_ticks {
             write!(f, " · тики сэмплов {}–{}", ticks.start(), ticks.end())?;
         }
-        write!(f, " · принято сэмплов {}", self.sample_count)
+        let [ch0, ch1] = self.saturated;
+        write!(
+            f,
+            " · принято сэмплов {} · предельные коды ADS1256 · ch0 {ch0} · ch1 {ch1}",
+            self.sample_count
+        )
     }
 }
 
 fn count_samples_in_ordered_range(samples: &[Sample], ticks: &RangeInclusive<u64>) -> usize {
     let from = samples.partition_point(|sample| sample.tick < *ticks.start());
     samples[from..].partition_point(|sample| sample.tick <= *ticks.end())
+}
+
+fn count_saturated_samples<'a>(samples: impl Iterator<Item = &'a Sample>) -> [usize; 2] {
+    let mut counts = [0; 2];
+    for sample in samples {
+        counts[0] += usize::from(is_ads1256_saturated(sample.ch0));
+        counts[1] += usize::from(is_ads1256_saturated(sample.ch1));
+    }
+    counts
 }
 
 fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<'a>> {
@@ -501,11 +517,24 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                     armed_at: Some(tick),
                     sample_ticks: None,
                     sample_count: 0,
+                    saturated: [0; 2],
                 },
             );
         }
     }
     let sorted = samples.is_sorted_by_key(|sample| sample.tick);
+    // Используем те же диапазоны, что для меток и интервалов.
+    // Пересечение границ в метаданных не ведёт к двойному подсчёту.
+    let saturated: HashMap<_, _> = period_spans(&capture.periods)
+        .map(|(period, ticks)| {
+            let counts = if sorted {
+                count_saturated_samples(samples_in_ticks(samples, &ticks).iter())
+            } else {
+                count_saturated_samples(samples.iter().filter(|sample| ticks.contains(&sample.tick)))
+            };
+            (std::ptr::from_ref(&period.ticks), counts)
+        })
+        .collect();
     let mut periods: Vec<_> = capture
         .periods
         .iter()
@@ -526,6 +555,10 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                 armed_at: start.and_then(|entry| entry.armed_at),
                 sample_ticks: Some(&period.ticks),
                 sample_count,
+                saturated: saturated
+                    .get(&std::ptr::from_ref(&period.ticks))
+                    .copied()
+                    .unwrap_or_default(),
             }
         })
         .collect();

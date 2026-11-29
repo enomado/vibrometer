@@ -123,6 +123,54 @@ pub(super) fn recording_with_epoch_keyphasor_counts() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Общий сценарий сводки захвата для CLI и приёмника.
+pub(super) fn recording_with_epoch_saturation_counts() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let boundary = rec.samples.partition_point(|sample| sample.tick < BOUNDARY);
+    let min = -8_388_608;
+    let max = 8_388_607;
+    rec.samples[0].ch0 = AdcCount(min);
+    for (sample, (ch0, ch1)) in rec.samples[boundary - 2..boundary + 2].iter_mut().zip([
+        (min + 1, max),
+        (max, min + 1),
+        (min, max),
+        (max - 1, min),
+    ]) {
+        sample.ch0 = AdcCount(ch0);
+        sample.ch1 = AdcCount(ch1);
+    }
+    // В промежуточной конфигурации DRDY допущен, но ни одного сэмпла не принято.
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[1].epoch = Some(CaptureEpoch(3));
+    capture.events = [(BOUNDARY - 4000, 2, 500, 4), (BOUNDARY, 3, 1000, 8)]
+        .map(|(tick, epoch, rate, pga)| {
+            CaptureEvent::Transition {
+                tick,
+                state: CaptureState::Armed {
+                    epoch: CaptureEpoch(epoch),
+                    sample_rate: SampleRateHz(rate),
+                    pga,
+                },
+            }
+        })
+        .into();
+    rec
+}
+
+#[allow(dead_code)] // Общий эталон строк эпох для CLI и приёмника.
+pub(super) fn assert_epoch_saturation_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    let epochs = rows.filter(|row| row.starts_with("Эпоха ")).collect::<Vec<_>>();
+    let expected = [(1, 2, 2, 1), (2, 4, 0, 0), (3, 8, 1, 2)];
+    assert_eq!(epochs.len(), expected.len());
+    for (row, (epoch, pga, ch0, ch1)) in epochs.into_iter().zip(expected) {
+        assert!(row.starts_with(&format!("Эпоха {epoch} · PGA ×{pga} ·")), "{row}");
+        assert!(
+            row.contains(&format!("· предельные коды ADS1256 · ch0 {ch0} · ch1 {ch1} ·")),
+            "{row}"
+        );
+    }
+}
+
 pub(super) fn assert_capture_pause_duration_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     let pause = BOUNDARY - 32_000;
     let tail = END - 8_000;
@@ -241,19 +289,19 @@ pub(super) fn recording_with_epoch_interval_stats() -> Recording {
 pub(super) fn assert_epoch_interval_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     let expected = [
         format!(
-            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 101 · принято меток оборота 0 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 101 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
             BASE + 872_097
         ),
         format!(
-            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · принято сэмплов 3 · принято меток оборота 0 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
+            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · принято сэмплов 3 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
             BOUNDARY + 31_994
         ),
         format!(
-            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · принято сэмплов 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
+            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
             BOUNDARY + REV
         ),
         format!(
-            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · принято сэмплов 1 · принято меток оборота 0 · интервалы между сэмплами не измерены"
+            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · принято сэмплов 1 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены"
         ),
     ];
     let periods: Vec<_> = rows.filter(|row| row.starts_with("Эпоха ")).collect();
