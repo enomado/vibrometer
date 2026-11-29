@@ -5,7 +5,10 @@ use std::path::{
     PathBuf,
 };
 
-use clap::Parser;
+use clap::{
+    Parser,
+    ValueEnum,
+};
 use vibro_receiver::order_tracking::Channel;
 #[cfg(test)]
 use vibro_receiver::recording_file;
@@ -19,11 +22,17 @@ use vibro_receiver::run_estimate::{
     RejectedSegment,
     RunLimits,
     RunMeasurement,
+    RunRevolution,
     SteadyWindow,
     find_steady_windows_with_diagnostics,
     measure_recording,
+    measure_recording_with_revolutions,
 };
 use vibro_types::SampleRateHz;
+
+#[path = "cli/channel.rs"]
+mod channel;
+use channel::ChannelArg;
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -54,9 +63,36 @@ struct Cli {
     #[arg(long, default_value_t = MIN_REVOLUTIONS)]
     min_revs: usize,
 
+    /// Канал для оценки 1× и проверки насыщения.
+    #[arg(long, value_enum, default_value_t = ChannelArg::Ch0)]
+    channel: ChannelArg,
+
     /// Показать окна по всей записи, кандидата автовыбора и причины отказа по участкам.
     #[arg(long)]
     list_windows: bool,
+
+    /// Показать 1× каждого полного оборота, вошедшего в оценку.
+    #[arg(long, conflicts_with = "list_windows")]
+    list_revolutions: bool,
+}
+
+impl Cli {
+    fn mode(&self) -> AnalysisMode {
+        if self.list_windows {
+            AnalysisMode::ListWindows
+        } else if self.list_revolutions {
+            AnalysisMode::ListRevolutions
+        } else {
+            AnalysisMode::Measure
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnalysisMode {
+    Measure,
+    ListWindows,
+    ListRevolutions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,11 +135,12 @@ impl fmt::Display for AnalysisRow {
 struct Analysis {
     rows:              Vec<AnalysisRow>,
     rejected_segments: Vec<RejectedSegment>,
+    revolutions:       Vec<RunRevolution>,
 }
 
-fn analyze(path: &Path, limits: RunLimits, list_windows: bool) -> anyhow::Result<Analysis> {
+fn analyze(path: &Path, limits: RunLimits, channel: Channel, mode: AnalysisMode) -> anyhow::Result<Analysis> {
     let rec = try_load_recording(path, Some(SampleRateHz(7500)))?;
-    if list_windows {
+    if mode == AnalysisMode::ListWindows {
         let search = find_steady_windows_with_diagnostics(&rec, limits)?;
         let candidate = SteadyWindow::longest(&search.windows);
         let rows = search
@@ -111,7 +148,7 @@ fn analyze(path: &Path, limits: RunLimits, list_windows: bool) -> anyhow::Result
             .iter()
             .map(|window| {
                 AnalysisRow {
-                    run:    *window.measurement(Channel::Ch0),
+                    run:    *window.measurement(channel),
                     bounds: window.bounds.clone(),
                     kind:   if candidate.is_some_and(|candidate| std::ptr::eq(window, candidate)) {
                         WindowKind::AutoCandidate
@@ -124,18 +161,41 @@ fn analyze(path: &Path, limits: RunLimits, list_windows: bool) -> anyhow::Result
         return Ok(Analysis {
             rows,
             rejected_segments: search.rejected_segments,
+            ..Default::default()
         });
     }
 
-    let ([run], bounds) = measure_recording(&rec, rec.selection.as_ref(), limits, [Channel::Ch0])?;
+    let selection = rec.selection.as_ref();
+    let (run, bounds, revolutions) = if mode == AnalysisMode::ListRevolutions {
+        measure_recording_with_revolutions(&rec, selection, limits, channel)?
+    } else {
+        let ([run], bounds) = measure_recording(&rec, selection, limits, [channel])?;
+        (run, bounds, Vec::new())
+    };
     Ok(Analysis {
         rows: vec![AnalysisRow {
             run,
             bounds,
             kind: WindowKind::Measured,
         }],
+        revolutions,
         ..Default::default()
     })
+}
+
+fn format_revolution(revolution: &RunRevolution) -> String {
+    let phase = if revolution.vector.amplitude > 0.0 {
+        format!("{:.6}°", revolution.vector.phase_deg().rem_euclid(360.0))
+    } else {
+        "фаза неопределённа".into()
+    };
+    format!(
+        "оборот {:.6}–{:.6} с · {:.3} об/мин · 1× {:.6} LSB @ {phase}",
+        revolution.bounds.t_from,
+        revolution.bounds.t_to,
+        revolution.rpm.as_f64(),
+        revolution.vector.amplitude,
+    )
 }
 
 // --------------------------------------------------------------------------- //
@@ -194,14 +254,18 @@ fn main() {
         std::process::exit(1);
     }
 
-    println!("Амплитуды приведены к PGA 1. ± показывает разброс по оборотам.");
+    let channel_value = cli.channel.to_possible_value().expect("канал CLI имеет имя");
+    println!(
+        "Канал {}. Амплитуды приведены к PGA 1. ± показывает разброс по оборотам.",
+        channel_value.get_name()
+    );
 
     let mut measured = false;
     for (num, path) in targets {
         let key = format!("{:03}.parquet", num);
         let comment = comments.get(&key).map(|s| s.as_str()).unwrap_or("—");
 
-        match analyze(&path, limits, cli.list_windows) {
+        match analyze(&path, limits, cli.channel.into(), cli.mode()) {
             Ok(analysis) => {
                 if analysis.rows.is_empty() {
                     println!("{num:>3}  {comment:<16}  ОШИБКА: {}", limits.no_steady_window());
@@ -216,6 +280,9 @@ fn main() {
                 }
                 for segment in analysis.rejected_segments {
                     println!("{num:>3}  {comment:<16}  {segment}");
+                }
+                for revolution in analysis.revolutions {
+                    println!("{num:>3}  {}", format_revolution(&revolution));
                 }
             }
             Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),
@@ -244,16 +311,30 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
+    use vibro_analysis::math::complex::VibroVector;
     use vibro_protocol::Sample;
-    use vibro_receiver::recording_file::write_parquet;
-    use vibro_types::AdcCount;
+    use vibro_receiver::recording_file::{
+        SYSTIMER_HZ,
+        write_parquet,
+    };
+    use vibro_types::{
+        AdcCount,
+        SampleCount,
+    };
 
+    use super::AnalysisMode::{
+        ListWindows,
+        Measure,
+    };
     use super::{
+        Channel,
         Cli,
         Parser,
         RunLimits,
+        Selection,
         WindowKind,
         analyze,
+        format_revolution,
         steady_rig,
     };
 
@@ -274,7 +355,7 @@ mod tests {
         write_parquet(&path, &rec);
         let limits = RunLimits::default();
         let cli = Cli::try_parse_from(["analyze-phase", "--list-windows"]).unwrap();
-        let analysis = analyze(&path, limits, cli.list_windows).unwrap();
+        let analysis = analyze(&path, limits, cli.channel.into(), cli.mode()).unwrap();
         assert!(analysis.rejected_segments.is_empty());
         let windows = analysis.rows;
         let [first, second] = windows.as_slice() else {
@@ -303,16 +384,16 @@ mod tests {
         assert!((second.run.vector.amplitude - 700.0).abs() < 0.1, "{second_text}");
         assert!(second.run.iq_std < 0.1, "{second_text}");
 
-        let automatic = analyze(&path, limits, false).unwrap().rows;
+        let automatic = analyze(&path, limits, Channel::Ch0, Measure).unwrap().rows;
         assert_eq!(automatic[0].bounds, first.bounds);
         assert_eq!(automatic[0].run.vector, first.run.vector);
         assert_eq!(automatic[0].run.iq_std, first.run.iq_std);
 
         rec.selection = Some(slow);
         write_parquet(&path, &rec);
-        let selected = analyze(&path, limits, false).unwrap().rows;
+        let selected = analyze(&path, limits, Channel::Ch0, Measure).unwrap().rows;
         assert_eq!(selected[0].bounds, second.bounds);
-        let windows_with_selection = analyze(&path, limits, true).unwrap().rows;
+        let windows_with_selection = analyze(&path, limits, Channel::Ch0, ListWindows).unwrap().rows;
         assert_eq!(
             windows_with_selection
                 .iter()
@@ -337,7 +418,7 @@ mod tests {
         write_parquet(&path, &rec);
 
         let limits = RunLimits::default();
-        let windows = analyze(&path, limits, true).unwrap().rows;
+        let windows = analyze(&path, limits, Channel::Ch0, ListWindows).unwrap().rows;
         let [first, second] = windows.as_slice() else {
             panic!("ожидались два плато, найдено {}", windows.len());
         };
@@ -346,18 +427,154 @@ mod tests {
         assert_eq!(second.bounds, slow);
         assert!(!second.to_string().contains("Насыщение ADS1256"));
 
-        let automatic = analyze(&path, limits, false).unwrap().rows;
+        let automatic = analyze(&path, limits, Channel::Ch0, Measure).unwrap().rows;
         assert_eq!(automatic[0].bounds, fast);
         assert!(automatic[0].to_string().ends_with(WARNING));
 
         rec.selection = Some(slow.clone());
         write_parquet(&path, &rec);
-        let selected = analyze(&path, limits, false).unwrap().rows;
+        let selected = analyze(&path, limits, Channel::Ch0, Measure).unwrap().rows;
         assert_eq!(selected[0].bounds, slow);
         assert!(!selected[0].to_string().contains("Насыщение ADS1256"));
-        let windows = analyze(&path, limits, true).unwrap().rows;
+        let windows = analyze(&path, limits, Channel::Ch0, ListWindows).unwrap().rows;
         assert_eq!(windows[0].to_string(), first.to_string());
         assert_eq!(windows[1].to_string(), second.to_string());
+    }
+
+    #[test]
+    fn uses_the_requested_channel_in_automatic_selected_and_listed_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001.parquet");
+        let mut rec = steady_rig::recording_with_two_plateaus();
+        let [fast, slow] = steady_rig::plateau_windows();
+        let fast_end = rec.kp_ticks[11];
+        let slow_start = rec.kp_ticks[12];
+        let slow_end = rec.samples.last().unwrap().tick;
+        let starts = [rec.kp_ticks[0], slow_start];
+        let periods = [rec.kp_ticks[1] - starts[0], rec.kp_ticks[13] - starts[1]];
+        let amplitudes = [450.0, 900.0];
+        let phases = [-1.2, 1.1];
+        for sample in &mut rec.samples {
+            let i = usize::from(sample.tick >= slow_start);
+            let theta = TAU * ((sample.tick - starts[i]) % periods[i]) as f64 / periods[i] as f64;
+            // Последняя граница окна считается для насыщения, обороты IQ полуоткрытые.
+            sample.ch1 = AdcCount(match sample.tick {
+                tick if tick == fast_end => 8_388_607,
+                tick if tick == slow_end => -8_388_608,
+                _ => (amplitudes[i] * (theta - phases[i]).cos()).round() as i32,
+            });
+        }
+        let read = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["analyze-phase"].into_iter().chain(args.iter().copied())).unwrap();
+            analyze(&path, RunLimits::default(), cli.channel.into(), cli.mode())
+                .unwrap()
+                .rows
+        };
+        assert!(Cli::try_parse_from(["analyze-phase", "--channel", "ch2"]).is_err());
+
+        for selected in [None, Some(slow.clone())] {
+            let index = usize::from(selected.is_some());
+            rec.selection = selected;
+            write_parquet(&path, &rec);
+
+            let ch0 = read(&[]);
+            let ch1 = read(&["--channel", "ch1"]);
+            let explicit_ch0 = read(&["--channel", "ch0"]);
+            assert_eq!(ch0[0].to_string(), explicit_ch0[0].to_string());
+            assert_eq!(ch0[0].bounds, ch1[0].bounds);
+            assert_eq!(ch0[0].run.saturated_samples, SampleCount::ZERO);
+            assert!((ch0[0].run.vector.amplitude - [1200.0, 700.0][index]).abs() < 0.2);
+            assert!((ch0[0].run.vector.phase - [0.6, -0.4][index]).abs() < 0.001);
+
+            let default_windows = read(&["--list-windows"]);
+            let windows = read(&["--list-windows", "--channel", "ch1"]);
+            assert_eq!(windows.len(), 2);
+            for (i, (default, row)) in default_windows.iter().zip(&windows).enumerate() {
+                assert_eq!(&row.bounds, [&fast, &slow][i]);
+                assert_eq!(row.bounds, default.bounds);
+                assert!(row.kind == default.kind);
+                assert!((row.run.vector.amplitude - amplitudes[i]).abs() < 0.2);
+                assert!((row.run.vector.phase - phases[i]).abs() < 0.001);
+                assert_eq!(row.run.saturated_samples, SampleCount(1));
+                assert!(row.to_string().contains("число предельных отсчётов 1"));
+                assert!(!default.to_string().contains("Насыщение ADS1256"));
+            }
+            assert_eq!(ch1[0].bounds, windows[index].bounds);
+            assert_eq!(ch1[0].run.vector, windows[index].run.vector);
+            assert_eq!(ch1[0].run.saturated_samples, SampleCount(1));
+            assert!(ch1[0].to_string().contains("число предельных отсчётов 1"));
+        }
+    }
+
+    #[test]
+    fn lists_only_revolutions_used_in_the_channel_mean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001.parquet");
+        let mut rec = steady_rig::recording_with_two_plateaus();
+        rec.pga = 4;
+        rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+        let start = rec.kp_ticks[0];
+        let period = rec.kp_ticks[1] - start;
+        let phase_for = |rev| {
+            match rev {
+                3 => 1.1,
+                6 => -0.7,
+                _ => 0.25,
+            }
+        };
+        for sample in &mut rec.samples {
+            let offset = sample.tick - start;
+            let theta = TAU * (offset % period) as f64 / period as f64;
+            let phase = phase_for(offset / period);
+            sample.ch1 = AdcCount((f64::from(rec.pga) * 900.0 * (theta - phase).cos()).round() as i32);
+        }
+        let cli = Cli::try_parse_from(["analyze-phase", "--list-revolutions", "--channel", "ch1"]).unwrap();
+        assert!(Cli::try_parse_from(["analyze-phase", "--list-revolutions", "--list-windows"]).is_err());
+
+        let selected = Selection {
+            t_from: 0.025,
+            t_to:   0.215,
+        };
+        for (selection, included) in [(None, 1..11), (Some(selected), 2..10)] {
+            rec.selection = selection;
+            write_parquet(&path, &rec);
+            let limits = RunLimits::default();
+            let channel = cli.channel.into();
+            let analysis = analyze(&path, limits, channel, cli.mode()).unwrap();
+            let ordinary = analyze(&path, limits, channel, Measure).unwrap();
+            let row = &analysis.rows[0];
+            assert_eq!(row.bounds, ordinary.rows[0].bounds);
+            assert_eq!(row.run.vector, ordinary.rows[0].run.vector);
+            let count = included.len();
+            assert_eq!(analysis.revolutions.len(), count);
+            assert_eq!(row.run.revolutions, count);
+
+            let mut sum = VibroVector::ZERO.to_complex();
+            for (point, rev) in analysis.revolutions.iter().zip(included) {
+                let text = format_revolution(point);
+                let time = |r: usize| r as f64 * period as f64 / SYSTIMER_HZ;
+                let prefix = format!(
+                    "оборот {:.6}–{:.6} с · 3000.000 об/мин · 1× ",
+                    time(rev),
+                    time(rev + 1)
+                );
+                let (amp, phase) = text.strip_prefix(&prefix).unwrap().split_once(" LSB @ ").unwrap();
+                let amplitude: f64 = amp.parse().unwrap();
+                let phase = phase
+                    .strip_suffix('°')
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+                    .to_radians();
+                assert!((amplitude - 900.0).abs() < 0.1, "{text}");
+                assert!(
+                    (phase - phase_for(rev as u64).rem_euclid(TAU)).abs() < 0.001,
+                    "{text}"
+                );
+                sum += VibroVector::new(amplitude, phase).to_complex();
+            }
+            assert!((sum / count as f64 - row.run.vector.to_complex()).norm() < 0.0001);
+        }
     }
 
     #[test]
@@ -375,7 +592,7 @@ mod tests {
         write_parquet(&path, &rec);
         let limits = RunLimits::default();
         let cli = Cli::try_parse_from(["analyze-phase", "--list-windows"]).unwrap();
-        let analysis = analyze(&path, limits, cli.list_windows).unwrap();
+        let analysis = analyze(&path, limits, cli.channel.into(), cli.mode()).unwrap();
         assert!(analysis.rejected_segments.is_empty());
         let windows = analysis.rows;
         let [slow, fast] = windows.as_slice() else {
@@ -398,7 +615,7 @@ mod tests {
         assert!(!slow_text.contains("кандидат автовыбора"), "{slow_text}");
         assert!(fast_text.contains("кандидат автовыбора"), "{fast_text}");
 
-        let automatic = analyze(&path, limits, false).unwrap().rows;
+        let automatic = analyze(&path, limits, Channel::Ch0, Measure).unwrap().rows;
         assert_eq!(automatic[0].bounds, fast.bounds);
         assert_eq!(automatic[0].run.vector, fast.run.vector);
         assert_eq!(automatic[0].run.iq_std, fast.run.iq_std);
@@ -421,7 +638,7 @@ mod tests {
         ])
         .unwrap();
         let limits = RunLimits::new(cli.cv, cli.min_revs).unwrap();
-        let analysis = analyze(&path, limits, cli.list_windows).unwrap();
+        let analysis = analyze(&path, limits, cli.channel.into(), cli.mode()).unwrap();
         let labels = |analysis: &super::Analysis| {
             analysis
                 .rejected_segments
@@ -446,7 +663,7 @@ mod tests {
         let label = plateau.to_string();
         assert!(label.contains("полные обороты 0.456–0.656 с"), "{label}");
         assert!(label.contains("кандидат автовыбора"), "{label}");
-        let automatic = analyze(&path, limits, false).unwrap();
+        let automatic = analyze(&path, limits, Channel::Ch0, Measure).unwrap();
         assert!(automatic.rejected_segments.is_empty());
         assert_eq!(automatic.rows[0].bounds, plateau.bounds);
         assert_eq!(automatic.rows[0].run.vector, plateau.run.vector);
@@ -456,10 +673,10 @@ mod tests {
         let capture = rec.capture.as_mut().unwrap();
         capture.journal_coverage.as_mut().unwrap().end = *capture.periods[2].ticks.start();
         write_parquet(&path, &rec);
-        let analysis = analyze(&path, limits, true).unwrap();
+        let analysis = analyze(&path, limits, Channel::Ch0, ListWindows).unwrap();
         assert!(analysis.rows.is_empty());
         assert_eq!(labels(&analysis), rejected);
-        assert!(analyze(&path, limits, false).is_err());
+        assert!(analyze(&path, limits, Channel::Ch0, Measure).is_err());
     }
 
     #[test]
@@ -526,7 +743,7 @@ mod tests {
             writer.close().unwrap();
 
             let limits = RunLimits::default();
-            let measured = analyze(&path, limits, false).unwrap().rows;
+            let measured = analyze(&path, limits, Channel::Ch0, Measure).unwrap().rows;
             let result = measured[0].run;
             let bounds = &measured[0].bounds;
             assert_eq!(result.revolutions, 15);
@@ -537,7 +754,7 @@ mod tests {
             assert!((bounds.t_from - 0.02).abs() < 1e-8);
             assert!((bounds.t_to - 0.32).abs() < 1e-8);
 
-            let analysis = analyze(&path, limits, true).unwrap();
+            let analysis = analyze(&path, limits, Channel::Ch0, ListWindows).unwrap();
             assert!(analysis.rejected_segments.is_empty());
             let windows = analysis.rows;
             assert_eq!(windows.len(), 1);

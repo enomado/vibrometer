@@ -196,6 +196,13 @@ pub struct RunMeasurement {
     pub iq_std:            f64,
 }
 
+/// Вклад одного полного оборота в вектор выбранного канала при PGA 1.
+pub struct RunRevolution {
+    pub bounds: Selection,
+    pub rpm:    Rpm,
+    pub vector: VibroVector,
+}
+
 impl RunMeasurement {
     pub fn capture_report(&self) -> String {
         format!("{} · {}", self.capture_integrity, self.capture_window)
@@ -407,6 +414,43 @@ pub fn measure_recording<const N: usize>(
     limits: RunLimits,
     channels: [Channel; N],
 ) -> Result<([RunMeasurement; N], Selection), RunError> {
+    let (measurements, bounds, ()) = measure_recording_impl(rec, selection, limits, channels, |_| ())?;
+    Ok((measurements, bounds))
+}
+
+/// Та же оценка с точками IQ, из которых рассчитан итог выбранного канала.
+pub fn measure_recording_with_revolutions(
+    rec: &Recording,
+    selection: Option<&Selection>,
+    limits: RunLimits,
+    channel: Channel,
+) -> Result<(RunMeasurement, Selection, Vec<RunRevolution>), RunError> {
+    let ([measurement], bounds, revolutions) =
+        measure_recording_impl(rec, selection, limits, [channel], |points| {
+            points
+                .iter()
+                .map(|p| {
+                    RunRevolution {
+                        bounds: Selection {
+                            t_from: p.t_from,
+                            t_to:   p.t_to,
+                        },
+                        rpm:    Rpm::new(p.rpm),
+                        vector: p.vv_1x(channel),
+                    }
+                })
+                .collect()
+        })?;
+    Ok((measurement, bounds, revolutions))
+}
+
+fn measure_recording_impl<const N: usize, D>(
+    rec: &Recording,
+    selection: Option<&Selection>,
+    limits: RunLimits,
+    channels: [Channel; N],
+    details: impl Fn(&[OrderPoint]) -> D,
+) -> Result<([RunMeasurement; N], Selection, D), RunError> {
     let start = rec.samples.first().ok_or(RunError::EmptyRecording)?.tick;
     let last = rec.samples.last().unwrap().tick;
     let (from, to) = match selection {
@@ -433,7 +477,7 @@ pub fn measure_recording<const N: usize>(
     if selection.is_none()
         && let Some(capture) = &rec.capture
     {
-        return measure_longest_verified(rec, capture, capture_window, limits, channels);
+        return measure_longest_verified(rec, capture, capture_window, limits, channels, details);
     }
     let (pga, integrity) = validate_capture(rec, from, to).map_err(|issue| {
         RunError::Capture {
@@ -488,16 +532,18 @@ pub fn measure_recording<const N: usize>(
     Ok((
         window.measure_channels(&rec.samples, channels, integrity, capture_window),
         bounds,
+        details(window.points),
     ))
 }
 
-fn measure_longest_verified<const N: usize>(
+fn measure_longest_verified<const N: usize, D>(
     rec: &Recording,
     capture: &RecordingCapture,
     full_window: CaptureWindow,
     limits: RunLimits,
     channels: [Channel; N],
-) -> Result<([RunMeasurement; N], Selection), RunError> {
+    details: impl Fn(&[OrderPoint]) -> D,
+) -> Result<([RunMeasurement; N], Selection, D), RunError> {
     let start = full_window.recording_start_tick;
     let mut best = None;
     visit_verified_run_points(
@@ -515,7 +561,8 @@ fn measure_longest_verified<const N: usize>(
                 },
             ) {
                 *min_revs = window.speed.n + 1;
-                best = Some(window.measure_verified(&rec.samples, start, channels));
+                let (measurements, bounds) = window.measure_verified(&rec.samples, start, channels);
+                best = Some((measurements, bounds, details(window.points)));
             }
         },
     )?;

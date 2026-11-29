@@ -14,7 +14,6 @@ use clap::{
     Args,
     Parser,
     Subcommand,
-    ValueEnum,
 };
 use vibro_analysis::balance::influence::TrialWeight;
 use vibro_receiver::balancing::uncertainty::{
@@ -45,20 +44,9 @@ use vibro_types::{
     Rpm,
 };
 
-#[derive(Clone, Copy, ValueEnum)]
-enum ChannelArg {
-    Ch0,
-    Ch1,
-}
-
-impl From<ChannelArg> for Channel {
-    fn from(channel: ChannelArg) -> Self {
-        match channel {
-            ChannelArg::Ch0 => Self::Ch0,
-            ChannelArg::Ch1 => Self::Ch1,
-        }
-    }
-}
+#[path = "cli/channel.rs"]
+mod channel;
+use channel::ChannelArg;
 
 #[derive(Parser)]
 #[command(
