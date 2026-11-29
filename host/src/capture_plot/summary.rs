@@ -19,12 +19,16 @@ use vibro_receiver::capture_summary::{
 };
 use vibro_receiver::recording_file::Selection;
 
-use super::capture_mark_times;
+use super::{
+    CaptureMark,
+    capture_mark_times,
+};
 use crate::ViewData;
 
 pub(crate) enum Action {
     SelectWindow(Selection),
     ShowCaptureEvent(Range<f64>),
+    ShowCaptureInterval(CaptureMark),
 }
 
 fn show_losses(ui: &mut egui::Ui, losses: &[LossCount]) {
@@ -200,6 +204,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
 
     let summary = CaptureSummary::new(capture, &view.samples);
     let coverage = summary.coverage_title();
+    let recording_ticks = view.start_tick()..=view.end_tick();
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
@@ -222,10 +227,12 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     None
                 }
             };
-            egui::ScrollArea::both()
+            let interval = egui::ScrollArea::both()
                 .id_salt("capture_periods_and_losses")
                 .max_height(180.0)
                 .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let mut interval = None;
                     if !summary.confirmed_journal.is_empty() {
                         ui.label("Подтверждённые тики журнала (верхняя граница исключена)");
                         for span in &summary.confirmed_journal {
@@ -237,10 +244,28 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     match summary.periods_with_interval_stats() {
                         Ok(periods) => {
                             for (period, intervals) in periods {
-                                ui.add(
-                                    egui::Label::new(period.label_with_interval_stats(intervals))
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                );
+                                let label = period.label_with_interval_stats(intervals);
+                                let Some(intervals) = intervals else {
+                                    ui.label(label);
+                                    continue;
+                                };
+                                if ui
+                                    .link(label)
+                                    .on_hover_text("Показать максимальный интервал на графике")
+                                    .clicked()
+                                {
+                                    let (from, to) = intervals.longest_interval().into_inner();
+                                    let times = capture_mark_times(&(from..to), &recording_ticks)
+                                        .expect("оба сэмпла входят в запись");
+                                    interval = Some(CaptureMark {
+                                        from:       times.start,
+                                        to:         times.end,
+                                        label:      format!(
+                                            "Максимальный интервал эпохи · тики соседних сэмплов {from}–{to}"
+                                        ),
+                                        is_warning: false,
+                                    });
+                                }
                             }
                         }
                         Err(issue) => {
@@ -257,17 +282,21 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                         ui.separator();
                         show_losses(ui, &losses);
                     }
-                });
-            if !view.samples.is_empty() {
-                let start = view.start_tick();
-                let frame_gap = show_frame_gaps(ui, summary.frame_gaps(), start..=view.end_tick());
+                    interval
+                })
+                .inner;
+            let event = if view.samples.is_empty() {
+                None
+            } else {
+                let frame_gap = show_frame_gaps(ui, summary.frame_gaps(), recording_ticks);
                 let journal_event = show_journal_timeline(ui, &summary);
                 let sample_gap = show_sample_gaps(ui, &summary);
-                if let Some(times) = frame_gap.or(journal_event).or(sample_gap) {
-                    return Some(Action::ShowCaptureEvent(times));
-                }
-            }
-            selection.map(Action::SelectWindow)
+                frame_gap.or(journal_event).or(sample_gap)
+            };
+            interval
+                .map(Action::ShowCaptureInterval)
+                .or_else(|| event.map(Action::ShowCaptureEvent))
+                .or_else(|| selection.map(Action::SelectWindow))
         })
         .body_returned
         .flatten()

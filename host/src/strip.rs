@@ -200,6 +200,8 @@ pub(crate) struct StripChart {
     pub(crate) selection: Option<Selection>,
     /// Окно назначенного пуска поверх выделения записи.
     pub(crate) run_preview: Option<RunPreview>,
+    /// Отметка выбранного в сводке интервала между сэмплами.
+    pub(crate) capture_focus: Option<CaptureMark>,
     /// Идёт ли drag для выделения (Shift+drag).
     selecting: bool,
     /// Начало drag-выделения (секунды).
@@ -226,6 +228,7 @@ impl StripChart {
             y_views:         Vec::new(),
             selection:       None,
             run_preview:     None,
+            capture_focus:   None,
             selecting:       false,
             sel_anchor:      0.0,
             cursor_t:        None,
@@ -256,6 +259,7 @@ impl StripChart {
     }
 
     pub(crate) fn show_capture_event(&mut self, times: Range<f64>) {
+        self.capture_focus = None;
         let center = times.start.midpoint(times.end);
         // При длинной паузе расширяем вид, чтобы показать интервал целиком.
         let half_width = self.x_duration().max((times.end - times.start) * 1.2) * 0.5;
@@ -626,11 +630,12 @@ pub(crate) fn show_strip_chart(
 ) -> Rect {
     let n_lanes = lanes.len().max(1);
     let available = ui.available_size();
+    let show_capture_axis = !marks.is_empty() || chart.capture_focus.is_some();
     let axis_height = TIME_AXIS_HEIGHT
-        + if marks.is_empty() {
-            0.0
-        } else {
+        + if show_capture_axis {
             CAPTURE_AXIS_HEIGHT
+        } else {
+            0.0
         };
     let total_height = available.y.max(LANE_MIN_HEIGHT * n_lanes as f32 + axis_height);
     let lane_height = (total_height - axis_height) / n_lanes as f32;
@@ -671,8 +676,15 @@ pub(crate) fn show_strip_chart(
 
     // --- Lanes ---
     let x_axis = chart.x_axis(chart_rect);
-    if !marks.is_empty() {
-        draw_capture_marks(&painter, &response, full_rect, chart_rect, &x_axis, marks);
+    if show_capture_axis {
+        draw_capture_marks(
+            &painter,
+            &response,
+            full_rect,
+            chart_rect,
+            &x_axis,
+            marks.iter().chain(&chart.capture_focus),
+        );
     }
 
     for (i, lane) in lanes.into_iter().enumerate() {
@@ -785,13 +797,13 @@ pub(crate) fn show_strip_chart(
     full_rect
 }
 
-fn draw_capture_marks(
+fn draw_capture_marks<'a>(
     painter: &egui::Painter,
     response: &egui::Response,
     full_rect: Rect,
     chart_rect: Rect,
     x_axis: &Axis,
-    marks: &[CaptureMark],
+    marks: impl Iterator<Item = &'a CaptureMark>,
 ) {
     let row_y = full_rect.bottom() - CAPTURE_AXIS_HEIGHT * 0.5;
     painter.text(

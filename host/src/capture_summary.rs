@@ -250,33 +250,38 @@ impl fmt::Display for SampleIntervalTicks {
 
 #[derive(Clone, Copy)]
 pub struct SampleIntervalStats {
-    p99: SampleIntervalTicks,
-    max: SampleIntervalTicks,
+    p99:       SampleIntervalTicks,
+    max_ticks: [u64; 2],
 }
 
 impl SampleIntervalStats {
     fn measure(samples: &[Sample]) -> Option<Self> {
-        if samples.len() < 2 {
-            return None;
-        }
         let mut intervals: Vec<_> = samples.windows(2).map(|w| w[1].tick - w[0].tick).collect();
+        let (max_index, _) = intervals.iter().enumerate().max_by_key(|&(_, ticks)| ticks)?;
+        let max_ticks = [samples[max_index].tick, samples[max_index + 1].tick];
         // Ранг p99 равен ceil(0,99·n). Выбираем элемент без полной сортировки.
         let index = intervals.len() - intervals.len() / 100 - 1;
-        let (_, &mut p99, above) = intervals.select_nth_unstable(index);
-        let max = above.iter().copied().max().unwrap_or(p99);
+        let (_, &mut p99, _) = intervals.select_nth_unstable(index);
         Some(Self {
             p99: SampleIntervalTicks(p99),
-            max: SampleIntervalTicks(max),
+            max_ticks,
         })
+    }
+
+    pub fn longest_interval(&self) -> RangeInclusive<u64> {
+        let [from, to] = self.max_ticks;
+        from..=to
     }
 }
 
 impl fmt::Display for SampleIntervalStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [from, to] = self.max_ticks;
         write!(
             f,
             "интервалы между сэмплами · p99 {} · максимум {}",
-            self.p99, self.max
+            self.p99,
+            SampleIntervalTicks(to - from),
         )
     }
 }

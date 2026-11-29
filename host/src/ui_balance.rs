@@ -889,7 +889,13 @@ fn write_run_iq_intervals(
     run: &RunMeasurement,
 ) {
     let intervals = RunIqIntervals::from_measurement(run);
-    writeln!(text, "{label} · {}\n  {intervals}", source.source_label(channel)).unwrap();
+    writeln!(
+        text,
+        "{label} · {}\n  {}\n  {intervals}",
+        source.source_label(channel),
+        run.capture_report(),
+    )
+    .unwrap();
 }
 
 fn show_iq_warning(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
@@ -1197,6 +1203,7 @@ mod tests {
     use eframe::App as _;
     use vibro_analysis::balance::influence::TrialQuality;
     use vibro_analysis::math::complex::VibroVector;
+    use vibro_protocol::CaptureEpoch;
     use vibro_receiver::balancing::session::{
         Acquisition,
         ControlIndex,
@@ -1213,6 +1220,9 @@ mod tests {
         whole_recording,
     };
     use vibro_receiver::recording_file::{
+        ReceivedPeriod,
+        RecordingCapture,
+        SYSTIMER_HZ,
         load_recording,
         write_parquet,
     };
@@ -1554,7 +1564,96 @@ mod tests {
             lines.any(|line| line == source),
             "нет строки {source:?} в {text:?}"
         );
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("  {}", measured.capture_report()),
+            "{source}"
+        );
         assert_eq!(lines.next().unwrap(), format!("  {intervals}"), "{source}");
+    }
+
+    fn capture_report_recordings<'a>(
+        dir: &Path,
+        runs: impl IntoIterator<Item = &'a RunRef>,
+        legacy: &[&str],
+    ) -> Arc<Mutex<Shared>> {
+        let mut shared = Shared::new();
+        for run in runs {
+            let path = dir.join(&run.filename);
+            let mut rec = load_recording(&path, None);
+            // Каждый пуск получает свою шкалу абсолютных тиков при прежнем времени от начала записи.
+            let number = run.filename.trim_end_matches(".parquet").parse::<u64>().unwrap();
+            let offset = number * 16_000_000;
+            for sample in &mut rec.samples {
+                sample.tick += offset;
+            }
+            for tick in &mut rec.kp_ticks {
+                *tick += offset;
+            }
+            if !legacy.contains(&run.filename.as_str()) {
+                let start = rec.samples[0].tick;
+                let end = rec.samples.last().unwrap().tick;
+                rec.capture = Some(RecordingCapture {
+                    periods:             vec![ReceivedPeriod {
+                        epoch:       Some(CaptureEpoch(1)),
+                        sample_rate: rec.sample_rate,
+                        pga:         rec.pga,
+                        ticks:       start..=end,
+                    }],
+                    events:              Vec::new(),
+                    frame_gaps:          Some(Vec::new()),
+                    journal_coverage:    Some(start..end + 1),
+                    ended_by_disconnect: false,
+                });
+            }
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        Arc::new(Mutex::new(shared))
+    }
+
+    fn assert_copied_capture_rows<'a>(
+        text: &str,
+        shared: &Mutex<Shared>,
+        runs: impl IntoIterator<Item = (String, &'a RunRef, Channel)>,
+        legacy: &[&str],
+    ) {
+        let shared = shared.lock().unwrap();
+        let expected: Vec<_> = runs
+            .into_iter()
+            .map(|(role, run, channel)| {
+                let rec = shared
+                    .recordings
+                    .iter()
+                    .find(|rec| rec.filename == run.filename)
+                    .unwrap();
+                let base = rec.samples[0].tick;
+                let from = base + (run.window.t_from * SYSTIMER_HZ).round() as u64;
+                let to = base + (run.window.t_to * SYSTIMER_HZ).round() as u64;
+                let integrity = if legacy.contains(&run.filename.as_str()) {
+                    "Целостность неизвестна (в записи нет журнала захвата)"
+                } else {
+                    "Целостность подтверждена"
+                };
+                (
+                    format!("{role} · {}", run.source_label(channel)),
+                    format!("  {integrity} · тики окна {from}–{to}"),
+                )
+            })
+            .collect();
+        let lines: Vec<_> = text.lines().collect();
+        let actual: Vec<_> = lines
+            .windows(2)
+            .filter(|pair| pair[1].starts_with("  Целостность"))
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|(source, report)| (source.as_str(), report.as_str()))
+                .collect::<Vec<_>>()
+        );
     }
 
     fn assert_copied_comparisons<'a>(
@@ -4128,6 +4227,50 @@ mod tests {
     }
 
     #[test]
+    fn copied_run_capture_integrity_one_plane() {
+        use super::session_rig;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = session_rig::write_fixture(dir);
+        let legacy = ["011.parquet", "013.parquet"];
+        let shared =
+            capture_report_recordings(dir, session.setup.runs().chain(session.history.runs()), &legacy);
+        let mut history = std::mem::take(&mut session.history);
+        let selected = history.entries.pop().unwrap();
+        session.setup.control = Some(history.entries.pop().unwrap().runs);
+        let open = |session: &Session| {
+            session_rig::write_session(dir, session);
+            let mut ui = Harness::new(dir, shared.clone());
+            ui.click("Балансировка", 0);
+            ui.open_session(session_rig::NAME);
+            ui
+        };
+        let check = |copied: &str, control| {
+            let runs = [
+                ("Начальный пуск", &session.setup.initial),
+                ("Пробный пуск", &session.setup.with_trial),
+                ("Контрольный пуск", control),
+            ];
+            assert_copied_capture_rows(
+                copied,
+                &shared,
+                runs.map(|(role, run)| (role.into(), run, Channel::Ch1)),
+                &legacy,
+            );
+        };
+        let mut draft = open(&session);
+        draft.click("Рассчитать", 0);
+        check(&draft.copy_balance_result(), session.setup.control.as_ref().unwrap());
+
+        session.history = SavedHistory {
+            entries:  vec![selected.clone()],
+            selected: Some(ControlIndex(0)),
+        };
+        check(&open(&session).copy_balance_result(), &selected.runs);
+    }
+
+    #[test]
     fn copied_control_installed_loads_one_plane() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
@@ -5489,6 +5632,72 @@ mod tests {
             &ui.app.balance.two_planes.status,
             Some(Err(error)) if error.contains("опора 1, плоскость 1")
         ));
+    }
+
+    #[test]
+    fn copied_run_capture_integrity_two_planes() {
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch0)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let mut session = super::two_plane_rig::session_fixture(dir, acquisition);
+            let legacy: &[&str] = if acquisition == Acquisition::Together {
+                &["038.parquet"]
+            } else {
+                &["039.parquet"]
+            };
+            let shared = capture_report_recordings(
+                dir,
+                session
+                    .setup
+                    .references()
+                    .chain(session.history.runs().flat_map(RunRefs::refs)),
+                legacy,
+            );
+            let mut history = std::mem::take(&mut session.history);
+            let selected = history.entries.pop().unwrap();
+            session.setup.control = Some(history.entries.pop().unwrap().runs);
+            let open = |session: &TwoPlaneSession| {
+                fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(session).unwrap()).unwrap();
+                let mut ui = Harness::new(dir, shared.clone());
+                ui.click("Балансировка", 0);
+                ui.click("Две плоскости", 0);
+                ui.open_legacy(LEGACY_TWO_PLANES);
+                ui
+            };
+            let check = |copied: &str, control| {
+                let [initial, trial1, trial2] = &session.setup.calibration;
+                let runs = [
+                    ("Начальный", initial),
+                    ("Пробный 1", trial1),
+                    ("Пробный 2", trial2),
+                    ("Контрольный пуск", control),
+                ];
+                let rows = runs.into_iter().flat_map(|(role, refs)| {
+                    refs.sources(acquisition)
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(i, (run, channel))| (format!("{role} · опора {}", i + 1), run, channel))
+                });
+                assert_copied_capture_rows(copied, &shared, rows, legacy);
+            };
+            let mut draft = open(&session);
+            draft.click("Рассчитать", 0);
+            draft.scroll("Рассчитать", -200.0);
+            check(&draft.copy_balance_result(), session.setup.control.as_ref().unwrap());
+
+            session.history = SavedHistory {
+                entries:  vec![selected.clone()],
+                selected: Some(ControlIndex(0)),
+            };
+            let mut restored = open(&session);
+            assert!(
+                matches!(&restored.app.balance.two_planes.status, Some(Ok(_))),
+                "{:?}",
+                restored.app.balance.two_planes.status,
+            );
+            restored.scroll_down("Рассчитать");
+            check(&restored.copy_balance_result(), &selected.runs);
+        }
     }
 
     #[test]

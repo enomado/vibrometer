@@ -1011,6 +1011,32 @@ fn capture_plot_epoch_interval_stats_matches_cli_rows() {
 }
 
 #[test]
+fn longest_epoch_interval_navigation() {
+    // Между эпохами интервал больше обоих максимумов внутри эпох.
+    let rec = recording_with_epoch_interval_stats();
+    for (epoch, from, to) in [
+        (1, BASE + 8100, BASE + 88_100),
+        (2, BOUNDARY + 15_990, BOUNDARY + 31_994),
+    ] {
+        let (app, output) = render(
+            parquet_round_trip(&rec),
+            false,
+            &[SUMMARY_TITLE, &format!("Эпоха {epoch} · PGA")],
+        );
+        let (start, end) = (seconds(from, BASE), seconds(to, BASE));
+        assert_eq!(app.chart.locked_cursor_t, Some(start.midpoint(end)));
+        let marker = app.chart.capture_focus.as_ref().unwrap();
+        assert_eq!((marker.from, marker.to), (start, end));
+        assert!(marker.label.ends_with(&format!("{from}–{to}")));
+        assert_shown(&output, "Захват");
+        assert!(
+            graph_lines(&output, egui::Color32::from_rgb(105, 170, 235))
+                .any(|(_, [left, right])| right.x - left.x > 3.1)
+        );
+    }
+}
+
+#[test]
 fn capture_plot_jumps_to_frame_gap() {
     let mut rec = recording_with_gain_change();
     let selection = window_between(BASE + 3 * REV, BASE + 8 * REV);

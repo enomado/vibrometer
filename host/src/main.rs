@@ -590,6 +590,7 @@ impl VibroApp {
         self.steady_windows = None;
         self.chart_channel = Channel::Ch0;
         self.chart.run_preview = None;
+        self.chart.capture_focus = None;
         // Восстановить выделение новой записи.
         let (selection, comment) = {
             let sh = self.shared.lock().unwrap();
@@ -1285,6 +1286,10 @@ impl eframe::App for VibroApp {
                     capture_plot::summary::Action::SelectWindow(window) => self.select_steady_window(window),
                     capture_plot::summary::Action::ShowCaptureEvent(times) => {
                         self.chart.show_capture_event(times)
+                    }
+                    capture_plot::summary::Action::ShowCaptureInterval(mark) => {
+                        self.chart.show_capture_event(mark.from..mark.to);
+                        self.chart.capture_focus = Some(mark);
                     }
                 }
                 self.sections.chart = true;
