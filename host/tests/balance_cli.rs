@@ -133,6 +133,28 @@ fn assert_trial_response(output: &str, role: &str, magnitude: f64, spread: f64, 
     assert_eq!(verdict, expected, "{role}");
 }
 
+fn assert_amplitude_comparison(output: &str, support: &str, verdict: &str, expected: [[f64; 2]; 2]) {
+    let prefix = format!("Изменение 1× · {support}");
+    let mut lines = output.lines().filter_map(|line| line.strip_prefix(&prefix));
+    let line = lines
+        .next()
+        .unwrap_or_else(|| panic!("нет {prefix:?} в {output}"));
+    assert!(lines.next().is_none(), "повтор оценки {support}");
+    let (shown_verdict, intervals) = line.split_once(" · ").unwrap();
+    assert_eq!(shown_verdict, verdict, "{line}");
+    let (initial, control) = intervals
+        .strip_suffix(" LSB при PGA 1")
+        .unwrap()
+        .split_once(" → ")
+        .unwrap();
+    for (shown, bounds) in [initial, control].into_iter().zip(expected) {
+        let (lo, hi) = shown.split_once('–').unwrap();
+        for (bound, expected) in [lo, hi].into_iter().zip(bounds) {
+            assert!((bound.parse::<f64>().unwrap() - expected).abs() < 0.2, "{line}");
+        }
+    }
+}
+
 #[test]
 fn balance_cli_corrects_both_supports_from_either_acquisition() {
     let rig = TwoPlaneRig::new();
@@ -315,6 +337,7 @@ fn balance_cli_reports_trial_response_for_each_support() {
             ["30", "32", "34"]
         };
         let stdout = assert_success(two_plane_cli(dir.path(), runs, &[]));
+        assert!(!stdout.contains("Изменение 1×"));
         let (diagnostics, _) = stdout.split_once("Обусловленность матрицы").unwrap();
         // СКО двух противоположных отклонений на 12 оборотах, на второй опоре
         // при перестановке датчика в её выделение входят 10 оборотов.
@@ -332,6 +355,50 @@ fn balance_cli_reports_trial_response_for_each_support() {
         ] {
             assert_trial_response(diagnostics, role, response, spread, distinguishable);
         }
+    }
+}
+
+#[test]
+fn balance_cli_compares_control_amplitudes_per_support() {
+    let rig = TwoPlaneRig::new();
+    let scatter = [[40.0, 60.0], [0.0; 2], [0.0; 2], [30.0, 1000.0]];
+    for moved_sensor in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        rig.write_runs(dir.path(), moved_sensor, scatter);
+        let (runs, control) = if moved_sensor {
+            (["30,31", "32,33", "34,35"], "36,37")
+        } else {
+            (["30", "32", "34"], "36")
+        };
+        let stdout = assert_success(two_plane_cli(dir.path(), runs, &["--control", control]));
+        assert_eq!(stdout.matches("Изменение 1×").count(), 2, "{stdout}");
+
+        // Средние амплитуды заданы суммой откликов отдельных грузов стенда.
+        // Два возмущённых оборота из 12 (10 на второй опоре с перестановкой).
+        let first = (2.0_f64 / 11.0).sqrt();
+        let second = if moved_sensor {
+            (2.0_f64 / 9.0).sqrt()
+        } else {
+            first
+        };
+        assert_amplitude_comparison(
+            &stdout,
+            "опора 1 · ",
+            "снижение различимо",
+            [
+                [434.63 - 40.0 * first, 434.63 + 40.0 * first],
+                [45.0 - 30.0 * first, 45.0 + 30.0 * first],
+            ],
+        );
+        assert_amplitude_comparison(
+            &stdout,
+            "опора 2 · ",
+            "интервалы перекрываются",
+            [
+                [465.52 - 60.0 * second, 465.52 + 60.0 * second],
+                [0.0, 80.92 + 1000.0 * second],
+            ],
+        );
     }
 }
 
@@ -362,6 +429,50 @@ fn balance_cli_keeps_legacy_one_plane_arguments() {
     assert!(stdout.contains("4.00 г @ 20.0"));
     assert_eq!(stdout.matches("Оценка погрешности по оборотам").count(), 1);
     assert!(!stdout.contains("Докоррекция"));
+    assert!(!stdout.contains("Изменение 1×"));
+}
+
+#[test]
+fn balance_cli_compares_one_plane_control_amplitudes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (number, amplitude, quadrature, scatter, pga) in [
+        (10, 800.0, 0.0, 140.0, 8),
+        (11, 800.0, 300.0, 0.0, 8),
+        (12, 25.0, 0.0, 100.0, 4),
+        (13, 700.0, 0.0, 140.0, 4),
+        (14, 1000.0, 0.0, 40.0, 4),
+    ] {
+        let name = format!("{number:03}.parquet");
+        let mut rec = recording(pga, &name, 5, |psi| {
+            [
+                amplitude * psi.cos() + quadrature * psi.sin() + iq_perturbation(psi, scatter),
+                0.0,
+            ]
+        });
+        rec.selection = Some(Selection {
+            t_from: 0.30,
+            t_to:   0.56,
+        });
+        write_parquet(&dir.path().join(name), &rec);
+    }
+    let factor = (2.0_f64 / 11.0).sqrt();
+    let initial = [800.0 - 140.0 * factor, 800.0 + 140.0 * factor];
+    for (control, interval, verdict) in [
+        ("12", [0.0, 25.0 + 100.0 * factor], "снижение различимо"),
+        (
+            "13",
+            [700.0 - 140.0 * factor, 700.0 + 140.0 * factor],
+            "интервалы перекрываются",
+        ),
+        (
+            "14",
+            [1000.0 - 40.0 * factor, 1000.0 + 40.0 * factor],
+            "рост различим",
+        ),
+    ] {
+        let stdout = assert_success(one_plane_cli(dir.path(), "11", &["--control", control]));
+        assert_amplitude_comparison(&stdout, "", verdict, [initial, interval]);
+    }
 }
 
 #[test]

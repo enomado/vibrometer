@@ -1446,7 +1446,13 @@ mod tests {
 
         ui.click("Найти стационарное окно", 0);
         assert_eq!(ui.app.chart.selection, Some(first));
-        ui.click("0.280–0.520 с\n1500.0 об/мин · 6 обор. · CV 0.00 %", 0);
+        ui.click(
+            &format!(
+                "0.280–0.520 с · CH0\n{expected}\nРадиус разброса IQ {:.2} LSB при PGA 1",
+                expected.iq_std
+            ),
+            0,
+        );
         assert_eq!(ui.app.chart.selection.as_ref(), Some(&second));
 
         ui.click("Балансировка", 0);
@@ -1458,6 +1464,84 @@ mod tests {
         assert_eq!(run.vector, expected.vector);
         assert!((run.vector.amplitude - 700.0).abs() < 0.2);
         assert!((run.vector.phase - (-0.4)).abs() < 0.001);
+    }
+
+    #[test]
+    fn steady_window_list_shows_iq_spread_on_chart_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = recording_with_gain_change();
+        for sample in &mut rec.samples {
+            if sample.tick >= BOUNDARY && ((sample.tick - BOUNDARY) / REV) % 2 == 1 {
+                sample.ch1.0 = -sample.ch1.0;
+            }
+        }
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let bounds = [
+            window_between(BASE + REV, BOUNDARY - REV),
+            window_between(BOUNDARY + REV, END),
+        ];
+        let [steady, alternating] = bounds
+            .each_ref()
+            .map(|w| measure_run(&rec, w, Channel::Ch1).unwrap());
+        for run in [steady, alternating] {
+            assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01);
+        }
+        assert!((steady.vector.amplitude - 600.0).abs() < 0.2);
+        assert!(steady.iq_std < 0.01);
+        assert!((alternating.vector.amplitude - 600.0 / 11.0).abs() < 0.2);
+        assert!((alternating.iq_std - 600.0 * (12.0_f64 / 11.0).sqrt()).abs() < 0.2);
+
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, None);
+        ui.app.chart.open_run(
+            crate::strip::RunPreview {
+                window:  bounds[0].clone(),
+                channel: Channel::Ch1,
+            },
+            bounds[1].t_to,
+        );
+        ui.click("Найти стационарное окно", 0);
+        let output = ui.frame(Vec::new());
+        let labels = bounds
+            .each_ref()
+            .into_iter()
+            .zip([steady, alternating])
+            .map(|(bounds, run)| {
+                format!(
+                    "{:.3}–{:.3} с · CH1\n{run}\nРадиус разброса IQ {:.2} LSB при PGA 1",
+                    bounds.t_from, bounds.t_to, run.iq_std
+                )
+            })
+            .collect::<Vec<_>>();
+        let visible = text_shapes(&output)
+            .map(|shape| shape.galley.job.text.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            labels.iter().all(|label| visible.contains(&label.as_str())),
+            "{visible:?}"
+        );
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|text| **text == "Фаза 1× ненадёжна")
+                .count(),
+            1
+        );
+        for (index, label) in labels.iter().enumerate() {
+            ui.click(label, 0);
+            ui.frame(Vec::new());
+            let estimate = ui.app.run_estimate.as_ref().unwrap();
+            assert_eq!(estimate.channel, Channel::Ch1);
+            assert_eq!(estimate.window, bounds[index]);
+            let run = estimate.result.as_ref().unwrap();
+            let expected = [steady, alternating][index];
+            assert_eq!(run.vector, expected.vector);
+            assert_eq!(run.iq_std, expected.iq_std);
+        }
     }
 
     #[test]

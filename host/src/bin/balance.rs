@@ -17,7 +17,10 @@ use clap::{
     ValueEnum,
 };
 use vibro_analysis::balance::influence::TrialWeight;
-use vibro_receiver::balancing::uncertainty::TrialResponse;
+use vibro_receiver::balancing::uncertainty::{
+    AmplitudeComparison,
+    TrialResponse,
+};
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
     TwoPlaneMeasurements,
@@ -343,6 +346,8 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
             "начальная амплитуда ≈ 0".into()
         };
         println!("Измеренный остаток 1× · {amplitude:.2} LSB при PGA 1 · {ratio}");
+        let comparison = AmplitudeComparison::between(&initial, &control);
+        println!("Изменение 1× · {comparison}");
         let (trim, uncertainty) = result.trim(&initial, &with_trial, &control, trial)?;
         println!("Докоррекция · {trim}° (добавить к установленному грузу, угол от метки против вращения)");
         println!("{uncertainty}");
@@ -435,6 +440,8 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
                     ratio * 100.0
                 );
             }
+            let comparison = AmplitudeComparison::between(&runs.initial[i], &control.runs[i]);
+            println!("Изменение 1× · опора {} · {comparison}", i + 1);
         }
         for (i, trim) in control.trim.into_iter().enumerate() {
             println!("Докоррекция в плоскости {} · {trim}°", i + 1);

@@ -222,17 +222,25 @@ impl std::fmt::Display for RunMeasurement {
 
 #[derive(Debug)]
 pub struct SteadyWindow {
-    pub bounds:      Selection,
-    pub revolutions: usize,
-    pub rpm:         Rpm,
-    pub rpm_cv:      f64,
+    pub bounds:   Selection,
+    measurements: [RunMeasurement; 2],
 }
 
 impl SteadyWindow {
+    pub fn measurement(&self, channel: Channel) -> &RunMeasurement {
+        match channel {
+            Channel::Ch0 => &self.measurements[0],
+            Channel::Ch1 => &self.measurements[1],
+        }
+    }
+
     pub fn longest(windows: &[Self]) -> Option<&Self> {
         // max_by_key при равенстве берёт последний элемент. Обратный
         // порядок сохраняет более раннее окно.
-        windows.iter().rev().max_by_key(|window| window.revolutions)
+        windows
+            .iter()
+            .rev()
+            .max_by_key(|window| window.measurements[0].revolutions)
     }
 }
 
@@ -241,14 +249,10 @@ impl SteadyWindow {
 /// Если задана скорость начального пуска, допуск проверяется по среднему RPM окна.
 /// Для старой записи без журнала доступен только прежний автовыбор по всей записи.
 pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<SteadyWindow>, RunError> {
+    let channels = [Channel::Ch0, Channel::Ch1];
     let Some(capture) = &rec.capture else {
-        let ([run], bounds) = measure_recording(rec, None, limits, [Channel::Ch0])?;
-        return Ok(vec![SteadyWindow {
-            bounds,
-            revolutions: run.revolutions,
-            rpm: run.rpm,
-            rpm_cv: run.rpm_cv,
-        }]);
+        let (measurements, bounds) = measure_recording(rec, None, limits, channels)?;
+        return Ok(vec![SteadyWindow { bounds, measurements }]);
     };
     let start = rec.samples.first().ok_or(RunError::EmptyRecording)?.tick;
     let full_window = CaptureWindow {
@@ -258,12 +262,8 @@ pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<Ste
     };
     let mut windows = Vec::new();
     visit_verified_steady_windows(rec, capture, full_window, limits, |window, _| {
-        windows.push(SteadyWindow {
-            bounds:      window.bounds(),
-            revolutions: window.speed.n,
-            rpm:         Rpm::new(window.speed.mean),
-            rpm_cv:      window.speed.cv(),
-        });
+        let (measurements, bounds) = window.measure_verified(start, channels);
+        windows.push(SteadyWindow { bounds, measurements });
     })?;
     if windows.is_empty() {
         return Err(limits.no_steady_window());
@@ -403,12 +403,7 @@ fn measure_longest_verified<const N: usize>(
     visit_verified_steady_windows(rec, capture, full_window, limits, |window, next_min_revs| {
         // Для автовыбора достаточно просматривать окна длиннее текущего.
         *next_min_revs = window.speed.n + 1;
-        let bounds = window.bounds();
-        let capture_window = selection_capture_window(start, &bounds);
-        best = Some((
-            channels.map(|channel| window.measure(channel, CaptureIntegrity::Verified, capture_window)),
-            bounds,
-        ));
+        best = Some(window.measure_verified(start, channels));
     })?;
     best.ok_or_else(|| limits.no_steady_window())
 }
@@ -622,6 +617,18 @@ impl<'a> RunWindow<'a> {
         }
     }
 
+    fn measure_verified<const N: usize>(
+        &self,
+        start: u64,
+        channels: [Channel; N],
+    ) -> ([RunMeasurement; N], Selection) {
+        let bounds = self.bounds();
+        let capture_window = selection_capture_window(start, &bounds);
+        let measurements =
+            channels.map(|channel| self.measure(channel, CaptureIntegrity::Verified, capture_window));
+        (measurements, bounds)
+    }
+
     fn measure(
         &self,
         channel: Channel,
@@ -702,25 +709,29 @@ mod tests {
             windows.iter().zip(&expected).zip([(3000.0, 10), (1500.0, 6)])
         {
             assert_eq!(&window.bounds, bounds);
-            assert_eq!(window.revolutions, revolutions);
-            assert!((window.rpm.as_f64() - rpm).abs() < 0.01);
-            assert!(window.rpm_cv < 1e-10);
+            let run = window.measurement(Channel::Ch0);
+            assert_eq!(run.revolutions, revolutions);
+            assert!((run.rpm.as_f64() - rpm).abs() < 0.01);
+            assert!(run.rpm_cv < 1e-10);
 
             let ([manual], used) = measure_recording(&rec, Some(bounds), limits, [Channel::Ch0]).unwrap();
             assert_eq!(&used, bounds);
             assert_eq!(manual.capture_integrity, CaptureIntegrity::Verified);
-            assert_eq!(manual.revolutions, window.revolutions);
-            assert_eq!(manual.rpm, window.rpm);
-            assert_eq!(manual.rpm_cv, window.rpm_cv);
+            assert_eq!(manual.revolutions, run.revolutions);
+            assert_eq!(manual.rpm, run.rpm);
+            assert_eq!(manual.rpm_cv, run.rpm_cv);
+            assert_eq!(manual.vector, run.vector);
+            assert_eq!(manual.iq_std, run.iq_std);
         }
         // Медленное плато длится дольше в секундах, но содержит меньше оборотов.
         assert!(expected[0].t_to - expected[0].t_from < expected[1].t_to - expected[1].t_from);
         let ([auto], used) = measure_recording(&rec, None, limits, [Channel::Ch0]).unwrap();
         assert_eq!(used, expected[0]);
         assert_eq!(auto.capture_integrity, CaptureIntegrity::Verified);
-        assert_eq!(auto.revolutions, windows[0].revolutions);
-        assert_eq!(auto.rpm, windows[0].rpm);
-        assert_eq!(auto.rpm_cv, windows[0].rpm_cv);
+        let first = windows[0].measurement(Channel::Ch0);
+        assert_eq!(auto.revolutions, first.revolutions);
+        assert_eq!(auto.rpm, first.rpm);
+        assert_eq!(auto.rpm_cv, first.rpm_cv);
     }
 
     #[test]
@@ -782,8 +793,9 @@ mod tests {
             (window(after_tick, end), window(after_tick + REV, end), 12),
         ]) {
             assert_eq!(candidate.bounds, expected);
-            assert_eq!(candidate.revolutions, revolutions);
-            assert!((candidate.rpm.as_f64() - 3000.0).abs() < 0.01);
+            let run = candidate.measurement(Channel::Ch0);
+            assert_eq!(run.revolutions, revolutions);
+            assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01);
             let ([manual], used) = measure_recording(&rec, Some(&selection), limits, [Channel::Ch0]).unwrap();
             assert_eq!(used, expected);
             assert_eq!(manual.capture_integrity, CaptureIntegrity::Verified);
@@ -793,7 +805,7 @@ mod tests {
         }
         let ([auto], used) = measure_recording(&rec, None, limits, [Channel::Ch0]).unwrap();
         assert_eq!(used, windows[1].bounds);
-        assert_eq!(auto.revolutions, windows[1].revolutions);
+        assert_eq!(auto.revolutions, windows[1].measurement(Channel::Ch0).revolutions);
     }
 
     #[test]
@@ -807,7 +819,8 @@ mod tests {
         );
         let limits = RunLimits::default();
         let [longer]: [SteadyWindow; 1] = find_steady_windows(&rec, limits).unwrap().try_into().unwrap();
-        assert!((longer.rpm.as_f64() - 3000.0).abs() < 15.0);
+        let longer_run = longer.measurement(Channel::Ch0);
+        assert!((longer_run.rpm.as_f64() - 3000.0).abs() < 15.0);
 
         let reference = Rpm::new(1500.0);
         let limits = limits.with_reference_rpm(reference);
@@ -815,15 +828,16 @@ mod tests {
         assert_eq!(windows.len(), 1);
         let matched = &windows[0];
         assert!(matched.bounds.t_from >= 2.5 && matched.bounds.t_to > 5.6);
-        assert!(matched.revolutions >= 60 && matched.revolutions < longer.revolutions);
-        assert!((matched.rpm.as_f64() - 1500.0).abs() <= 15.0);
-        assert!(matched.rpm_cv <= MAX_RPM_CV);
+        let run = matched.measurement(Channel::Ch0);
+        assert!(run.revolutions >= 60 && run.revolutions < longer_run.revolutions);
+        assert!((run.rpm.as_f64() - 1500.0).abs() <= 15.0);
+        assert!(run.rpm_cv <= MAX_RPM_CV);
 
         let ([measured], bounds) =
             measure_recording(&rec, Some(&matched.bounds), limits, [Channel::Ch0]).unwrap();
         assert_eq!(bounds, matched.bounds);
-        assert_eq!(measured.rpm, matched.rpm);
-        assert_eq!(measured.revolutions, matched.revolutions);
+        assert_eq!(measured.rpm, run.rpm);
+        assert_eq!(measured.revolutions, run.revolutions);
         assert!(matches!(
             measure_recording(&rec, Some(&longer.bounds), limits, [Channel::Ch0]),
             Err(RunError::SpeedOutsideBalanceRange { .. })

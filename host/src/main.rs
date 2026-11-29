@@ -310,6 +310,8 @@ struct VibroApp {
     data_rate_idx:       usize,
     /// Strip chart для записи. None если нет данных.
     chart:               StripChart,
+    /// Канал графика после перехода от назначенного пуска к найденному окну.
+    chart_channel:       Channel,
     /// Какую запись смотрим (None = live/текущая).
     view_recording:      Option<usize>,
     /// PLL smoothing (обороты). Больше → глаже RPM.
@@ -342,7 +344,7 @@ struct VibroApp {
     rec_list_cache:      Vec<(String, String)>,
     /// Длина recordings на момент последнего пересчёта кеша.
     rec_list_cached_len: usize,
-    /// Кеш средних 1x-векторов по selection-области: recording idx → VibroVector.
+    /// Кеш средних 1x-векторов CH0 по selection-области: recording idx → VibroVector.
     /// Заполняется при просмотре записи с выделением.
     rec_mean_1x:         std::collections::HashMap<usize, vibro_analysis::math::complex::VibroVector>,
     run_estimate:        Option<ViewedRunEstimate>,
@@ -426,6 +428,7 @@ impl VibroApp {
             rec_mean_1x: std::collections::HashMap::new(),
             run_estimate: None,
             steady_windows: None,
+            chart_channel: Channel::Ch0,
             prev_rec_count: n_loaded,
         }
     }
@@ -447,6 +450,7 @@ impl VibroApp {
 
         self.view_recording = new_idx;
         self.steady_windows = None;
+        self.chart_channel = Channel::Ch0;
         self.chart.run_preview = None;
         // Восстановить выделение новой записи.
         let (selection, comment) = {
@@ -507,7 +511,9 @@ impl VibroApp {
 
     fn select_steady_window(&mut self, window: Selection) {
         self.chart.fit_x();
-        self.chart.run_preview = None;
+        if let Some(preview) = self.chart.run_preview.take() {
+            self.chart_channel = preview.channel;
+        }
         self.chart.selection = Some(window);
         self.run_estimate = None;
     }
@@ -729,7 +735,7 @@ impl eframe::App for VibroApp {
             .chart
             .run_preview
             .as_ref()
-            .map_or(Channel::Ch0, |run| run.channel);
+            .map_or(self.chart_channel, |run| run.channel);
         let channel_label = match chart_channel {
             Channel::Ch0 => "CH0",
             Channel::Ch1 => "CH1",
@@ -754,9 +760,11 @@ impl eframe::App for VibroApp {
                 });
             }
             if self.chart.run_preview.is_none() {
-                if let (Some(_), Ok(run)) =
-                    (&self.chart.selection, &self.run_estimate.as_ref().unwrap().result)
-                {
+                if let (Channel::Ch0, Some(_), Ok(run)) = (
+                    chart_channel,
+                    &self.chart.selection,
+                    &self.run_estimate.as_ref().unwrap().result,
+                ) {
                     self.rec_mean_1x.insert(idx, run.vector);
                 } else {
                     self.rec_mean_1x.remove(&idx);
@@ -1003,16 +1011,19 @@ impl eframe::App for VibroApp {
                                 for window in windows {
                                     let selected = self.chart.run_preview.is_none()
                                         && self.chart.selection.as_ref() == Some(&window.bounds);
+                                    let run = window.measurement(chart_channel);
                                     let label = format!(
-                                        "{:.3}–{:.3} с\n{:.1} об/мин · {} обор. · CV {:.2} %",
+                                        "{:.3}–{:.3} с · {channel_label}\n{run}\nРадиус разброса IQ {:.2} LSB при PGA 1",
                                         window.bounds.t_from,
                                         window.bounds.t_to,
-                                        window.rpm.as_f64(),
-                                        window.revolutions,
-                                        100.0 * window.rpm_cv,
+                                        run.iq_std,
                                     );
                                     if ui.selectable_label(selected, label).clicked() {
                                         selection = Some(window.bounds.clone());
+                                    }
+                                    if let Some(warning) = run.iq_warning() {
+                                        ui.colored_label(ui.visuals().warn_fg_color, "Фаза 1× ненадёжна")
+                                            .on_hover_text(warning);
                                     }
                                 }
                                 if let Some(window) = selection {

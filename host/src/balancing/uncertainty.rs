@@ -51,6 +51,49 @@ impl TrialResponse {
     }
 }
 
+/// Сравнение амплитуд 1× в LSB при PGA 1 по разбросу IQ отдельных оборотов.
+pub struct AmplitudeComparison {
+    initial: [f64; 2],
+    control: [f64; 2],
+}
+
+impl AmplitudeComparison {
+    pub fn between(initial: &RunMeasurement, control: &RunMeasurement) -> Self {
+        // Модули точек диска вокруг среднего IQ лежат в интервале A ± радиус.
+        // Если диск накрывает начало координат, нижняя граница равна нулю.
+        let interval = |run: &RunMeasurement| {
+            let amplitude = run.vector.amplitude;
+            [(amplitude - run.iq_std).max(0.0), amplitude + run.iq_std]
+        };
+        Self {
+            initial: interval(initial),
+            control: interval(control),
+        }
+    }
+
+    pub fn is_decrease(&self) -> bool {
+        self.control[1] < self.initial[0]
+    }
+}
+
+impl fmt::Display for AmplitudeComparison {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [initial_lo, initial_hi] = self.initial;
+        let [control_lo, control_hi] = self.control;
+        let verdict = if self.is_decrease() {
+            "снижение различимо"
+        } else if initial_hi < control_lo {
+            "рост различим"
+        } else {
+            "интервалы перекрываются"
+        };
+        write!(
+            f,
+            "{verdict} · {initial_lo:.2}–{initial_hi:.2} → {control_lo:.2}–{control_hi:.2} LSB при PGA 1"
+        )
+    }
+}
+
 /// Радиус разброса разности «измерение − прогноз» в LSB при PGA 1.
 pub fn control_residual_spread(
     initial: &RunMeasurement,
