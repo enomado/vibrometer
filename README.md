@@ -97,8 +97,15 @@ keyphasor pulses in hardware and streams both to the host.
 - differential channel `AIN0`–`AIN1`, up to 30 kSPS
 - keyphasor pulses captured by GPIO interrupt
 - accepts `SetPga` / `SetDataRate` commands from the host
-- BLE GATT server for auxiliary status (currently disabled in `src/bin/main.rs`
-  while sample retention at 7500 SPS is being evaluated)
+- Experimental BLE GATT status service for the
+  [Android client](https://github.com/enomado/vibrometer-android). The
+  [firmware entry point](firmware/src/bin/main.rs) leaves this task disabled
+  while sample retention at 7500 SPS is being evaluated.
+
+The default firmware connects over Wi-Fi/TCP to the desktop receiver and sends
+ADC samples and keyphasor events. When enabled, the BLE service advertises the
+name `Vibrometer` and sends a one-byte demo counter every two seconds to
+subscribed clients.
 
 Architecture:
 
