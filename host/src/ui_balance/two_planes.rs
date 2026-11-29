@@ -67,6 +67,7 @@ use super::{
     show_trial_response,
     trial_fields,
     trial_response_text,
+    write_run_iq_intervals,
 };
 use crate::recording::Shared;
 use crate::ui_polar::{
@@ -553,9 +554,23 @@ impl Report {
         }
         writeln!(text, "Калибровочные пуски").unwrap();
         let acquisition = self.setup.acquisition;
-        for (label, runs) in CALIBRATION_LABELS.into_iter().zip(&self.setup.calibration) {
-            for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
-                writeln!(text, "{label} · опора {} · {}", i + 1, run.source_label(channel)).unwrap();
+        let [trial1, trial2] = &self.measurements.trials;
+        let measurements = [&self.measurements.initial, trial1, trial2];
+        for ((label, runs), measured) in CALIBRATION_LABELS
+            .into_iter()
+            .zip(&self.setup.calibration)
+            .zip(measurements)
+        {
+            for (i, ((run, channel), measurement)) in
+                runs.sources(acquisition).into_iter().zip(measured).enumerate()
+            {
+                write_run_iq_intervals(
+                    &mut text,
+                    &format!("{label} · опора {}", i + 1),
+                    run,
+                    channel,
+                    measurement,
+                );
             }
         }
         let [_, trial_roles @ ..] = CALIBRATION_LABELS;
@@ -569,17 +584,19 @@ impl Report {
         if let Some((runs, result)) = control {
             for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
                 let support = i + 1;
-                let source = run.source_label(channel);
                 let initial = &self.measurements.initial[i];
                 let measured = &result.measured.runs[i];
+                write_run_iq_intervals(
+                    &mut text,
+                    &format!("Контрольный пуск · опора {support}"),
+                    run,
+                    channel,
+                    measured,
+                );
                 let residual = residual_text(measured.vector.amplitude, initial.vector.amplitude);
                 let comparison = AmplitudeComparison::between(initial, measured);
                 let change = amplitude_comparison_text(Some(support), &comparison);
-                writeln!(
-                    text,
-                    "Контрольный пуск · опора {support} · {source}\nОстаток 1× · опора {support} · {residual}\n{change}"
-                )
-                .unwrap();
+                writeln!(text, "Остаток 1× · опора {support} · {residual}\n{change}").unwrap();
             }
             for (i, trim) in result.measured.trim.into_iter().enumerate() {
                 writeln!(text, "Докоррекция в плоскости {} · {trim}°", i + 1).unwrap();

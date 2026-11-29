@@ -40,6 +40,7 @@ use vibro_receiver::balancing::uncertainty::{
     AdjacentControlComparison,
     AmplitudeComparison,
     ResidualComparison,
+    RunIqIntervals,
     TrialResponse,
 };
 use vibro_receiver::balancing::{
@@ -325,8 +326,9 @@ fn measure(
 
 fn print_run(num: u32, label_suffix: &str, support: u8, window: &Selection, run: RunMeasurement) {
     let label = format_args!("{num:03}{label_suffix}");
+    let intervals = RunIqIntervals::from_measurement(&run);
     println!(
-        "{label} · окно {:.2}–{:.2} с · {run} · {}",
+        "{label} · окно {:.2}–{:.2} с · {run} · {} · {intervals}",
         window.t_from,
         window.t_to,
         run.capture_report()
@@ -520,15 +522,17 @@ fn replay_one_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Resul
 
     println!("Одноплоскостной сеанс · {name}");
     println!("Коэффициент влияния сверён по закреплённым окнам");
-    println!(
-        "Начальный пуск · {} · {}",
-        setup.initial.source_label(setup.channel),
-        calibration.initial
+    print_saved_one_plane_run(
+        "Начальный пуск",
+        &setup.initial,
+        setup.channel,
+        &calibration.initial,
     );
-    println!(
-        "Пробный пуск · {} · {}",
-        setup.with_trial.source_label(setup.channel),
-        calibration.with_trial
+    print_saved_one_plane_run(
+        "Пробный пуск",
+        &setup.with_trial,
+        setup.channel,
+        &calibration.with_trial,
     );
     print_trial_response(
         format_args!("Пробный пуск · опора 1"),
@@ -536,7 +540,7 @@ fn replay_one_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Resul
         &calibration.with_trial,
     );
     if !show_history && let Some((label, run, measurement, _)) = controls.first() {
-        println!("{label} · {} · {measurement}", run.source_label(setup.channel));
+        print_saved_one_plane_run(label, run, setup.channel, measurement);
     }
     print_one_plane_calibration(&calibration);
     if show_history && controls.is_empty() {
@@ -545,7 +549,7 @@ fn replay_one_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Resul
     for (index, (label, run, measurement, installed)) in controls.iter().enumerate() {
         if show_history {
             println!();
-            println!("{label} · {} · {measurement}", run.source_label(setup.channel));
+            print_saved_one_plane_run(label, run, setup.channel, measurement);
             if index > 0 {
                 let (_, _, before, _) = &controls[index - 1];
                 print_adjacent_control_comparisons(
@@ -559,6 +563,11 @@ fn replay_one_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Resul
             .with_context(|| label.clone())?;
     }
     Ok(())
+}
+
+fn print_saved_one_plane_run(role: &str, source: &RunRef, channel: Channel, run: &RunMeasurement) {
+    let intervals = RunIqIntervals::from_measurement(run);
+    println!("{role} · {} · {run} · {intervals}", source.source_label(channel));
 }
 
 fn print_adjacent_control_comparisons<const N: usize>(
@@ -804,7 +813,11 @@ fn print_saved_two_plane_run(
     {
         let support = i + 1;
         let label = format!("{role} · опора {support} · {}", source.source_label(channel));
-        println!("{label} · {measurement} · {}", measurement.capture_report());
+        let intervals = RunIqIntervals::from_measurement(&measurement);
+        println!(
+            "{label} · {measurement} · {} · {intervals}",
+            measurement.capture_report()
+        );
         print_run_warnings(
             format_args!("{label}"),
             format_args!("{}", source.filename),

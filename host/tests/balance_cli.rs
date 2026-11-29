@@ -40,6 +40,7 @@ use vibro_receiver::balancing::session::{
     Acquisition,
     ControlIndex,
     Entry,
+    RunRef,
     RunRefs,
     TwoPlaneSession,
 };
@@ -108,6 +109,148 @@ fn assert_success(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+const RUN_INTERVALS_PREFIX: &str = "Интервалы 1× по диску IQ · ";
+
+fn select_saved_window(dir: &Path, run: &RunRef) {
+    let path = dir.join(&run.filename);
+    let mut recording = recording_file::try_load_recording(&path, None).unwrap();
+    recording.selection = Some(run.window.clone());
+    write_parquet(&path, &recording);
+}
+
+fn analyze_run_iq_intervals(dir: &Path, number: &str, channel: &str) -> String {
+    let output = assert_success(
+        Command::new(env!("CARGO_BIN_EXE_analyze_phase"))
+            .args([number, "--channel", channel, "--dir"])
+            .arg(dir)
+            .output()
+            .unwrap(),
+    );
+    let (_, intervals) = output.split_once(RUN_INTERVALS_PREFIX).expect(&output);
+    intervals.split_once(" · полные обороты").expect(&output).0.into()
+}
+
+fn assert_run_iq_intervals(output: &str, source: &str, expected: &str) {
+    let row = output
+        .lines()
+        .find(|line| line.starts_with(source) && line.contains(RUN_INTERVALS_PREFIX))
+        .expect(output);
+    assert_eq!(row.split_once(RUN_INTERVALS_PREFIX).unwrap().1, expected, "{row}");
+}
+
+#[test]
+fn balance_run_iq_intervals_one_plane() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let session = session_rig::write_fixture(dir);
+    let replay = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME]));
+    let history = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME, "--history"]));
+    let runs = [
+        ("Начальный пуск", &session.setup.initial, "010 · окно"),
+        ("Пробный пуск", &session.setup.with_trial, "011 · окно"),
+        (
+            "Контрольный пуск 1",
+            &session.history.entries[0].runs,
+            "012 · контрольный пуск",
+        ),
+        (
+            "Контрольный пуск 2",
+            &session.history.entries[1].runs,
+            "013 · контрольный пуск",
+        ),
+    ];
+    // Сначала повторяем сеанс с исходными выделениями Parquet, затем назначаем
+    // закреплённые окна для прямого расчёта и независимого вызова analyze_phase.
+    for (_, run, _) in runs {
+        select_saved_window(dir, run);
+    }
+    let direct = assert_success(one_plane_cli(dir, "11", &["--channel", "ch1", "--control", "12"]));
+    for (i, (role, run, direct_label)) in runs.into_iter().enumerate() {
+        let number = run.filename.strip_suffix(".parquet").unwrap();
+        let expected = analyze_run_iq_intervals(dir, number, "ch1");
+        let saved_label = format!("{role} · {} · ", run.source_label(Channel::Ch1));
+        assert_run_iq_intervals(&history, &saved_label, &expected);
+        if i < 3 {
+            assert_run_iq_intervals(&replay, &saved_label, &expected);
+            assert_run_iq_intervals(&direct, direct_label, &expected);
+        }
+    }
+    for (output, count) in [(&direct, 3), (&replay, 3), (&history, 4)] {
+        assert_eq!(output.matches(RUN_INTERVALS_PREFIX).count(), count, "{output}");
+    }
+}
+
+#[test]
+fn balance_run_iq_intervals_two_plane() {
+    for (acquisition, direct_runs, control, flags) in [
+        (Acquisition::Together, ["30", "32", "34"], "38", &[][..]),
+        (
+            Acquisition::MoveSensor(Channel::Ch1),
+            ["30,31", "32,33", "34,35"],
+            "38,39",
+            &["--channel", "ch1"][..],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut session = two_plane_session_fixture(dir, acquisition);
+        session.history.selected = Some(ControlIndex(1));
+        write_two_plane_session(dir, &session);
+        let replay = assert_success(cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME]));
+        let history = assert_success(cli(
+            dir,
+            &["replay-two-plane", TWO_PLANE_SESSION_NAME, "--history"],
+        ));
+        let [initial, trial1, trial2] = &session.setup.calibration;
+        let runs = [
+            ("Начальный пуск", initial),
+            ("Пробный пуск 1", trial1),
+            ("Пробный пуск 2", trial2),
+            ("Контрольный пуск 1", &session.history.entries[0].runs),
+            ("Контрольный пуск 2", &session.history.entries[1].runs),
+        ];
+        for (_, run) in runs {
+            for source in run.refs() {
+                select_saved_window(dir, source);
+            }
+        }
+        let mut args = vec!["--control", control];
+        args.extend(flags);
+        let direct = assert_success(two_plane_cli(dir, direct_runs, &args));
+        for (role, run) in runs {
+            for (i, (source, channel)) in run.sources(acquisition).into_iter().enumerate() {
+                let number = source.filename.strip_suffix(".parquet").unwrap();
+                let channel_name = match channel {
+                    Channel::Ch0 => "ch0",
+                    Channel::Ch1 => "ch1",
+                };
+                let support = i + 1;
+                let expected = analyze_run_iq_intervals(dir, number, channel_name);
+                if role == "Контрольный пуск 2" {
+                    assert_eq!(
+                        expected.ends_with("фаза не определена"),
+                        support == 2,
+                        "{expected}"
+                    );
+                }
+                let saved_label = format!("{role} · опора {support} · {} · ", source.source_label(channel));
+                assert_run_iq_intervals(&history, &saved_label, &expected);
+                if role != "Контрольный пуск 1" {
+                    assert_run_iq_intervals(&replay, &saved_label, &expected);
+                    let direct_label = match acquisition {
+                        Acquisition::Together => format!("{number} · опора {support}/{channel_name} · окно"),
+                        Acquisition::MoveSensor(_) => format!("{number} · опора {support} · окно"),
+                    };
+                    assert_run_iq_intervals(&direct, &direct_label, &expected);
+                }
+            }
+        }
+        for (output, count) in [(&direct, 8), (&replay, 8), (&history, 10)] {
+            assert_eq!(output.matches(RUN_INTERVALS_PREFIX).count(), count, "{output}");
+        }
+    }
 }
 
 fn corrections(text: &str, role: &str) -> [Mass; 2] {

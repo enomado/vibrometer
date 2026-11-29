@@ -875,6 +875,17 @@ fn show_run(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
     .on_hover_text(format!("{intervals}\nРазброс по оборотам · {run}"));
 }
 
+fn write_run_iq_intervals(
+    text: &mut String,
+    label: &str,
+    source: &RunRef,
+    channel: Channel,
+    run: &RunMeasurement,
+) {
+    let intervals = RunIqIntervals::from_measurement(run);
+    writeln!(text, "{label} · {}\n  {intervals}", source.source_label(channel)).unwrap();
+}
+
 fn show_iq_warning(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
     if let Some(warning) = run.iq_warning() {
         ui.colored_label(ui.visuals().warn_fg_color, format!("{label} · {warning}"));
@@ -990,27 +1001,37 @@ impl Report {
 
     fn operator_text(&self, control: Option<(&RunRef, &ControlResult)>) -> String {
         let correction = self.balance.correction;
-        let initial = self.setup.initial.source_label(self.setup.channel);
-        let trial = self.setup.with_trial.source_label(self.setup.channel);
-        let response = TrialResponse::between(&self.initial, &self.with_trial);
-        let response = trial_response_text("Пробный", &response);
         let mut text = format!(
             "Одноплоскостная балансировка\n\
              {LOAD_ANGLE_CONVENTION}\n\
              Корректирующий груз · {correction}°\n\
-             Калибровочные пуски\n\
-             Начальный пуск · {initial}\n\
-             Пробный пуск · {trial}\n\
-             {response}\n"
+             Калибровочные пуски\n"
         );
+        let channel = self.setup.channel;
+        write_run_iq_intervals(
+            &mut text,
+            "Начальный пуск",
+            &self.setup.initial,
+            channel,
+            &self.initial,
+        );
+        write_run_iq_intervals(
+            &mut text,
+            "Пробный пуск",
+            &self.setup.with_trial,
+            channel,
+            &self.with_trial,
+        );
+        let response = TrialResponse::between(&self.initial, &self.with_trial);
+        writeln!(text, "{}", trial_response_text("Пробный", &response)).unwrap();
         if let Some((run, result)) = control {
-            let source = run.source_label(self.setup.channel);
+            write_run_iq_intervals(&mut text, "Контрольный пуск", run, channel, &result.run);
             let residual = residual_text(result.run.vector.amplitude, self.initial.vector.amplitude);
             let comparison = AmplitudeComparison::between(&self.initial, &result.run);
             let change = amplitude_comparison_text(None, &comparison);
             writeln!(
                 text,
-                "Контрольный пуск · {source}\nОстаток 1× · {residual}\n{change}\nДокоррекция · {}°",
+                "Остаток 1× · {residual}\n{change}\nДокоррекция · {}°",
                 result.trim
             )
             .unwrap();
@@ -1495,6 +1516,18 @@ mod tests {
                 "нет строки {line:?} в {text:?}"
             );
         }
+    }
+
+    fn assert_copied_run_iq_intervals(text: &str, dir: &Path, role: &str, run: &RunRef, channel: Channel) {
+        let measured = run.measure_parquet(dir, channel).unwrap();
+        let intervals = RunIqIntervals::from_measurement(&measured);
+        let source = format!("{role} · {}", run.source_label(channel));
+        let mut lines = text.lines();
+        assert!(
+            lines.any(|line| line == source),
+            "нет строки {source:?} в {text:?}"
+        );
+        assert_eq!(lines.next().unwrap(), format!("  {intervals}"), "{source}");
     }
 
     fn assert_copied_comparisons<'a>(
@@ -3052,7 +3085,7 @@ mod tests {
     }
 
     #[test]
-    fn balance_panel_calibrates_and_restores_session() {
+    fn copied_run_iq_intervals_follow_one_plane_session_history() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let rig = Rig {
@@ -3208,6 +3241,13 @@ mod tests {
         let original = fs::read(&path).unwrap();
         let session: Session = serde_json::from_slice(&original).unwrap();
         assert_eq!(session.setup.initial.window, initial_window);
+        for (role, run) in [
+            ("Начальный пуск", &session.setup.initial),
+            ("Пробный пуск", &session.setup.with_trial),
+        ] {
+            assert_copied_run_iq_intervals(&calibration_text, dir, role, run, Channel::Ch0);
+        }
+        assert_eq!(calibration_text.matches("Интервалы 1× по диску IQ").count(), 2);
         for (recording, slot) in [(3, 0), (4, 1)] {
             ui.view_run(recording, None);
             ui.click("Назначить", slot);
@@ -3441,6 +3481,12 @@ mod tests {
         ui.open_session(first);
         let copied = ui.copy_balance_result();
         assert!(copied.starts_with(&calibration_text));
+        let assert_control_intervals = |text: &str, index: ControlIndex| {
+            let run: RunRef = serde_json::from_value(entries[index.0]["runs"].clone()).unwrap();
+            assert_copied_run_iq_intervals(text, dir, "Контрольный пуск", &run, Channel::Ch0);
+            assert_eq!(text.matches("Интервалы 1× по диску IQ").count(), 3);
+        };
+        assert_control_intervals(&copied, ControlIndex(1));
         assert_copied_lines(
             &copied,
             &[
@@ -3473,6 +3519,7 @@ mod tests {
         ui.scroll("Контрольный пуск 1", 400.0);
         let copied = ui.copy_balance_result();
         assert!(copied.starts_with(&calibration_text));
+        assert_control_intervals(&copied, ControlIndex(0));
         assert_copied_lines(
             &copied,
             &[
@@ -4925,7 +4972,7 @@ mod tests {
     }
 
     #[test]
-    fn restores_two_controls_with_moved_sensor_and_trims_selected_run() {
+    fn copied_run_iq_intervals_follow_two_plane_session_history() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let rig = TwoPlaneRig::new();
@@ -5003,6 +5050,28 @@ mod tests {
         ui.scroll_down("Рассчитать");
         let copied = ui.copy_balance_result();
         assert_copied_two_plane_calibration(&copied, true);
+        let saved: TwoPlaneSession = serde_json::from_value(json.clone()).unwrap();
+        let assert_support_intervals = |text: &str, role: &str, runs: &RunRefs| {
+            for (i, (run, channel)) in runs.sources(saved.setup.acquisition).into_iter().enumerate() {
+                let role = format!("{role} · опора {}", i + 1);
+                assert_copied_run_iq_intervals(text, dir, &role, run, channel);
+            }
+        };
+        let assert_intervals = |text: &str, control_index: ControlIndex| {
+            for (role, runs) in ["Начальный", "Пробный 1", "Пробный 2"]
+                .into_iter()
+                .zip(&saved.setup.calibration)
+            {
+                assert_support_intervals(text, role, runs);
+            }
+            assert_support_intervals(
+                text,
+                "Контрольный пуск",
+                &saved.history.entries[control_index.0].runs,
+            );
+            assert_eq!(text.matches("Интервалы 1× по диску IQ").count(), 8);
+        };
+        assert_intervals(&copied, ControlIndex(1));
         assert_copied_lines(
             &copied,
             &[
@@ -5042,6 +5111,7 @@ mod tests {
         ui.scroll("Контрольный пуск 1", 400.0);
         let copied = ui.copy_balance_result();
         assert_copied_two_plane_calibration(&copied, true);
+        assert_intervals(&copied, ControlIndex(0));
         assert_copied_lines(
             &copied,
             &[
