@@ -259,6 +259,16 @@ impl StripChart {
         let center = times.start.midpoint(times.end);
         // При длинной паузе расширяем вид, чтобы показать интервал целиком.
         let half_width = self.x_duration().max((times.end - times.start) * 1.2) * 0.5;
+        self.center_and_pin_cursor(center, half_width);
+    }
+
+    pub(crate) fn show_run_revolution(&mut self, bounds: &Selection) {
+        let center = bounds.t_from.midpoint(bounds.t_to);
+        let half_width = (bounds.t_to - bounds.t_from) * 0.6;
+        self.center_and_pin_cursor(center, half_width);
+    }
+
+    fn center_and_pin_cursor(&mut self, center: f64, half_width: f64) {
         self.x_min = center - half_width;
         self.x_max = center + half_width;
         self.clamp_x();
@@ -605,12 +615,14 @@ const SELECTION_BORDER: Color32 = Color32::from_rgba_premultiplied(35, 65, 128, 
 const AXIS_COLOR: Color32 = Color32::from_rgb(120, 120, 130);
 const CAPTURE_BOUNDARY_COLOR: Color32 = Color32::from_rgb(105, 170, 235);
 const CAPTURE_WARNING_COLOR: Color32 = Color32::from_rgb(244, 178, 94);
+const REVOLUTION_BOUNDARY_COLOR: Color32 = Color32::from_rgb(106, 220, 181);
 
 pub(crate) fn show_strip_chart(
     ui: &mut egui::Ui,
     chart: &mut StripChart,
     lanes: Vec<LaneData<'_>>,
     marks: &[CaptureMark],
+    revolution: Option<&Selection>,
 ) -> Rect {
     let n_lanes = lanes.len().max(1);
     let available = ui.available_size();
@@ -751,6 +763,18 @@ pub(crate) fn show_strip_chart(
             clipped.line_segment(
                 [Pos2::new(cx, lane_rect.top()), Pos2::new(cx, lane_rect.bottom())],
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 80)),
+            );
+        }
+    }
+
+    if let Some(bounds) = revolution {
+        let clipped = painter.with_clip_rect(chart_rect);
+        for time in [bounds.t_from, bounds.t_to] {
+            let x = x_axis.to_screen(time);
+            clipped.vline(
+                x,
+                chart_rect.y_range(),
+                Stroke::new(1.0, REVOLUTION_BOUNDARY_COLOR),
             );
         }
     }

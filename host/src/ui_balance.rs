@@ -1912,6 +1912,78 @@ mod tests {
     }
 
     #[test]
+    fn chart_jumps_to_run_revolution_without_changing_the_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = recording_with_saturated_plateau();
+        let stored = window_between(BASE + REV, BOUNDARY - REV);
+        rec.selection = Some(stored.clone());
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let window = window_between(BOUNDARY, BOUNDARY + 7 * REV);
+        let channel = Channel::Ch1;
+        let (expected, _, rows) =
+            measure_recording_with_revolutions(&rec, Some(&window), RunLimits::default(), channel).unwrap();
+        let target = window_between(BOUNDARY + REV, BOUNDARY + 2 * REV);
+        let saturated = rows
+            .iter()
+            .find(|row| {
+                (row.bounds.t_from - target.t_from).abs() < 1e-6
+                    && (row.bounds.t_to - target.t_to).abs() < 1e-6
+            })
+            .expect("ожидался оборот с насыщением");
+        let label = saturated.to_string();
+        assert!(label.ends_with("число предельных отсчётов 2"), "{label}");
+
+        let filename = rec.filename.clone();
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.app.open_balance_run(ChartRun {
+            filename,
+            preview: crate::strip::RunPreview {
+                window: window.clone(),
+                channel,
+            },
+        });
+        ui.click(&format!("Обороты в оценке 1× · CH1 · {}", rows.len()), 0);
+        ui.click(&label, 0);
+        let output = ui.frame(Vec::new());
+
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, channel);
+        assert_eq!(estimate.result.as_ref().unwrap().0.vector, expected.vector);
+        assert_eq!(estimate.focused_revolution.as_ref(), Some(&saturated.bounds));
+        assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+        assert_eq!(ui.app.chart.selection.as_ref(), Some(&stored));
+        assert_eq!(
+            ui.app.chart.locked_cursor_t,
+            Some(saturated.bounds.t_from.midpoint(saturated.bounds.t_to))
+        );
+        assert_eq!(load_recording(&path, None).selection, Some(stored));
+
+        let boundaries: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                match &shape.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == egui::Color32::from_rgb(106, 220, 181) =>
+                    {
+                        let rect = shape.clip_rect;
+                        Some((points[0].x - rect.left()) / rect.width())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(boundaries.len(), 2);
+        assert!((boundaries[0] - 1.0 / 12.0).abs() < 0.01, "{boundaries:?}");
+        assert!((boundaries[1] - 11.0 / 12.0).abs() < 0.01, "{boundaries:?}");
+    }
+
+    #[test]
     fn steady_window_list_shows_iq_spread_on_chart_channel() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = recording_with_gain_change();

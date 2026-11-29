@@ -12,12 +12,10 @@ use vibro_protocol::{
     CaptureLosses,
     CapturePause,
     CaptureState,
-    Sample,
 };
 use vibro_receiver::recording_file::{
     self,
     ReceivedFrameGap,
-    ReceivedPeriod,
     write_parquet,
 };
 use vibro_types::SampleRateHz;
@@ -36,7 +34,9 @@ use capture_rig::{
     BOUNDARY,
     END,
     REV,
+    assert_epoch_interval_rows,
     legacy_recording,
+    recording_with_epoch_interval_stats,
     recording_with_gain_change,
     window_between,
 };
@@ -268,71 +268,12 @@ fn read_capture_summary(dir: &Path) -> String {
 #[test]
 fn capture_epoch_interval_stats_uses_measured_steps_within_each_epoch() {
     let dir = tempfile::tempdir().unwrap();
-    let mut rec = recording_with_gain_change();
-    let sample = rec.samples[0];
-    let first_epoch: Vec<u64> = std::iter::once(BASE)
-        .chain(
-            [8100, 80_000]
-                .into_iter()
-                .chain((0..98).map(|i| 7998 + i % 5))
-                .scan(BASE, |tick, step| {
-                    *tick += step;
-                    Some(*tick)
-                }),
-        )
-        .collect();
-    let second_epoch = [BOUNDARY, BOUNDARY + 15_990, BOUNDARY + 31_994];
-    rec.samples = first_epoch
-        .iter()
-        .chain(&second_epoch)
-        .chain([&END])
-        .map(|&tick| Sample { tick, ..sample })
-        .collect();
-    rec.kp_ticks.clear();
-    let capture = rec.capture.as_mut().unwrap();
-    capture.periods[0].ticks = BASE..=*first_epoch.last().unwrap();
-    capture.periods[1].ticks = BOUNDARY..=*second_epoch.last().unwrap();
-    capture.periods.push(ReceivedPeriod {
-        epoch:       Some(CaptureEpoch(4)),
-        sample_rate: SampleRateHz(1000),
-        pga:         8,
-        ticks:       END..=END,
-    });
-    capture.events.push(CaptureEvent::Transition {
-        tick:  BOUNDARY + REV,
-        state: CaptureState::Armed {
-            epoch:       CaptureEpoch(3),
-            sample_rate: SampleRateHz(1000),
-            pga:         8,
-        },
-    });
-    capture.frame_gaps = Some(vec![ReceivedFrameGap {
-        missing_frames: 1,
-        before_tick:    first_epoch[1],
-        after_tick:     first_epoch[2],
-    }]);
-    write_parquet(&dir.path().join("001.parquet"), &rec);
-
+    write_parquet(
+        &dir.path().join("001.parquet"),
+        &recording_with_epoch_interval_stats(),
+    );
     let out = read_capture_summary(dir.path());
-    let periods: Vec<_> = out
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("Эпоха "))
-        .collect();
-    assert_eq!(periods.len(), 4, "{out}");
-    for (line, number) in periods.iter().zip(1..) {
-        assert!(line.starts_with(&format!("Эпоха {number} ·")), "{line}");
-    }
-    assert!(periods[0].ends_with("принято сэмплов 101 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)"), "{out}");
-    assert!(periods[1].ends_with("принято сэмплов 3 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)"), "{out}");
-    assert!(
-        periods[2].ends_with("принято сэмплов 0 · интервалы между сэмплами не измерены"),
-        "{out}"
-    );
-    assert!(
-        periods[3].ends_with("принято сэмплов 1 · интервалы между сэмплами не измерены"),
-        "{out}"
-    );
+    assert_epoch_interval_rows(out.lines().map(str::trim));
 }
 
 #[test]

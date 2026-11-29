@@ -264,31 +264,47 @@ struct ViewData {
 }
 
 struct ViewedRunEstimate {
-    recording: usize,
-    window:    Selection,
-    channel:   Channel,
-    result:    Result<(RunMeasurement, Vec<RunRevolution>), RunError>,
+    recording:          usize,
+    window:             Selection,
+    channel:            Channel,
+    result:             Result<(RunMeasurement, Vec<RunRevolution>), RunError>,
+    focused_revolution: Option<Selection>,
 }
 
 impl ViewedRunEstimate {
-    fn show_revolutions(&self, ui: &mut egui::Ui, channel_label: &str) {
+    fn show_revolutions(&self, ui: &mut egui::Ui, channel_label: &str) -> Option<Selection> {
         let Ok((_, revolutions)) = &self.result else {
-            return;
+            return None;
         };
-        egui::CollapsingHeader::new(format!("Обороты в оценке 1× · {channel_label} · {}", revolutions.len()))
-            .id_salt("run_estimate_revolutions")
-            .show(ui, |ui| {
-                ui.small("Амплитуда в LSB при PGA 1");
-                let row_height = ui.text_style_height(&egui::TextStyle::Body);
-                egui::ScrollArea::both()
-                    .id_salt("run_estimate_revolution_rows")
-                    .max_height(180.0)
-                    .show_rows(ui, row_height, revolutions.len(), |ui, rows| {
-                        for revolution in &revolutions[rows] {
-                            ui.add(egui::Label::new(revolution.to_string()).wrap_mode(egui::TextWrapMode::Extend));
+        egui::CollapsingHeader::new(format!(
+            "Обороты в оценке 1× · {channel_label} · {}",
+            revolutions.len()
+        ))
+        .id_salt("run_estimate_revolutions")
+        .show(ui, |ui| {
+            ui.small("Амплитуда в LSB при PGA 1");
+            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::both()
+                .id_salt("run_estimate_revolution_rows")
+                .max_height(180.0)
+                .show_rows(ui, row_height, revolutions.len(), |ui, rows| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let mut focused = None;
+                    for revolution in &revolutions[rows] {
+                        if ui
+                            .link(revolution.to_string())
+                            .on_hover_text("Показать оборот на графике")
+                            .clicked()
+                        {
+                            focused = Some(revolution.bounds.clone());
                         }
-                    });
-            });
+                    }
+                    focused
+                })
+                .inner
+        })
+        .body_returned
+        .flatten()
     }
 }
 
@@ -783,6 +799,7 @@ impl eframe::App for VibroApp {
                     window,
                     channel: chart_channel,
                     result,
+                    focused_revolution: None,
                 });
             }
             if self.chart.run_preview.is_none() {
@@ -1250,10 +1267,14 @@ impl eframe::App for VibroApp {
                 self.sections.chart = true;
                 ui.ctx().request_repaint();
             }
-            if let Some(estimate) = &self.run_estimate
+            if let Some(estimate) = &mut self.run_estimate
                 && Some(estimate.recording) == self.view_recording
+                && let Some(bounds) = estimate.show_revolutions(ui, channel_label)
             {
-                estimate.show_revolutions(ui, channel_label);
+                self.chart.show_run_revolution(&bounds);
+                estimate.focused_revolution = Some(bounds);
+                self.sections.chart = true;
+                ui.ctx().request_repaint();
             }
 
             // --- Подготовка данных для lanes ---
@@ -1455,7 +1476,11 @@ impl eframe::App for VibroApp {
                 .filter(|(i, _)| self.lane_visible[*i])
                 .map(|(_, l)| l)
                 .collect();
-            show_strip_chart(ui, &mut self.chart, visible_lanes, &capture_plot.marks);
+            let revolution = self
+                .run_estimate
+                .as_ref()
+                .and_then(|estimate| estimate.focused_revolution.as_ref());
+            show_strip_chart(ui, &mut self.chart, visible_lanes, &capture_plot.marks, revolution);
         });
         if let Some(action) = self.balance.show(
             ui.ctx(),

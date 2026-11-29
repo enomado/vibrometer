@@ -40,7 +40,9 @@ use capture_rig::{
     BOUNDARY,
     END,
     REV,
+    assert_epoch_interval_rows,
     legacy_recording,
+    recording_with_epoch_interval_stats,
     recording_with_gain_change,
     window_between,
 };
@@ -584,16 +586,16 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         epochs,
         [
             format!(
-                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · принято сэмплов 478",
+                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · принято сэмплов 478 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
                 BASE - 5,
                 BOUNDARY - 8000
             ),
             format!(
-                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0",
+                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · интервалы между сэмплами не измерены",
                 BOUNDARY - 6000
             ),
             format!(
-                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241",
+                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
                 BOUNDARY - 1000
             ),
         ]
@@ -818,7 +820,9 @@ fn capture_plot_shows_recovery_timeline_in_tick_order() {
     assert_shown(&output, "Захват");
     assert_shown(
         &output,
-        &format!("Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · принято сэмплов 0"),
+        &format!(
+            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · принято сэмплов 0 · интервалы между сэмплами не измерены"
+        ),
     );
     let view = app.view_data().unwrap();
     let plot = CapturePlot::new(&view, true);
@@ -966,6 +970,13 @@ fn capture_plot_navigates_from_journal_without_changing_run_window() {
         let width = (points[1].x - points[0].x - 3.0) / rect.width();
         assert!((width - expected_fraction).abs() < 0.01, "{label} · {width}");
     }
+}
+
+#[test]
+fn capture_plot_epoch_interval_stats_matches_cli_rows() {
+    let rec = parquet_round_trip(&recording_with_epoch_interval_stats());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
+    assert_epoch_interval_rows(text_shapes(&output).map(|shape| shape.galley.text()));
 }
 
 #[test]

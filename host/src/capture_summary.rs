@@ -342,6 +342,15 @@ pub struct Period<'a> {
     sample_count: usize,
 }
 
+impl Period<'_> {
+    pub fn label_with_interval_stats(&self, intervals: Option<SampleIntervalStats>) -> String {
+        match intervals {
+            Some(stats) => format!("{self} · {stats}"),
+            None => format!("{self} · интервалы между сэмплами не измерены"),
+        }
+    }
+}
+
 impl fmt::Display for Period<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.epoch {

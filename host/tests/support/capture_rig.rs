@@ -15,6 +15,7 @@ use vibro_types::{
 };
 
 use super::recording_file::{
+    ReceivedFrameGap,
     ReceivedPeriod,
     Recording,
     RecordingCapture,
@@ -80,6 +81,77 @@ pub(super) fn window_between(from: u64, to: u64) -> Selection {
         t_from: (from - BASE) as f64 / SYSTIMER_HZ,
         t_to:   (to - BASE) as f64 / SYSTIMER_HZ,
     }
+}
+
+#[allow(dead_code)] // Общий сценарий сводки захвата для CLI и приёмника.
+pub(super) fn recording_with_epoch_interval_stats() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let sample = rec.samples[0];
+    let first_epoch: Vec<u64> = std::iter::once(BASE)
+        .chain(
+            [8100, 80_000]
+                .into_iter()
+                .chain((0..98).map(|i| 7998 + i % 5))
+                .scan(BASE, |tick, step| {
+                    *tick += step;
+                    Some(*tick)
+                }),
+        )
+        .collect();
+    let second_epoch = [BOUNDARY, BOUNDARY + 15_990, BOUNDARY + 31_994];
+    rec.samples = first_epoch
+        .iter()
+        .chain(&second_epoch)
+        .chain([&END])
+        .map(|&tick| Sample { tick, ..sample })
+        .collect();
+    rec.kp_ticks.clear();
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=*first_epoch.last().unwrap();
+    capture.periods[1].ticks = BOUNDARY..=*second_epoch.last().unwrap();
+    capture.periods.push(ReceivedPeriod {
+        epoch:       Some(CaptureEpoch(4)),
+        sample_rate: SampleRateHz(1000),
+        pga:         8,
+        ticks:       END..=END,
+    });
+    capture.events.push(CaptureEvent::Transition {
+        tick:  BOUNDARY + REV,
+        state: CaptureState::Armed {
+            epoch:       CaptureEpoch(3),
+            sample_rate: SampleRateHz(1000),
+            pga:         8,
+        },
+    });
+    capture.frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    first_epoch[1],
+        after_tick:     first_epoch[2],
+    }]);
+    rec
+}
+
+#[allow(dead_code)] // Общий эталон строк эпох для CLI и приёмника.
+pub(super) fn assert_epoch_interval_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    let expected = [
+        format!(
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 101 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
+            BASE + 872_097
+        ),
+        format!(
+            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · принято сэмплов 3 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
+            BOUNDARY + 31_994
+        ),
+        format!(
+            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · принято сэмплов 0 · интервалы между сэмплами не измерены",
+            BOUNDARY + REV
+        ),
+        format!(
+            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · принято сэмплов 1 · интервалы между сэмплами не измерены"
+        ),
+    ];
+    let periods: Vec<_> = rows.filter(|row| row.starts_with("Эпоха ")).collect();
+    assert_eq!(periods, expected);
 }
 
 #[allow(dead_code)] // Сценарий предупреждения в панели и CLI балансировки.

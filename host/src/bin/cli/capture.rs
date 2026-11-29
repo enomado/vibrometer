@@ -41,10 +41,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
     match summary.periods_with_interval_stats() {
         Ok(periods) => {
             for (period, intervals) in periods {
-                match intervals {
-                    Some(stats) => writeln!(out, "  {period} · {stats}")?,
-                    None => writeln!(out, "  {period} · интервалы между сэмплами не измерены")?,
-                }
+                writeln!(out, "  {}", period.label_with_interval_stats(intervals))?;
             }
         }
         Err(issue) => {

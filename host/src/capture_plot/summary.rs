@@ -201,23 +201,42 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     None
                 }
             };
-            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                if !summary.confirmed_journal.is_empty() {
-                    ui.label("Подтверждённые тики журнала (верхняя граница исключена)");
-                    for span in &summary.confirmed_journal {
-                        ui.monospace(format!("[{}, {})", span.start, span.end));
+            egui::ScrollArea::both()
+                .id_salt("capture_periods_and_losses")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    if !summary.confirmed_journal.is_empty() {
+                        ui.label("Подтверждённые тики журнала (верхняя граница исключена)");
+                        for span in &summary.confirmed_journal {
+                            ui.monospace(format!("[{}, {})", span.start, span.end));
+                        }
                     }
-                }
 
-                ui.label("Периоды захвата");
-                for period in summary.periods() {
-                    ui.label(period.to_string());
-                }
-                if let Some(losses) = summary.losses() {
-                    ui.separator();
-                    show_losses(ui, &losses);
-                }
-            });
+                    ui.label("Периоды захвата");
+                    match summary.periods_with_interval_stats() {
+                        Ok(periods) => {
+                            for (period, intervals) in periods {
+                                ui.add(
+                                    egui::Label::new(period.label_with_interval_stats(intervals))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
+                        }
+                        Err(issue) => {
+                            for period in summary.periods() {
+                                ui.label(period.to_string());
+                            }
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("Интервалы между сэмплами по эпохам неизвестны · {issue}"),
+                            );
+                        }
+                    }
+                    if let Some(losses) = summary.losses() {
+                        ui.separator();
+                        show_losses(ui, &losses);
+                    }
+                });
             if !view.samples.is_empty() {
                 show_frame_gaps(ui, summary.frame_gaps());
                 let journal_event = show_journal_timeline(ui, &summary, view.start_tick());
