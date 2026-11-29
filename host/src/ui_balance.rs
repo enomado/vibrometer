@@ -899,6 +899,9 @@ fn write_run_iq_intervals(
         run.speed_report(),
     )
     .unwrap();
+    if let Some(warning) = run.iq_warning() {
+        writeln!(text, "  {warning}").unwrap();
+    }
 }
 
 fn show_iq_warning(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
@@ -3169,6 +3172,56 @@ mod tests {
                 .text
                 .starts_with("Опора 2 · ch1 · Фаза 1× ненадёжна")
         }));
+    }
+
+    #[test]
+    fn copied_run_iq_warning_matches_one_plane_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::new();
+        let window = Selection {
+            t_from: 0.30,
+            t_to:   0.56,
+        };
+        for (filename, mean, scatter) in [("010.parquet", 800.0, 0.0), ("011.parquet", 1200.0, 4000.0)] {
+            let rec = super::rig::recording(8, filename, 5, |psi| {
+                [mean * psi.cos() + iq_perturbation(psi, scatter), 0.0]
+            });
+            let path = dir.path().join(filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        for index in 0..2 {
+            ui.view_run(index, Some(window.clone()));
+            ui.click("Назначить", index);
+        }
+        let panel = ui.frame(Vec::new());
+        let warning = text_shapes(&panel)
+            .filter_map(|shape| shape.galley.text().strip_prefix("Пробный · "))
+            .find(|line| line.starts_with("Фаза 1× ненадёжна"))
+            .expect("предупреждение о фазе пробного пуска");
+        ui.fill("Масса", "2");
+        ui.fill("Угол", "0");
+        ui.click("Рассчитать", 0);
+        let copied = ui.copy_balance_result();
+        assert_copied_lines(&copied, &["Начальный пуск · 010.parquet · 0.300–0.560 с · ch0"]);
+        assert_eq!(
+            assert_copied_run_iq_warning(&copied, "Пробный пуск · 011.parquet · 0.300–0.560 с · ch0"),
+            warning
+        );
+    }
+
+    fn assert_copied_run_iq_warning<'a>(copied: &'a str, source: &str) -> &'a str {
+        const WARNING: &str = "  Фаза 1× ненадёжна";
+        assert_eq!(copied.lines().filter(|line| line.starts_with(WARNING)).count(), 1, "{copied}");
+        let mut lines = copied.lines();
+        assert!(lines.any(|line| line == source), "нет источника {source}");
+        lines
+            .take_while(|line| line.starts_with("  "))
+            .find(|line| line.starts_with(WARNING))
+            .unwrap_or_else(|| panic!("нет предупреждения у источника {source}"))
+            .trim_start()
     }
 
     #[test]
@@ -6021,6 +6074,48 @@ mod tests {
         assert_comparison(&output);
         assert_copied_comparisons(&copied, &output, 2);
         assert_copied_control_prediction(&copied, &output, 2);
+    }
+
+    #[test]
+    fn copied_run_iq_warning_marks_only_the_affected_support() {
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut scatter = [[0.0; 2]; 4];
+            scatter[3][1] = 1200.0;
+            let mut ui = two_plane_panel_with_runs(dir.path(), &TwoPlaneRig::new(), moved_sensor, scatter);
+            let controls = if moved_sensor { 6..8 } else { 3..4 };
+            for index in controls {
+                let selection = ui.app.shared.lock().unwrap().recordings[index].selection.clone();
+                ui.view_run(index, selection);
+                ui.click("Назначить", index);
+            }
+            calculate_two_planes(&mut ui);
+            ui.scroll("Рассчитать", -200.0);
+            let copied = ui.copy_balance_result();
+            assert_copied_lines(
+                &copied,
+                &["Контрольный пуск · опора 1 · 036.parquet · 0.300–0.560 с · ch0"],
+            );
+            let source = if moved_sensor {
+                "Контрольный пуск · опора 2 · 037.parquet · 0.340–0.560 с · ch0"
+            } else {
+                "Контрольный пуск · опора 2 · 036.parquet · 0.300–0.560 с · ch1"
+            };
+            let warning = assert_copied_run_iq_warning(&copied, source);
+            assert!(
+                warning.contains("радиус разброса IQ") && warning.contains("≥ амплитуды среднего вектора")
+            );
+            let (_, run) = copied.split_once(source).unwrap();
+            assert!(
+                run.lines()
+                    .skip(1)
+                    .take_while(|line| line.starts_with("  "))
+                    .any(|line| {
+                        line.starts_with("  Обороты · 3000.0 (3000.0–3000.0) об/мин")
+                            && line.ends_with("CV 0.00 %")
+                    })
+            );
+        }
     }
 
     #[test]

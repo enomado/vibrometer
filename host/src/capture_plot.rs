@@ -40,6 +40,17 @@ pub(crate) struct CaptureMark {
 }
 
 impl CaptureMark {
+    fn disconnect(recording: &RangeInclusive<u64>) -> Self {
+        let last_sample_tick = *recording.end();
+        let t = seconds(last_sample_tick, *recording.start());
+        Self {
+            from:       t,
+            to:         t,
+            label:      CaptureIssue::Disconnected { last_sample_tick }.to_string(),
+            is_warning: true,
+        }
+    }
+
     fn unconfirmed_journal_edge(ticks: Range<u64>, recording: &RangeInclusive<u64>) -> Self {
         let times = capture_mark_times(&ticks, recording).expect("край журнала входит в запись");
         Self {
@@ -179,16 +190,7 @@ impl<'a> CapturePlot<'a> {
             );
         }
         if capture.ended_by_disconnect {
-            let t = seconds(end, start);
-            plot.marks.push(CaptureMark {
-                from:       t,
-                to:         t,
-                label:      CaptureIssue::Disconnected {
-                    last_sample_tick: end,
-                }
-                .to_string(),
-                is_warning: true,
-            });
+            plot.marks.push(CaptureMark::disconnect(&recording_ticks));
         }
         plot
     }

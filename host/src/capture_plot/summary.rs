@@ -217,7 +217,17 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
-            let mut edge = None;
+            let mut boundary = None;
+            if capture.ended_by_disconnect && !view.samples.is_empty() {
+                let mark = CaptureMark::disconnect(&recording_ticks);
+                if ui
+                    .link(mark.label)
+                    .on_hover_text("Показать обрыв записи на графике")
+                    .clicked()
+                {
+                    boundary = Some(mark.from..mark.to);
+                }
+            }
             for ticks in summary.unconfirmed_journal_edges() {
                 let mark = CaptureMark::unconfirmed_journal_edge(ticks, &recording_ticks);
                 if ui
@@ -225,7 +235,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     .on_hover_text("Показать неподтверждённый край на графике")
                     .clicked()
                 {
-                    edge = Some(mark.from..mark.to);
+                    boundary = Some(mark.from..mark.to);
                 }
             }
             let selection = match summary.verified_ranges() {
@@ -312,7 +322,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                 let frame_gap = show_frame_gaps(ui, summary.frame_gaps(), recording_ticks);
                 let journal_event = show_journal_timeline(ui, &summary);
                 let sample_gap = show_sample_gaps(ui, &summary);
-                edge.or(frame_gap).or(journal_event).or(sample_gap)
+                boundary.or(frame_gap).or(journal_event).or(sample_gap)
             };
             interval
                 .map(Action::ShowCaptureInterval)

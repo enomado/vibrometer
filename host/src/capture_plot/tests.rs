@@ -1215,6 +1215,53 @@ fn capture_plot_jumps_to_unconfirmed_edge() {
 }
 
 #[test]
+fn capture_plot_jumps_to_disconnect() {
+    let mut rec = recording_with_gain_change();
+    let selection = window_between(BASE + 2 * REV, BASE + 8 * REV);
+    rec.selection = Some(selection.clone());
+    let window = window_between(BOUNDARY + REV, BOUNDARY + 7 * REV);
+    let duration = seconds(END, BASE);
+    let label = format!("запись прервана обрывом связи, последний сэмпл на тике {END}");
+
+    for disconnected in [false, true] {
+        rec.capture.as_mut().unwrap().ended_by_disconnect = disconnected;
+        let mut clicks = vec![SUMMARY_TITLE];
+        if disconnected {
+            clicks.push(&label);
+        }
+        let (app, output) = render_with_chart(parquet_round_trip(&rec), false, &clicks, |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                duration,
+            );
+        });
+        let mut marks = graph_lines(&output, WARNING_COLOR);
+        if disconnected {
+            assert_shown(&output, &label);
+            assert_shown(&output, "Захват");
+            assert_eq!(app.chart.locked_cursor_t, Some(duration));
+            let (rect, [left, right]) = marks.next().expect("видна отметка обрыва");
+            assert!((left.x.midpoint(right.x) - rect.right()).abs() < 1.0);
+        } else {
+            assert!(text_shapes(&output).all(|shape| !shape.galley.text().contains("обрывом связи")));
+            assert_eq!(app.chart.locked_cursor_t, None);
+        }
+        assert!(marks.next().is_none());
+        assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.channel, Channel::Ch1);
+        assert_eq!(estimate.window, window);
+        if let Err(error) = &estimate.result {
+            panic!("оценка 1× недоступна: {error}");
+        }
+    }
+}
+
+#[test]
 fn capture_plot_jumps_to_sample_gap_without_changing_run_window() {
     let mut rec = recording_with_gain_change();
     let selection = window_between(BASE + 2 * REV, BASE + 4 * REV);
