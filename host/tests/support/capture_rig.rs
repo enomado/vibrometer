@@ -204,6 +204,30 @@ pub(super) fn recording_with_epoch_keyphasor_counts() -> Recording {
 }
 
 #[allow(dead_code)] // Общий сценарий сводки захвата для CLI и приёмника.
+pub(super) fn recording_with_epoch_keyphasor_intervals() -> Recording {
+    let mut rec = recording_with_capture_pauses();
+    // В первой эпохе пропущена одна метка, во второй две подряд.
+    // Оставшийся разрыв между эпохами длиннее обоих максимумов.
+    rec.kp_ticks.retain(|&tick| {
+        if tick < BOUNDARY {
+            tick <= BASE + 4 * REV && tick != BASE + 2 * REV
+        } else {
+            !(END - 3 * REV..END - REV).contains(&tick)
+        }
+    });
+    let boundary_mark = rec.kp_ticks.partition_point(|&tick| tick < BOUNDARY);
+    rec.kp_ticks.insert(boundary_mark, BOUNDARY - 1);
+
+    let periods = &mut rec.capture.as_mut().unwrap().periods;
+    let mut last = periods[1].clone();
+    periods[1].ticks = BOUNDARY..=END - 16_000;
+    last.epoch = Some(CaptureEpoch(3));
+    last.ticks = END..=END;
+    periods.push(last);
+    rec
+}
+
+#[allow(dead_code)] // Общий сценарий сводки захвата для CLI и приёмника.
 pub(super) fn recording_with_epoch_saturation_counts() -> Recording {
     let mut rec = recording_with_gain_change();
     let boundary = rec.samples.partition_point(|sample| sample.tick < BOUNDARY);

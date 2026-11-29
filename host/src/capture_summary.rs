@@ -81,25 +81,38 @@ impl<'a> CaptureSummary<'a> {
         periods(self.capture, self.samples)
     }
 
-    pub fn epoch_keyphasor_counts(&self, ticks: &[u64]) -> EpochKeyphasorCounts {
+    pub fn epoch_keyphasor_stats(&self, ticks: &[u64]) -> EpochKeyphasorStats {
         let mut ticks = keyphasor_ticks(self.samples, ticks);
         if !ticks.is_sorted() {
             ticks.to_mut().sort_unstable();
         }
-        let count = |span: Range<u64>| {
+        let marks_in = |span: Range<u64>| {
             let from = ticks.partition_point(|tick| *tick < span.start);
-            ticks[from..].partition_point(|tick| *tick < span.end)
+            let rest = &ticks[from..];
+            &rest[..rest.partition_point(|tick| *tick < span.end)]
         };
         // Нормализованные диапазоны не пересекаются и включают тики
         // первого и последнего принятых сэмплов непрерывной эпохи.
         let within: HashMap<_, _> = period_spans(&self.capture.periods)
             .map(|(period, span)| {
                 let span = span.start.max(self.recording_ticks.start)..span.end.min(self.recording_ticks.end);
-                (std::ptr::from_ref(&period.ticks), count(span))
+                let marks = marks_in(span);
+                let longest_interval = marks
+                    .array_windows::<2>()
+                    .max_by_key(|[from, to]| to - from)
+                    .map(|&[from, to]| KeyphasorInterval { ticks: from..=to });
+                (
+                    std::ptr::from_ref(&period.ticks),
+                    PeriodKeyphasorStats {
+                        count: marks.len(),
+                        longest_interval,
+                    },
+                )
             })
             .collect();
-        let between = count(self.recording_ticks.clone()) - within.values().sum::<usize>();
-        EpochKeyphasorCounts { within, between }
+        let between = marks_in(self.recording_ticks.clone()).len()
+            - within.values().map(|stats| stats.count).sum::<usize>();
+        EpochKeyphasorStats { within, between }
     }
 
     pub fn periods_with_interval_stats(
@@ -216,14 +229,42 @@ pub const UNKNOWN_VERIFIED_COUNTS: &str = "Число сэмплов в подт
 pub const VERIFIED_RANGES_TITLE: &str = "Непрерывные подтверждённые участки";
 pub const UNKNOWN_EPOCH_KEYPHASOR_COUNTS: &str = "Число меток оборота по эпохам и между ними неизвестно";
 
-pub struct EpochKeyphasorCounts {
-    within:  HashMap<*const RangeInclusive<u64>, usize>,
+pub const NO_KEYPHASOR_INTERVAL: &str = "Пар соседних меток оборота в эпохе нет";
+
+pub struct EpochKeyphasorStats {
+    within:  HashMap<*const RangeInclusive<u64>, PeriodKeyphasorStats>,
     between: usize,
 }
 
-impl EpochKeyphasorCounts {
+impl EpochKeyphasorStats {
     pub fn between_label(&self) -> String {
         format!("Принято меток оборота вне границ сэмплов эпох · {}", self.between)
+    }
+}
+
+struct PeriodKeyphasorStats {
+    count:            usize,
+    longest_interval: Option<KeyphasorInterval>,
+}
+
+pub struct KeyphasorInterval {
+    pub ticks: RangeInclusive<u64>,
+}
+
+impl KeyphasorInterval {
+    pub fn duration_seconds(&self) -> f64 {
+        (self.ticks.end() - self.ticks.start()) as f64 / SYSTIMER_HZ
+    }
+}
+
+impl fmt::Display for KeyphasorInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (from, to) = (self.ticks.start(), self.ticks.end());
+        write!(
+            f,
+            "Максимальный интервал между метками оборота · тики {from}–{to} · {}",
+            IntervalTicks(to - from),
+        )
     }
 }
 
@@ -303,9 +344,9 @@ pub const UNKNOWN_FRAME_GAPS: &str = "Число пропущенных кадр
 pub const SAMPLE_GAPS_TITLE: &str = "Разрывы между сэмплами";
 
 #[derive(Clone, Copy)]
-struct SampleIntervalTicks(u64);
+struct IntervalTicks(u64);
 
-impl fmt::Display for SampleIntervalTicks {
+impl fmt::Display for IntervalTicks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} тиков ({:.9} с)", self.0, self.0 as f64 / SYSTIMER_HZ)
     }
@@ -313,7 +354,7 @@ impl fmt::Display for SampleIntervalTicks {
 
 #[derive(Clone, Copy)]
 pub struct SampleIntervalStats {
-    p99:       SampleIntervalTicks,
+    p99:       IntervalTicks,
     max_ticks: [u64; 2],
 }
 
@@ -326,7 +367,7 @@ impl SampleIntervalStats {
         let index = intervals.len() - intervals.len() / 100 - 1;
         let (_, &mut p99, _) = intervals.select_nth_unstable(index);
         Some(Self {
-            p99: SampleIntervalTicks(p99),
+            p99: IntervalTicks(p99),
             max_ticks,
         })
     }
@@ -344,7 +385,7 @@ impl fmt::Display for SampleIntervalStats {
             f,
             "интервалы между сэмплами · p99 {} · максимум {}",
             self.p99,
-            SampleIntervalTicks(to - from),
+            IntervalTicks(to - from),
         )
     }
 }
@@ -470,19 +511,27 @@ impl Period<'_> {
         }
     }
 
-    pub fn label_with_keyphasor_count(&self, marks: &EpochKeyphasorCounts) -> String {
-        let count = self
-            .sample_ticks
+    fn keyphasor_stats<'a>(&self, marks: &'a EpochKeyphasorStats) -> Option<&'a PeriodKeyphasorStats> {
+        self.sample_ticks
             .and_then(|ticks| marks.within.get(&std::ptr::from_ref(ticks)))
-            .copied()
-            .unwrap_or_default();
+    }
+
+    pub fn longest_keyphasor_interval<'a>(
+        &self,
+        marks: &'a EpochKeyphasorStats,
+    ) -> Option<&'a KeyphasorInterval> {
+        self.keyphasor_stats(marks)?.longest_interval.as_ref()
+    }
+
+    pub fn label_with_keyphasor_count(&self, marks: &EpochKeyphasorStats) -> String {
+        let count = self.keyphasor_stats(marks).map_or(0, |stats| stats.count);
         format!("{self} · принято меток оборота {count}")
     }
 
     pub fn label_with_interval_stats(
         &self,
         intervals: Option<SampleIntervalStats>,
-        marks: &EpochKeyphasorCounts,
+        marks: &EpochKeyphasorStats,
     ) -> String {
         let label = self.label_with_keyphasor_count(marks);
         match intervals {

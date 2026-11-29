@@ -271,7 +271,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                         }
                     }
 
-                    let marks = summary.epoch_keyphasor_counts(&view.kp_ticks);
+                    let marks = summary.epoch_keyphasor_stats(&view.kp_ticks);
                     ui.label(format!("Периоды захвата · {}", marks.between_label()));
                     let (periods, issue) = match summary.periods_with_interval_stats() {
                         Ok(periods) => (periods, None),
@@ -280,33 +280,52 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                             (periods.collect(), Some(issue))
                         }
                     };
+                    let row_height = ui.text_style_height(&egui::TextStyle::Body);
                     for (period, intervals) in periods {
                         let label = if issue.is_some() {
                             period.label_with_keyphasor_count(&marks)
                         } else {
                             period.label_with_interval_stats(intervals, &marks)
                         };
-                        if let Some(intervals) = intervals {
-                            if ui
-                                .link(label)
-                                .on_hover_text("Показать максимальный интервал на графике")
-                                .clicked()
-                            {
-                                let (from, to) = intervals.longest_interval().into_inner();
-                                let times = capture_mark_times(&(from..to), &recording_ticks)
-                                    .expect("оба сэмпла входят в запись");
-                                interval = Some(CaptureMark {
-                                    from:       times.start,
-                                    to:         times.end,
-                                    label:      format!(
-                                        "Максимальный интервал эпохи · тики соседних сэмплов {from}–{to}"
-                                    ),
-                                    is_warning: false,
-                                });
+                        let row_size = egui::vec2(ui.available_width(), row_height);
+                        ui.allocate_ui_with_layout(row_size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if let Some(gap) = period.longest_keyphasor_interval(&marks) {
+                                let link = format!("Макс. интервал меток · {:.9} с", gap.duration_seconds());
+                                let label = gap.to_string();
+                                if ui.link(link).on_hover_text(&label).clicked() {
+                                    let (from, to) = (*gap.ticks.start(), *gap.ticks.end());
+                                    let times = capture_mark_times(&(from..to), &recording_ticks)
+                                        .expect("обе метки входят в границы записи");
+                                    interval = Some(CaptureMark {
+                                        from: times.start,
+                                        to: times.end,
+                                        label,
+                                        is_warning: false,
+                                    });
+                                }
                             }
-                        } else {
-                            ui.label(label);
-                        }
+                            if let Some(intervals) = intervals {
+                                if ui
+                                    .link(label)
+                                    .on_hover_text("Показать максимальный интервал на графике")
+                                    .clicked()
+                                {
+                                    let (from, to) = intervals.longest_interval().into_inner();
+                                    let times = capture_mark_times(&(from..to), &recording_ticks)
+                                        .expect("оба сэмпла входят в запись");
+                                    interval = Some(CaptureMark {
+                                        from:       times.start,
+                                        to:         times.end,
+                                        label:      format!(
+                                            "Максимальный интервал эпохи · тики соседних сэмплов {from}–{to}"
+                                        ),
+                                        is_warning: false,
+                                    });
+                                }
+                            } else {
+                                ui.label(label);
+                            }
+                        });
                         let first_saturated =
                             [(Channel::Ch0, "ch0"), (Channel::Ch1, "ch1")].map(|(channel, name)| {
                                 period

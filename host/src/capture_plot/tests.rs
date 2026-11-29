@@ -49,6 +49,7 @@ use capture_rig::{
     recording_with_capture_pauses,
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
+    recording_with_epoch_keyphasor_intervals,
     recording_with_epoch_saturation_counts,
     recording_with_gain_change,
     verified_capture_fraction_cases,
@@ -1036,6 +1037,50 @@ fn capture_epoch_keyphasor_counts_panel() {
     let (_, output) = render(parquet_round_trip(&legacy_recording(&rec)), false, &[]);
     assert_shown(&output, "Число меток оборота по эпохам и между ними неизвестно");
     assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with("Эпоха ")));
+}
+
+#[test]
+fn capture_plot_jumps_to_keyphasor_interval() {
+    let mut rec = recording_with_epoch_keyphasor_intervals();
+    let selection = window_between(BOUNDARY, BOUNDARY + 6 * REV);
+    rec.selection = Some(selection.clone());
+    let window = window_between(BOUNDARY + REV, BOUNDARY + 7 * REV);
+    let rec = parquet_round_trip(&rec);
+    for (from, to, ticks, duration) in [
+        (BASE + REV, BASE + 3 * REV, 640_000, "0.040000000 с"),
+        (END - 4 * REV, END - REV, 960_000, "0.060000000 с"),
+    ] {
+        let link = format!("Макс. интервал меток · {duration}");
+        let (app, output) = render_with_chart(rec.clone(), false, &[SUMMARY_TITLE, &link], |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                seconds(END, BASE),
+            );
+        });
+        let (start, end) = (seconds(from, BASE), seconds(to, BASE));
+        assert_eq!(app.chart.locked_cursor_t, Some(start.midpoint(end)));
+        let marker = app.chart.capture_focus.as_ref().unwrap();
+        assert_eq!((marker.from, marker.to), (start, end));
+        assert_eq!(
+            marker.label,
+            format!(
+                "Максимальный интервал между метками оборота · тики {from}–{to} · {ticks} тиков ({duration})"
+            )
+        );
+        assert!(
+            graph_lines(&output, egui::Color32::from_rgb(105, 170, 235))
+                .any(|(_, [left, right])| right.x - left.x > 3.1)
+        );
+        assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.channel, Channel::Ch1);
+        assert_eq!(estimate.window, window);
+        assert!(estimate.result.is_ok());
+    }
 }
 
 #[test]

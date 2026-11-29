@@ -43,6 +43,7 @@ use capture_rig::{
     recording_with_capture_pauses,
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
+    recording_with_epoch_keyphasor_intervals,
     recording_with_epoch_saturation_counts,
     recording_with_gain_change,
     verified_range_start_reason_cases,
@@ -231,13 +232,16 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
             "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 480 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 8000 тиков (0.000500000 с)",
             BOUNDARY - 8000
         ),
+        "Пар соседних меток оборота в эпохе нет".to_string(),
         format!(
             "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
             BOUNDARY - 4000
         ),
+        "Пар соседних меток оборота в эпохе нет".to_string(),
         format!(
             "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)"
         ),
+        "Пар соседних меток оборота в эпохе нет".to_string(),
         "Принято меток оборота вне границ сэмплов эпох · 0".to_string(),
         "Потери, учтённые журналом в границах записи".to_string(),
         "В скобках указаны счётчики интервалов, пересекающих границы записи. Их вклад неизвестен."
@@ -326,6 +330,53 @@ fn capture_epoch_keyphasor_counts_cli() {
         "{out}"
     );
     assert!(!out.contains("принято меток оборота"), "{out}");
+}
+
+#[test]
+fn capture_epoch_keyphasor_max_interval_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    write_parquet(
+        &dir.path().join("001.parquet"),
+        &recording_with_epoch_keyphasor_intervals(),
+    );
+    let out = read_capture_summary(dir.path());
+    let mut rows = out
+        .lines()
+        .map(str::trim)
+        .skip_while(|row| !row.starts_with("Эпоха "));
+    for (epoch, count, expected) in [
+        (
+            1,
+            4,
+            format!(
+                "Максимальный интервал между метками оборота · тики {}–{} · 640000 тиков (0.040000000 с)",
+                BASE + REV,
+                BASE + 3 * REV,
+            ),
+        ),
+        (
+            2,
+            10,
+            format!(
+                "Максимальный интервал между метками оборота · тики {}–{} · 960000 тиков (0.060000000 с)",
+                END - 4 * REV,
+                END - REV,
+            ),
+        ),
+        (3, 1, "Пар соседних меток оборота в эпохе нет".into()),
+    ] {
+        let row = rows.next().unwrap();
+        assert!(row.starts_with(&format!("Эпоха {epoch} ·")), "{row}");
+        assert!(
+            row.contains(&format!("· принято меток оборота {count} ·")),
+            "{row}"
+        );
+        assert_eq!(rows.next(), Some(expected.as_str()), "{out}");
+    }
+    assert_eq!(
+        rows.next(),
+        Some("Принято меток оборота вне границ сэмплов эпох · 1")
+    );
 }
 
 #[test]

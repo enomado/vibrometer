@@ -8,6 +8,7 @@ use vibro_receiver::capture_summary::{
     CaptureSummary,
     JOURNAL_TIMELINE_TITLE,
     LOSS_BOUNDARY_NOTE,
+    NO_KEYPHASOR_INTERVAL,
     SAMPLE_GAPS_TITLE,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
@@ -40,19 +41,28 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             writeln!(out, "    [{}, {})", span.start, span.end)?;
         }
     }
-    let marks = summary.epoch_keyphasor_counts(&rec.kp_ticks);
-    match summary.periods_with_interval_stats() {
-        Ok(periods) => {
-            for (period, intervals) in periods {
-                writeln!(out, "  {}", period.label_with_interval_stats(intervals, &marks))?;
-            }
-        }
+    let marks = summary.epoch_keyphasor_stats(&rec.kp_ticks);
+    let (periods, issue) = match summary.periods_with_interval_stats() {
+        Ok(periods) => (periods, None),
         Err(issue) => {
-            for period in summary.periods() {
-                writeln!(out, "  {}", period.label_with_keyphasor_count(&marks))?;
-            }
-            writeln!(out, "  Интервалы между сэмплами по эпохам неизвестны · {issue}")?;
+            let periods = summary.periods().into_iter().map(|period| (period, None));
+            (periods.collect(), Some(issue))
         }
+    };
+    for (period, intervals) in periods {
+        let label = if issue.is_some() {
+            period.label_with_keyphasor_count(&marks)
+        } else {
+            period.label_with_interval_stats(intervals, &marks)
+        };
+        writeln!(out, "  {label}")?;
+        match period.longest_keyphasor_interval(&marks) {
+            Some(interval) => writeln!(out, "    {interval}")?,
+            None => writeln!(out, "    {NO_KEYPHASOR_INTERVAL}")?,
+        }
+    }
+    if let Some(issue) = issue {
+        writeln!(out, "  Интервалы между сэмплами по эпохам неизвестны · {issue}")?;
     }
     writeln!(out, "  {}", marks.between_label())?;
     if let Some(losses) = summary.losses() {
