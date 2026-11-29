@@ -296,6 +296,48 @@ mod tests {
     }
 
     #[test]
+    fn lists_plateaus_separated_by_acceleration_without_capture_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001.parquet");
+        let mut rec = steady_rig::recording_with_acceleration();
+        // Плато 3000 об/мин начинается на 95-й метке (90 медленных оборотов и 4 переходных).
+        let fast_start = rec.kp_ticks[94];
+        for sample in rec.samples.iter_mut().filter(|sample| sample.tick >= fast_start) {
+            let revolution = rec.kp_ticks.partition_point(|&tick| tick <= sample.tick);
+            let scale = if revolution % 2 == 0 { 1.1 } else { 0.9 };
+            sample.ch0 = AdcCount((f64::from(sample.ch0.as_i32()) * scale).round() as i32);
+        }
+        write_parquet(&path, &rec);
+        let limits = RunLimits::default();
+        let cli = Cli::try_parse_from(["analyze-phase", "--list-windows"]).unwrap();
+        let windows = analyze(&path, limits, cli.list_windows).unwrap();
+        let [slow, fast] = windows.as_slice() else {
+            panic!("ожидались два плато, найдено {}", windows.len());
+        };
+        let slow_text = slow.to_string();
+        let fast_text = fast.to_string();
+        assert!(slow_text.contains("полные обороты 0.040–3.705 с"), "{slow_text}");
+        assert!(fast_text.contains("полные обороты 3.828–6.720 с"), "{fast_text}");
+        assert!((slow.run.rpm.as_f64() - 1500.0).abs() < 5.0, "{slow_text}");
+        assert!((fast.run.rpm.as_f64() - 3000.0).abs() < 5.0, "{fast_text}");
+        assert!((slow.run.vector.amplitude - 700.0).abs() < 15.0, "{slow_text}");
+        assert!((fast.run.vector.amplitude - 1200.0).abs() < 35.0, "{fast_text}");
+        // Допуск CV оставляет на краях окна обороты перестройки PLL.
+        // Их фазы тоже входят в разброс, наряду с модуляцией быстрого плато.
+        assert!((slow.run.iq_std - 87.2).abs() < 1.0, "{slow_text}");
+        assert!((fast.run.iq_std - 268.7).abs() < 1.0, "{fast_text}");
+        assert!(slow_text.contains(&format!("разброс IQ {:.2} LSB", slow.run.iq_std)));
+        assert!(fast_text.contains(&format!("разброс IQ {:.2} LSB", fast.run.iq_std)));
+        assert!(!slow_text.contains("кандидат автовыбора"), "{slow_text}");
+        assert!(fast_text.contains("кандидат автовыбора"), "{fast_text}");
+
+        let automatic = analyze(&path, limits, false).unwrap();
+        assert_eq!(automatic[0].bounds, fast.bounds);
+        assert_eq!(automatic[0].run.vector, fast.run.vector);
+        assert_eq!(automatic[0].run.iq_std, fast.run.iq_std);
+    }
+
+    #[test]
     fn synthetic_legacy_parquet_phase() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("001.parquet");

@@ -30,13 +30,36 @@ const END: u64 = SLOW_START + 7 * SLOW_REV;
 const SAMPLE_STEP: usize = 8000;
 
 pub(super) fn recording_with_two_plateaus() -> Recording {
-    two_plateaus(FAST_END, SLOW_START, END)
+    recording_with_plateaus(&[
+        (BASE..=FAST_END, FAST_REV, 1200.0, 0.6),
+        (SLOW_START..=END, SLOW_REV, 700.0, -0.4),
+    ])
 }
 
 pub(super) fn recording_with_continuous_plateaus() -> Recording {
-    let transition = BASE + 125 * FAST_REV;
     // На коротком плато должно хватить оборотов после перестройки PLL.
-    two_plateaus(transition, transition, transition + 80 * SLOW_REV)
+    continuous_plateaus(&[(125, FAST_REV, 1200.0, 0.6), (80, SLOW_REV, 700.0, -0.4)])
+}
+
+#[allow(dead_code)] // Сценарий для теста общего оценщика.
+pub(super) fn recording_with_repeated_fast_plateaus() -> Recording {
+    continuous_plateaus(&[
+        (100, FAST_REV, 1200.0, 0.6),
+        (80, SLOW_REV, 700.0, -0.4),
+        (150, FAST_REV, 900.0, -0.4),
+    ])
+}
+
+#[allow(dead_code)] // Сценарий для теста analyze_phase.
+pub(super) fn recording_with_acceleration() -> Recording {
+    continuous_plateaus(&[
+        (90, SLOW_REV, 700.0, -0.4),
+        (1, 576_000, 700.0, -0.4),
+        (1, 512_000, 700.0, -0.4),
+        (1, 448_000, 1200.0, 0.6),
+        (1, 384_000, 1200.0, 0.6),
+        (150, FAST_REV, 1200.0, 0.6),
+    ])
 }
 
 #[allow(dead_code)] // Сценарий подбора используется в тестах панели и CLI.
@@ -56,16 +79,27 @@ pub(super) fn recording_with_matching_plateaus() -> Recording {
     rec
 }
 
-fn two_plateaus(fast_end: u64, slow_start: u64, end: u64) -> Recording {
-    let last_fast_sample = if fast_end == slow_start {
-        fast_end - SAMPLE_STEP as u64
-    } else {
-        fast_end
-    };
-    recording_with_plateaus(&[
-        (BASE..=last_fast_sample, FAST_REV, 1200.0, 0.6),
-        (slow_start..=end, SLOW_REV, 700.0, -0.4),
-    ])
+fn continuous_plateaus(plateaus: &[(u64, u64, f64, f64)]) -> Recording {
+    let mut start = BASE;
+    let spans: Vec<_> = plateaus
+        .iter()
+        .enumerate()
+        .map(|(index, &(revolutions, period, amplitude, phase))| {
+            let end = start + revolutions * period;
+            // На общей границе и сэмпл, и метка принадлежат следующему плато.
+            let last_sample = if index + 1 == plateaus.len() {
+                end
+            } else {
+                end - SAMPLE_STEP as u64
+            };
+            let span = start..=last_sample;
+            start = end;
+            (span, period, amplitude, phase)
+        })
+        .collect();
+    let mut rec = recording_with_plateaus(&spans);
+    rec.capture.as_mut().unwrap().frame_gaps = Some(Vec::new());
+    rec
 }
 
 fn recording_with_plateaus(plateaus: &[(RangeInclusive<u64>, u64, f64, f64)]) -> Recording {
