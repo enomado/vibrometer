@@ -1,9 +1,14 @@
-//! CLI для анализа фазы и амплитуды 1× из Parquet-записей виброметра.
+//! CLI для анализа 1× и просмотра целостности Parquet-записей виброметра.
 use std::fmt;
+use std::io::{
+    self,
+    Write,
+};
 use std::path::{
     Path,
     PathBuf,
 };
+use std::process::ExitCode;
 
 use clap::{
     Parser,
@@ -13,6 +18,7 @@ use vibro_receiver::order_tracking::Channel;
 #[cfg(test)]
 use vibro_receiver::recording_file;
 use vibro_receiver::recording_file::{
+    Recording,
     Selection,
     try_load_recording,
 };
@@ -30,6 +36,8 @@ use vibro_receiver::run_estimate::{
 };
 use vibro_types::SampleRateHz;
 
+#[path = "cli/capture.rs"]
+mod capture;
 #[path = "cli/channel.rs"]
 mod channel;
 use channel::ChannelArg;
@@ -45,7 +53,7 @@ mod steady_rig;
 #[derive(Parser)]
 #[command(
     name = "analyze-phase",
-    about = "Анализ 1× в сохранённом выделении или на самом длинном стационарном участке записи"
+    about = "Анализ 1× в сохранённом выделении или на стационарном участке и сводка целостности Parquet"
 )]
 struct Cli {
     /// Номера записей (например: 91 92 93 94). Без аргументов — все файлы.
@@ -74,6 +82,10 @@ struct Cli {
     /// Показать 1× каждого полного оборота, вошедшего в оценку.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
+
+    /// Показать целостность всей записи без оценки 1×.
+    #[arg(long, conflicts_with_all = ["list_windows", "list_revolutions"])]
+    capture_summary: bool,
 }
 
 impl Cli {
@@ -139,7 +151,7 @@ struct Analysis {
 }
 
 fn analyze(path: &Path, limits: RunLimits, channel: Channel, mode: AnalysisMode) -> anyhow::Result<Analysis> {
-    let rec = try_load_recording(path, Some(SampleRateHz(7500)))?;
+    let rec = load_recording(path)?;
     if mode == AnalysisMode::ListWindows {
         let search = find_steady_windows_with_diagnostics(&rec, limits)?;
         let candidate = SteadyWindow::longest(&search.windows);
@@ -183,6 +195,10 @@ fn analyze(path: &Path, limits: RunLimits, channel: Channel, mode: AnalysisMode)
     })
 }
 
+fn load_recording(path: &Path) -> anyhow::Result<Recording> {
+    try_load_recording(path, Some(SampleRateHz(7500)))
+}
+
 // --------------------------------------------------------------------------- //
 // Загрузка comments.json
 
@@ -214,13 +230,16 @@ fn recording_files_sorted(dir: &Path) -> Vec<(u32, PathBuf)> {
 // --------------------------------------------------------------------------- //
 // main
 
-fn main() {
-    let cli = Cli::parse();
-    let Some(limits) = RunLimits::new(cli.cv, cli.min_revs) else {
-        eprintln!("CV должен быть конечным и больше нуля, число оборотов должно быть не меньше 2");
-        std::process::exit(2);
+fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
+    let limits = if cli.capture_summary {
+        None
+    } else {
+        let Some(limits) = RunLimits::new(cli.cv, cli.min_revs) else {
+            eprintln!("CV должен быть конечным и больше нуля, число оборотов должно быть не меньше 2");
+            return Ok(ExitCode::from(2));
+        };
+        Some(limits)
     };
-
     let comments = load_comments(&cli.dir);
     let all_files = recording_files_sorted(&cli.dir);
 
@@ -236,14 +255,35 @@ fn main() {
 
     if targets.is_empty() {
         eprintln!("Нет подходящих файлов в {:?}", cli.dir);
-        std::process::exit(1);
+        return Ok(ExitCode::FAILURE);
     }
 
+    let Some(limits) = limits else {
+        let mut summarized = false;
+        for (num, path) in targets {
+            let key = format!("{num:03}.parquet");
+            let comment = comments.get(&key).map_or("—", String::as_str);
+            match load_recording(&path) {
+                Ok(recording) => {
+                    writeln!(out, "{num:>3}  {comment:<16}  Целостность всей записи")?;
+                    capture::write_summary(&mut out, &recording)?;
+                    summarized = true;
+                }
+                Err(e) => writeln!(out, "{num:>3}  {comment:<16}  ОШИБКА: {e}")?,
+            }
+        }
+        return Ok(if summarized {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    };
     let channel_value = cli.channel.to_possible_value().expect("канал CLI имеет имя");
-    println!(
+    writeln!(
+        out,
         "Канал {}. Амплитуды приведены к PGA 1. ± показывает разброс по оборотам.",
         channel_value.get_name()
-    );
+    )?;
 
     let mut measured = false;
     for (num, path) in targets {
@@ -253,29 +293,39 @@ fn main() {
         match analyze(&path, limits, cli.channel.into(), cli.mode()) {
             Ok(analysis) => {
                 if analysis.rows.is_empty() {
-                    println!("{num:>3}  {comment:<16}  ОШИБКА: {}", limits.no_steady_window());
+                    writeln!(
+                        out,
+                        "{num:>3}  {comment:<16}  ОШИБКА: {}",
+                        limits.no_steady_window()
+                    )?;
                 } else {
                     measured = true;
                 }
                 for row in analysis.rows {
-                    println!("{num:>3}  {comment:<16}  {row}");
+                    writeln!(out, "{num:>3}  {comment:<16}  {row}")?;
                     if let Some(warning) = row.run.iq_warning() {
-                        println!("{num:>3}  {warning}");
+                        writeln!(out, "{num:>3}  {warning}")?;
                     }
                 }
                 for segment in analysis.rejected_segments {
-                    println!("{num:>3}  {comment:<16}  {segment}");
+                    writeln!(out, "{num:>3}  {comment:<16}  {segment}")?;
                 }
                 for revolution in analysis.revolutions {
-                    println!("{num:>3}  {revolution}");
+                    writeln!(out, "{num:>3}  {revolution}")?;
                 }
             }
-            Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),
+            Err(e) => writeln!(out, "{num:>3}  {comment:<16}  ОШИБКА: {e}")?,
         }
     }
-    if !measured {
-        std::process::exit(1);
-    }
+    Ok(if measured {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn main() -> io::Result<ExitCode> {
+    run(Cli::parse(), io::stdout().lock())
 }
 
 #[cfg(test)]
