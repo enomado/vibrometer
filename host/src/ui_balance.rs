@@ -983,6 +983,20 @@ fn trial_response_text(role: &str, response: &TrialResponse) -> String {
     )
 }
 
+fn write_influence_coefficient(text: &mut String, label: &str, [re, im]: [f64; 2]) {
+    let magnitude = re.hypot(im);
+    let phase = if magnitude == 0.0 {
+        "неопределённа".into()
+    } else {
+        format!("{:.1}°", im.atan2(re).to_degrees())
+    };
+    writeln!(
+        text,
+        "{label} · {magnitude:.6} LSB при PGA 1 на грамм · фаза {phase}"
+    )
+    .unwrap();
+}
+
 fn show_rpm_warning(ui: &mut egui::Ui, role: &str, reference: Option<Rpm>, run: &RunMeasurement) {
     let Some(reference) = reference else { return };
     let change = relative_rpm_change(reference, run.rpm);
@@ -1055,9 +1069,14 @@ impl Report {
             "Одноплоскостная балансировка\n\
              {LOAD_ANGLE_CONVENTION}\n\
              Корректирующий груз · {correction}°\n\
-             {uncertainty}\n\
-             Калибровочные пуски\n"
+             {uncertainty}\n"
         );
+        write_influence_coefficient(
+            &mut text,
+            "Коэффициент влияния",
+            self.balance.influence.components(),
+        );
+        writeln!(text, "Калибровочные пуски").unwrap();
         let channel = self.setup.channel;
         write_run_iq_intervals(
             &mut text,
@@ -1692,6 +1711,134 @@ mod tests {
                     trial2_support2,
                 ]
             );
+        }
+    }
+
+    fn assert_copied_influence(text: &str, expected: &[(&str, f64, f64)]) {
+        let rows: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("Коэффициент влияния · "))
+            .collect();
+        assert_eq!(rows.len(), expected.len(), "{text}");
+        for (row, &(label, expected_magnitude, expected_phase)) in rows.into_iter().zip(expected) {
+            let values = row
+                .strip_prefix(label)
+                .unwrap_or_else(|| panic!("{label:?} в {row:?}"));
+            let (magnitude, phase) = values.split_once(" LSB при PGA 1 на грамм · фаза ").unwrap();
+            let magnitude: f64 = magnitude.parse().unwrap();
+            let phase: f64 = phase.strip_suffix('°').unwrap().parse().unwrap();
+            assert!((magnitude - expected_magnitude).abs() < 0.2, "{row}");
+            assert!((phase - expected_phase).abs() < 0.2, "{row}");
+        }
+    }
+
+    #[test]
+    fn copied_influence_coefficients_one_plane() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = session_rig::write_fixture(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+
+        // Тот же пробный отклик при удвоенном грузе, повёрнутом на 90°, задаёт другой α.
+        session.setup.trial = Load {
+            mass_g:    MassGrams::new(6.0),
+            angle_deg: AngleDeg::new(150.0),
+        };
+        let calibration = session
+            .setup
+            .calibrate(None, |run| run.measure_parquet(dir, session.setup.channel))
+            .unwrap();
+        session.influence = calibration.balance.influence.components();
+        let other = "Ротор Б";
+        let file = SessionFile::Named(SessionName::parse(other).unwrap());
+        fs::write(
+            dir.join(file.filename(Mode::OnePlane)),
+            serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        // Фаза датчика и системы 70° + 35°, смещение метки в синтетике ещё 9°.
+        let first = (session_rig::NAME, 150.0, 114.0);
+        for (name, magnitude, phase) in [first, (other, 75.0, 24.0), first] {
+            ui.open_session(name);
+            assert_copied_influence(&ui.copy_balance_result(), &[("", magnitude, phase)]);
+        }
+    }
+
+    #[test]
+    fn copied_influence_coefficients_two_planes() {
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch0)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let mut session = two_plane_rig::session_fixture(dir, acquisition);
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+
+            let save = |name, session: &TwoPlaneSession| {
+                let file = SessionFile::Named(SessionName::parse(name).unwrap());
+                fs::write(
+                    dir.join(file.filename(Mode::TwoPlanes)),
+                    serde_json::to_vec(session).unwrap(),
+                )
+                .unwrap();
+            };
+            let first = "Стенд А";
+            save(first, &session);
+            // Меняем оба пробных груза. Масштаб и фаза меняются по столбцам матрицы.
+            let other = "Стенд Б";
+            session.setup.trials = [
+                Load {
+                    mass_g:    MassGrams::new(6.0),
+                    angle_deg: AngleDeg::new(90.0),
+                },
+                Load {
+                    mass_g:    MassGrams::new(1.75),
+                    angle_deg: AngleDeg::new(65.0),
+                },
+            ];
+            let calibration = session
+                .setup
+                .calibrate(None, |run| run.recording_parquet(dir))
+                .unwrap();
+            session.influence = calibration.balance.influence.components();
+            save(other, &session);
+
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            let labels = [
+                "опора 1, плоскость 1 · ",
+                "опора 1, плоскость 2 · ",
+                "опора 2, плоскость 1 · ",
+                "опора 2, плоскость 2 · ",
+            ];
+            let original = (
+                first,
+                [(150.0, 114.0), (85.0, -149.0), (55.0, -36.0), (130.0, -87.0)],
+            );
+            let changed = (
+                other,
+                [(75.0, 84.0), (170.0, -104.0), (27.5, -66.0), (260.0, -42.0)],
+            );
+            for (name, values) in [original, changed, original] {
+                ui.open_session(name);
+                ui.scroll("Рассчитать", -200.0);
+                let expected = std::array::from_fn::<_, 4, _>(|i| (labels[i], values[i].0, values[i].1));
+                assert_copied_influence(&ui.copy_balance_result(), &expected);
+            }
         }
     }
 

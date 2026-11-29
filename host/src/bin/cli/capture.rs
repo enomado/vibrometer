@@ -8,6 +8,7 @@ use vibro_receiver::capture_summary::{
     CaptureSummary,
     JOURNAL_TIMELINE_TITLE,
     LOSS_BOUNDARY_NOTE,
+    LossCount,
     NO_KEYPHASOR_INTERVAL,
     SAMPLE_GAPS_TITLE,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
@@ -42,6 +43,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         }
     }
     let marks = summary.epoch_keyphasor_stats(&rec.kp_ticks);
+    let epoch_losses = summary.losses_by_epoch();
     let (periods, issue) = match summary.periods_with_interval_stats() {
         Ok(periods) => (periods, None),
         Err(issue) => {
@@ -55,7 +57,15 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         } else {
             period.label_with_interval_stats(intervals, &marks)
         };
-        writeln!(out, "  {label}")?;
+        if let Some(details) = epoch_losses
+            .as_ref()
+            .and_then(|losses| period.journal_losses(losses))
+            .and_then(loss_details)
+        {
+            writeln!(out, "  {label} · потери по журналу · {details}")?;
+        } else {
+            writeln!(out, "  {label}")?;
+        }
         match period.longest_keyphasor_interval(&marks) {
             Some(interval) => writeln!(out, "    {interval}")?,
             None => writeln!(out, "    {NO_KEYPHASOR_INTERVAL}")?,
@@ -78,6 +88,12 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         }
     } else {
         writeln!(out, "  Число потерь неизвестно")?;
+    }
+    if let Some(details) = epoch_losses
+        .as_ref()
+        .and_then(|losses| loss_details(&losses.outside))
+    {
+        writeln!(out, "  Потери без привязки к эпохе · {details}")?;
     }
     if let Some(frames) = summary.frame_gaps() {
         writeln!(out, "  Пропущено кадров данных · {}", frames.total)?;
@@ -138,6 +154,16 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         writeln!(out, "    {entry}")?;
     }
     Ok(())
+}
+
+fn loss_details(losses: &[LossCount; 5]) -> Option<String> {
+    let details = losses
+        .iter()
+        .filter(|loss| loss.is_reported())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!details.is_empty()).then_some(details)
 }
 
 fn write_unknown_ranges(out: &mut impl Write, reason: impl fmt::Display) -> io::Result<()> {

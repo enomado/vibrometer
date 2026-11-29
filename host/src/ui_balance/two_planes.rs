@@ -69,6 +69,7 @@ use super::{
     show_trial_response,
     trial_fields,
     trial_response_text,
+    write_influence_coefficient,
     write_run_iq_intervals,
 };
 use crate::recording::Shared;
@@ -581,6 +582,16 @@ impl Report {
         for (i, correction) in self.balance.correction.into_iter().enumerate() {
             writeln!(text, "Корректирующий груз в плоскости {} · {correction}°", i + 1).unwrap();
             writeln!(text, "{}", self.balance.uncertainty[i]).unwrap();
+        }
+        for (support, row) in self.balance.influence.components().into_iter().enumerate() {
+            for (plane, coefficient) in row.into_iter().enumerate() {
+                let label = format!(
+                    "Коэффициент влияния · опора {}, плоскость {}",
+                    support + 1,
+                    plane + 1
+                );
+                write_influence_coefficient(&mut text, &label, coefficient);
+            }
         }
         writeln!(text, "Калибровочные пуски").unwrap();
         let acquisition = self.setup.acquisition;

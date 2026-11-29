@@ -144,6 +144,31 @@ impl<'a> CaptureSummary<'a> {
         (!self.samples.is_empty()).then(|| count_losses(&self.capture.events, &self.recording_ticks))
     }
 
+    pub fn losses_by_epoch(&self) -> Option<EpochLosses> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let spans: Vec<_> = period_spans(&self.capture.periods).collect();
+        let mut within = HashMap::new();
+        let mut outside = empty_loss_counts();
+        for (event, losses) in loss_events(&self.capture.events, &self.recording_ticks) {
+            let in_recording = contains_loss(&self.recording_ticks, &event);
+            // Диапазоны сэмплов упорядочены и непересекаются. Свёрнутый счётчик
+            // принадлежит эпохе, только если обе границы попадают в один диапазон.
+            let i = spans.partition_point(|(_, span)| span.end <= *event.start());
+            let counts = match spans.get(i) {
+                Some((period, span)) if in_recording && contains_loss(span, &event) => {
+                    within
+                        .entry(std::ptr::from_ref(&period.ticks))
+                        .or_insert_with(empty_loss_counts)
+                }
+                _ => &mut outside,
+            };
+            add_losses(counts, losses, in_recording);
+        }
+        Some(EpochLosses { within, outside })
+    }
+
     pub fn journal_timeline(&self) -> Vec<JournalEntry> {
         let (Some(first), Some(last)) = (self.samples.first(), self.samples.last()) else {
             return Vec::new();
@@ -544,6 +569,11 @@ impl Period<'_> {
         }
     }
 
+    pub fn journal_losses<'a>(&self, losses: &'a EpochLosses) -> Option<&'a [LossCount; 5]> {
+        self.sample_ticks
+            .and_then(|ticks| losses.within.get(&std::ptr::from_ref(ticks)))
+    }
+
     fn keyphasor_stats<'a>(&self, marks: &'a EpochKeyphasorStats) -> Option<&'a PeriodKeyphasorStats> {
         self.sample_ticks
             .and_then(|ticks| marks.within.get(&std::ptr::from_ref(ticks)))
@@ -736,11 +766,22 @@ fn confirmed_journal(capture: &RecordingCapture, ticks: &Range<u64>) -> Vec<Rang
 pub const LOSS_BOUNDARY_NOTE: &str =
     "В скобках указаны счётчики интервалов, пересекающих границы записи. Их вклад неизвестен.";
 
+pub struct EpochLosses {
+    within:      HashMap<*const RangeInclusive<u64>, [LossCount; 5]>,
+    pub outside: [LossCount; 5],
+}
+
 pub struct LossCount {
     reason:              &'static str,
     total:               u128,
     /// Счётчик за весь интервал, долю внутри записи восстановить нельзя.
     pub crossing_bounds: u128,
+}
+
+impl LossCount {
+    pub fn is_reported(&self) -> bool {
+        self.total != 0 || self.crossing_bounds != 0
+    }
 }
 
 impl fmt::Display for LossCount {
@@ -753,8 +794,8 @@ impl fmt::Display for LossCount {
     }
 }
 
-fn count_losses(events: &[CaptureEvent], ticks: &Range<u64>) -> [LossCount; 5] {
-    let mut counts = [
+fn empty_loss_counts() -> [LossCount; 5] {
+    [
         "Очередь сэмплов",
         "Очередь меток оборота",
         "Ошибки RDATA",
@@ -767,35 +808,54 @@ fn count_losses(events: &[CaptureEvent], ticks: &Range<u64>) -> [LossCount; 5] {
             total: 0,
             crossing_bounds: 0,
         }
-    });
-    for &event in events {
-        let (first, last, losses) = match event {
-            CaptureEvent::Loss(loss) => {
-                let mut counts = CaptureLosses::default();
-                counts.record(loss.kind, loss.count);
-                (loss.first_tick, loss.last_tick, counts)
+    })
+}
+
+fn loss_events<'a>(
+    events: &'a [CaptureEvent],
+    ticks: &'a Range<u64>,
+) -> impl Iterator<Item = (RangeInclusive<u64>, CaptureLosses)> + 'a {
+    events
+        .iter()
+        .filter_map(|event| {
+            match *event {
+                CaptureEvent::Loss(loss) => {
+                    let mut counts = CaptureLosses::default();
+                    counts.record(loss.kind, loss.count);
+                    Some((loss.first_tick..=loss.last_tick, counts))
+                }
+                CaptureEvent::JournalGap(gap) => Some((gap.first_tick..=gap.last_tick, gap.losses)),
+                CaptureEvent::Transition { .. } => None,
             }
-            CaptureEvent::JournalGap(gap) => (gap.first_tick, gap.last_tick, gap.losses),
-            CaptureEvent::Transition { .. } => continue,
-        };
-        if last < ticks.start || first >= ticks.end {
-            continue;
+        })
+        .filter(|(span, _)| *span.end() >= ticks.start && *span.start() < ticks.end)
+}
+
+fn contains_loss(span: &Range<u64>, event: &RangeInclusive<u64>) -> bool {
+    span.contains(event.start()) && span.contains(event.end())
+}
+
+fn add_losses(counts: &mut [LossCount; 5], losses: CaptureLosses, within_bounds: bool) {
+    let values = [
+        losses.sample_queue,
+        losses.keyphasor_queue,
+        losses.sample_spi,
+        losses.sample_untimed,
+        losses.drdy_timeouts,
+    ];
+    for (count, value) in counts.iter_mut().zip(values) {
+        if within_bounds {
+            count.total += u128::from(value);
+        } else {
+            count.crossing_bounds += u128::from(value);
         }
-        let values = [
-            losses.sample_queue,
-            losses.keyphasor_queue,
-            losses.sample_spi,
-            losses.sample_untimed,
-            losses.drdy_timeouts,
-        ];
-        let within_bounds = ticks.contains(&first) && ticks.contains(&last);
-        for (count, value) in counts.iter_mut().zip(values) {
-            if within_bounds {
-                count.total += u128::from(value);
-            } else {
-                count.crossing_bounds += u128::from(value);
-            }
-        }
+    }
+}
+
+fn count_losses(events: &[CaptureEvent], ticks: &Range<u64>) -> [LossCount; 5] {
+    let mut counts = empty_loss_counts();
+    for (event, losses) in loss_events(events, ticks) {
+        add_losses(&mut counts, losses, contains_loss(ticks, &event));
     }
     counts
 }

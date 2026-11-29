@@ -229,7 +229,7 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
         format!("[{BASE}, {})", BASE + REV),
         format!("[{}, {})", BASE + REV + 8001, END + 1),
         format!(
-            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 480 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 8000 тиков (0.000500000 с)",
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 480 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 8000 тиков (0.000500000 с) · потери по журналу · Очередь сэмплов · 5, Очередь меток оборота · 4, Ошибки RDATA · 5, Отсчёты без тика · 6, Таймауты DRDY · 7",
             BOUNDARY - 8000
         ),
         "Пар соседних меток оборота в эпохе нет".to_string(),
@@ -259,6 +259,7 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
         "Ошибки RDATA · 5 (13)".to_string(),
         "Отсчёты без тика · 6".to_string(),
         "Таймауты DRDY · 7".to_string(),
+        "Потери без привязки к эпохе · Очередь сэмплов · 0 (11), Ошибки RDATA · 0 (13)".to_string(),
     ];
     let mut lines = out.lines().map(str::trim);
     assert!(
@@ -284,6 +285,63 @@ fn read_capture_summary(dir: &Path) -> String {
     let mut out = Vec::new();
     assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
     String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn capture_epoch_losses_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = recording_with_gain_change();
+    let end_first = BOUNDARY - 8000;
+    let point_loss = |tick, kind, count| {
+        CaptureEvent::Loss(CaptureLoss {
+            kind,
+            count,
+            first_tick: tick,
+            last_tick: tick,
+        })
+    };
+    rec.capture.as_mut().unwrap().events = vec![
+        point_loss(end_first, CaptureLossKind::SampleQueue, 2),
+        point_loss(BOUNDARY - 4000, CaptureLossKind::SampleSpi, 3),
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          end_first,
+            last_tick:           BOUNDARY,
+            omitted_transitions: 1,
+            losses:              CaptureLosses {
+                sample_queue: 7,
+                ..CaptureLosses::default()
+            },
+        }),
+        point_loss(BOUNDARY, CaptureLossKind::SampleQueue, 5),
+    ];
+    write_parquet(&dir.path().join("001.parquet"), &rec);
+    let out = read_capture_summary(dir.path());
+    let mut rows = out.lines().map(str::trim);
+    let epochs: Vec<_> = rows.clone().filter(|row| row.starts_with("Эпоха ")).collect();
+    assert_eq!(epochs.len(), 2, "{out}");
+    for (epoch, row) in epochs.iter().enumerate() {
+        let count = [2, 5][epoch];
+        assert!(row.starts_with(&format!("Эпоха {} ·", epoch + 1)), "{row}");
+        assert!(
+            row.ends_with(&format!(" · потери по журналу · Очередь сэмплов · {count}")),
+            "{row}"
+        );
+    }
+
+    let header = "Потери, учтённые журналом в границах записи";
+    assert!(rows.any(|row| row == header), "{out}");
+    assert_eq!(
+        rows.take(6).collect::<Vec<_>>(),
+        [
+            "Очередь сэмплов · 14",
+            "Очередь меток оборота · 0",
+            "Ошибки RDATA · 3",
+            "Отсчёты без тика · 0",
+            "Таймауты DRDY · 0",
+            "Потери без привязки к эпохе · Очередь сэмплов · 7, Ошибки RDATA · 3",
+        ],
+        "{out}"
+    );
 }
 
 #[test]
