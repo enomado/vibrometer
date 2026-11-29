@@ -26,6 +26,8 @@ use vibro_types::{
     SampleRateHz,
 };
 
+use crate::tcp::CaptureTimeline;
+
 /// Статус TCP-соединения.
 #[derive(Clone, Debug)]
 pub(crate) enum ConnStatus {
@@ -136,6 +138,7 @@ pub(crate) struct Shared {
     /// Статус TCP
     pub(crate) status:              ConnStatus,
     pub(crate) capture_status:      Option<CaptureStatus>,
+    pub(crate) capture_timeline:    CaptureTimeline,
     /// Идёт ли запись
     pub(crate) recording:           bool,
     /// Режим записи: непрерывно или фиксированное число оборотов.
@@ -266,6 +269,7 @@ impl Shared {
             sample_rate:         SampleRateHz::ZERO,
             status:              ConnStatus::Listening,
             capture_status:      None,
+            capture_timeline:    CaptureTimeline::default(),
             recording:           false,
             record_mode:         RecordMode::Continuous,
             record_revs:         1,
@@ -338,7 +342,7 @@ impl Shared {
                     self.cmd_queue.push(cmd);
                 }
             }
-            Command::SubscribeCaptureStatus => self.cmd_queue.push(cmd),
+            Command::SubscribeCaptureStatus | Command::SubscribeCaptureTimeline => self.cmd_queue.push(cmd),
         }
     }
 
@@ -349,7 +353,7 @@ impl Shared {
                 self.pending_rate = Some(rate);
                 self.pending_rate_since = Some(Instant::now());
             }
-            Command::RetryCapture | Command::SubscribeCaptureStatus => {}
+            Command::RetryCapture | Command::SubscribeCaptureStatus | Command::SubscribeCaptureTimeline => {}
         }
     }
 

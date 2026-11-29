@@ -6,6 +6,7 @@ use std::net::{
     TcpListener,
     TcpStream,
 };
+use std::ops::RangeInclusive;
 use std::sync::{
     Arc,
     Mutex,
@@ -14,11 +15,14 @@ use std::time::Instant;
 
 use eframe::egui;
 use vibro_protocol::{
+    CaptureEpoch,
+    CaptureEvent,
     Command,
     FrameOwned,
     HEADER_SIZE,
     MAX_BATCH_SIZE,
     PACKED_CH0_SAMPLE_SIZE,
+    PackedPacketOwned,
     Sample,
 };
 use vibro_types::{
@@ -43,6 +47,46 @@ use crate::recording::{
 const MAX_PAYLOAD: usize = MAX_BATCH_SIZE * 3 * size_of::<Sample>() + 64;
 const DIAG_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const REPAINT_PERIOD: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// Журнал и диапазоны полученных сэмплов относятся к одному TCP-сеансу.
+/// Порядок получения журнала и пакетов независим, для сопоставления служат
+/// эпохи и абсолютные тики. В журнале возможны периоды без сэмплов.
+#[derive(Default)]
+pub(crate) struct CaptureTimeline {
+    pub(crate) events:  Vec<CaptureEvent>,
+    pub(crate) periods: Vec<ReceivedPeriod>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReceivedPeriod {
+    pub(crate) epoch:       CaptureEpoch,
+    pub(crate) sample_rate: SampleRateHz,
+    pub(crate) pga:         u8,
+    pub(crate) ticks:       RangeInclusive<u64>,
+}
+
+impl CaptureTimeline {
+    fn note_samples(
+        &mut self,
+        epoch: CaptureEpoch,
+        sample_rate: SampleRateHz,
+        pga: u8,
+        ticks: RangeInclusive<u64>,
+    ) {
+        if let Some(last) = self.periods.last_mut()
+            && (last.epoch, last.sample_rate, last.pga) == (epoch, sample_rate, pga)
+        {
+            last.ticks = *last.ticks.start()..=*ticks.end();
+        } else {
+            self.periods.push(ReceivedPeriod {
+                epoch,
+                sample_rate,
+                pga,
+                ticks,
+            });
+        }
+    }
+}
 
 struct SessionDiag {
     started_at:      Instant,
@@ -176,6 +220,7 @@ fn receive_samples(
     rate: SampleRateHz,
     pga: u8,
     seq: PacketSeq,
+    epoch: Option<CaptureEpoch>,
     samples: impl ExactSizeIterator<Item = Sample>,
 ) {
     if sh.sample_rate != rate && sh.sample_rate != SampleRateHz::ZERO {
@@ -189,12 +234,19 @@ fn receive_samples(
     sh.last_packet_at = Some(Instant::now());
     sh.total_samples += samples.len() as u64;
 
+    let mut samples = samples.peekable();
+    let first_tick = samples.peek().map(|sample| sample.tick);
+    let mut last_tick = None;
     for sample in samples {
+        last_tick = Some(sample.tick);
         if sh.live_buf.len() >= LIVE_BUF_SIZE {
             sh.live_buf.pop_front();
         }
         sh.live_buf.push_back(sample);
         process_recording_sample(sh, sample);
+    }
+    if let (Some(epoch), Some(first), Some(last)) = (epoch, first_tick, last_tick) {
+        sh.capture_timeline.note_samples(epoch, rate, pga, first..=last);
     }
 
     if sh.recording
@@ -204,6 +256,23 @@ fn receive_samples(
     {
         finish_recording(sh);
     }
+}
+
+fn receive_packed(
+    sh: &mut Shared,
+    diag: &mut SessionDiag,
+    pkt: PackedPacketOwned,
+    epoch: Option<CaptureEpoch>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        pkt.samples.len() % PACKED_CH0_SAMPLE_SIZE == 0,
+        "invalid packed payload len={}",
+        pkt.samples.len()
+    );
+    let samples = unpack_samples_ch0(pkt.base_tick, &pkt.samples);
+    diag.note_packet(pkt.seq, samples.len());
+    receive_samples(sh, pkt.sample_rate, pkt.pga, pkt.seq, epoch, samples);
+    Ok(())
 }
 
 fn receive_session(
@@ -221,11 +290,13 @@ fn receive_session(
         let mut sh = shared.lock().unwrap();
         sh.status = ConnStatus::Connected(peer.to_owned());
         sh.capture_status = None;
+        sh.capture_timeline = CaptureTimeline::default();
         (sh.desired_pga, sh.desired_rate)
     };
     ctx.request_repaint();
 
     send_command(stream, Command::SubscribeCaptureStatus)?;
+    send_command(stream, Command::SubscribeCaptureTimeline)?;
     send_command(stream, Command::SetPga(pga))?;
     if rate != SampleRateHz::ZERO {
         send_command(stream, Command::SetDataRate(rate))?;
@@ -246,18 +317,15 @@ fn receive_session(
                         pkt.sample_rate,
                         pkt.pga,
                         pkt.seq,
+                        None,
                         pkt.samples.into_iter(),
                     );
                 }
                 FrameOwned::DataPacked(pkt) => {
-                    anyhow::ensure!(
-                        pkt.samples.len() % PACKED_CH0_SAMPLE_SIZE == 0,
-                        "invalid packed payload len={}",
-                        pkt.samples.len()
-                    );
-                    let samples = unpack_samples_ch0(pkt.base_tick, &pkt.samples);
-                    diag.note_packet(pkt.seq, samples.len());
-                    receive_samples(&mut sh, pkt.sample_rate, pkt.pga, pkt.seq, samples);
+                    receive_packed(&mut sh, &mut diag, pkt, None)?;
+                }
+                FrameOwned::CaptureData(epoch, pkt) => {
+                    receive_packed(&mut sh, &mut diag, pkt, Some(epoch))?;
                 }
                 FrameOwned::Keyphasor(kp) => {
                     diag.note_keyphasor();
@@ -270,6 +338,7 @@ fn receive_session(
                     process_keyphasor(&mut sh);
                 }
                 FrameOwned::CaptureStatus(status) => sh.note_capture_status(status),
+                FrameOwned::CaptureEvent(event) => sh.capture_timeline.events.push(event),
             }
             // Статус АЦП приходит и при пустых очередях данных и keyphasor.
             std::mem::take(&mut sh.cmd_queue)
@@ -319,6 +388,10 @@ pub(crate) fn tcp_listener_thread(shared: Arc<Mutex<Shared>>, ctx: egui::Context
 }
 
 #[cfg(test)]
+#[path = "tcp_capture_test.rs"]
+mod capture_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -335,6 +408,23 @@ mod tests {
     };
 
     use super::*;
+
+    pub(super) fn read_command(firmware: &mut TcpStream) -> Command {
+        let mut len = [0; HEADER_SIZE];
+        firmware.read_exact(&mut len).unwrap();
+        let mut body = vec![0; u32::from_be_bytes(len) as usize];
+        firmware.read_exact(&mut body).unwrap();
+        postcard::from_bytes(&body).unwrap()
+    }
+
+    pub(super) fn send_frame(firmware: &mut TcpStream, frame: Frame<'_>) {
+        let mut bytes = [0; 4096];
+        let len = postcard::to_slice(&frame, &mut bytes[HEADER_SIZE..])
+            .unwrap()
+            .len();
+        bytes[..HEADER_SIZE].copy_from_slice(&(len as u32).to_be_bytes());
+        firmware.write_all(&bytes[..HEADER_SIZE + len]).unwrap();
+    }
 
     fn assert_packed_tcp_frames(sample_rate: SampleRateHz, ticks: &[u64], frame_counts: &[usize]) -> Vec<u8> {
         let samples: Vec<_> = ticks
@@ -450,34 +540,23 @@ mod tests {
         std::thread::scope(|scope| {
             let session =
                 scope.spawn(|| receive_session(&mut stream, &shared, &egui::Context::default(), "test"));
-            fn read_command(firmware: &mut TcpStream) -> Command {
-                let mut len = [0; HEADER_SIZE];
-                firmware.read_exact(&mut len).unwrap();
-                let mut body = vec![0; u32::from_be_bytes(len) as usize];
-                firmware.read_exact(&mut body).unwrap();
-                postcard::from_bytes(&body).unwrap()
-            }
             assert!(matches!(
                 read_command(&mut firmware),
                 Command::SubscribeCaptureStatus
             ));
+            assert!(matches!(
+                read_command(&mut firmware),
+                Command::SubscribeCaptureTimeline
+            ));
             assert!(matches!(read_command(&mut firmware), Command::SetPga(1)));
 
-            let send = |firmware: &mut TcpStream, frame: Frame<'_>| {
-                let mut bytes = [0; 128];
-                let len = postcard::to_slice(&frame, &mut bytes[HEADER_SIZE..])
-                    .unwrap()
-                    .len();
-                bytes[..HEADER_SIZE].copy_from_slice(&(len as u32).to_be_bytes());
-                firmware.write_all(&bytes[..HEADER_SIZE + len]).unwrap();
-            };
             {
                 let mut sh = shared.lock().unwrap();
                 sh.mark_command_sent(Command::SetDataRate(SampleRateHz(2000)));
                 sh.enqueue_command(Command::RetryCapture);
             }
             // До команды нет ни сэмплов, ни меток оборота. Очередь отправляет статусный кадр.
-            send(&mut firmware, Frame::CaptureStatus(status));
+            send_frame(&mut firmware, Frame::CaptureStatus(status));
             assert!(matches!(read_command(&mut firmware), Command::RetryCapture));
             {
                 let sh = shared.lock().unwrap();
@@ -493,9 +572,9 @@ mod tests {
                 reset_attempts: 3,
                 ..status
             };
-            send(&mut firmware, Frame::Keyphasor(KpEvent { tick: 2_000_000 }));
-            send(&mut firmware, Frame::CaptureStatus(resumed));
-            send(
+            send_frame(&mut firmware, Frame::Keyphasor(KpEvent { tick: 2_000_000 }));
+            send_frame(&mut firmware, Frame::CaptureStatus(resumed));
+            send_frame(
                 &mut firmware,
                 Frame::DataPacked(PackedPacket {
                     seq:         PacketSeq(1),
@@ -512,6 +591,8 @@ mod tests {
             assert_eq!(sh.kp_ticks, [2_000_000]);
             assert_eq!(sh.live_buf[0].tick, 2_032_000);
             assert_eq!(sh.live_buf[0].ch0, AdcCount(17));
+            assert!(sh.capture_timeline.periods.is_empty());
+            assert!(sh.capture_timeline.events.is_empty());
         });
     }
 }

@@ -100,7 +100,7 @@ impl Reconfiguration {
             Command::SetPga(pga) => Ads1256Settings { pga, ..last },
             Command::SetDataRate(rate) => Ads1256Settings { rate, ..last },
             Command::RetryCapture => last,
-            Command::SubscribeCaptureStatus => return Self::Unsupported,
+            Command::SubscribeCaptureStatus | Command::SubscribeCaptureTimeline => return Self::Unsupported,
         };
         if active && requested == last {
             Self::Unchanged

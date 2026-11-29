@@ -1,6 +1,7 @@
 use vibro_protocol::Command;
 #[cfg(feature = "alloc")]
 use vibro_protocol::{
+    CaptureEpoch,
     Frame,
     FrameOwned,
     KpEvent,
@@ -39,6 +40,15 @@ fn commands() {
         postcard::from_bytes(&set_rate).unwrap(),
         Command::SetDataRate(SampleRateHz(2000))
     ));
+    assert_eq!(
+        postcard::to_slice(&Command::SubscribeCaptureStatus, &mut buf).unwrap(),
+        [2]
+    );
+    assert_eq!(postcard::to_slice(&Command::RetryCapture, &mut buf).unwrap(), [3]);
+    assert_eq!(
+        postcard::to_slice(&Command::SubscribeCaptureTimeline, &mut buf).unwrap(),
+        [4]
+    );
 }
 
 #[cfg(feature = "alloc")]
@@ -79,16 +89,18 @@ fn data_frame() {
 #[cfg(feature = "alloc")]
 #[test]
 fn packed_data_frame() {
-    let mut buf = [0; 16];
+    let mut buf = [0; 32];
     let sample = [0xFF, 0xFF, 0xBF, 3, 0, 0];
     let payload = [1, 7, 0xD0, 0x0F, 8, 0x80, 1, 6, 0xFF, 0xFF, 0xBF, 3, 0, 0];
-    let frame = Frame::DataPacked(PackedPacket {
+    let packet = PackedPacket {
         seq:         PacketSeq(7),
         sample_rate: SampleRateHz(2000),
         pga:         8,
         base_tick:   128,
         samples:     &sample,
-    });
+    };
+    let tracked = Frame::CaptureData(CaptureEpoch(258), packet.clone());
+    let frame = Frame::DataPacked(packet);
 
     assert_eq!(postcard::to_slice(&frame, &mut buf).unwrap(), &payload);
     let FrameOwned::DataPacked(packet) = postcard::from_bytes(&payload).unwrap() else {
@@ -98,6 +110,14 @@ fn packed_data_frame() {
     assert_eq!(packet.sample_rate, SampleRateHz(2000));
     assert_eq!(packet.pga, 8);
     assert_eq!(packet.base_tick, 128);
+    assert_eq!(packet.samples.as_slice(), sample);
+
+    let extended_payload = [&[5, 0x82, 2], &payload[1..]].concat();
+    assert_eq!(postcard::to_slice(&tracked, &mut buf).unwrap(), extended_payload);
+    let FrameOwned::CaptureData(epoch, packet) = postcard::from_bytes(&extended_payload).unwrap() else {
+        panic!("ожидался кадр CaptureData");
+    };
+    assert_eq!(epoch, CaptureEpoch(258));
     assert_eq!(packet.samples.as_slice(), sample);
 }
 

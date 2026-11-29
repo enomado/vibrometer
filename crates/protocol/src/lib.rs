@@ -89,6 +89,81 @@ pub struct CaptureStatus {
     pub losses:         CaptureLosses,
 }
 
+/// Номер периода от старта МК. Меняется при каждом допуске DRDY после readback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureEpoch(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapturePause {
+    Startup,
+    Reconfiguration,
+    Retry,
+    Recovering(CaptureFault),
+    Stopped(CaptureFault),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureState {
+    Paused(CapturePause),
+    Armed {
+        epoch:       CaptureEpoch,
+        sample_rate: SampleRateHz,
+        pga:         u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureLossKind {
+    SampleQueue,
+    KeyphasorQueue,
+    SampleSpi,
+    SampleUntimed,
+    DrdyTimeout,
+}
+
+impl CaptureLosses {
+    pub fn record(&mut self, kind: CaptureLossKind, count: u64) {
+        let counter = match kind {
+            CaptureLossKind::SampleQueue => &mut self.sample_queue,
+            CaptureLossKind::KeyphasorQueue => &mut self.keyphasor_queue,
+            CaptureLossKind::SampleSpi => &mut self.sample_spi,
+            CaptureLossKind::SampleUntimed => &mut self.sample_untimed,
+            CaptureLossKind::DrdyTimeout => &mut self.drdy_timeouts,
+        };
+        *counter += count;
+    }
+}
+
+/// Включительный диапазон тиков наблюдения потерь одного источника.
+/// Для SampleUntimed и DrdyTimeout это тики обнаружения, а число
+/// ненаблюдавшихся конверсий при таймауте неизвестно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureLoss {
+    pub kind:       CaptureLossKind,
+    pub first_tick: u64,
+    pub last_tick:  u64,
+    pub count:      u64,
+}
+
+/// При переполнении журнала сохраняются общий диапазон пропущенных записей
+/// и суммы потерь за этот диапазон. Точные тики и причины переходов потеряны.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureJournalGap {
+    pub first_tick:          u64,
+    pub last_tick:           u64,
+    pub omitted_transitions: u64,
+    pub losses:              CaptureLosses,
+}
+
+/// Переходы задают полуоткрытые интервалы [tick, следующий переход).
+/// Независимые очереди могут доставить события раньше более старых сэмплов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureEvent {
+    Transition { tick: u64, state: CaptureState },
+    Loss(CaptureLoss),
+    JournalGap(CaptureJournalGap),
+}
+
 /// Пакет для сериализации (firmware → wire).
 /// Использует &[Sample] — zero-copy на стороне отправки.
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +227,9 @@ pub enum Frame<'a> {
     /// Keyphasor-фронт с точным аппаратным timestamp.
     Keyphasor(KpEvent),
     CaptureStatus(CaptureStatus),
+    CaptureEvent(CaptureEvent),
+    /// Тот же формат сэмплов и счётчик seq, с идентификатором периода захвата.
+    CaptureData(CaptureEpoch, PackedPacket<'a>),
 }
 
 /// Owned-версия Frame для десериализации на receiver.
@@ -162,6 +240,8 @@ pub enum FrameOwned {
     DataPacked(PackedPacketOwned),
     Keyphasor(KpEvent),
     CaptureStatus(CaptureStatus),
+    CaptureEvent(CaptureEvent),
+    CaptureData(CaptureEpoch, PackedPacketOwned),
 }
 
 #[cfg(feature = "alloc")]
@@ -183,6 +263,8 @@ pub enum Command {
     SubscribeCaptureStatus,
     /// Снова запустить остановленный захват с последними подтверждёнными настройками.
     RetryCapture,
+    /// Посылать журнал захвата и маркировать пакеты эпохой на этом соединении.
+    SubscribeCaptureTimeline,
 }
 
 /// Формат на проводе: [4 байта BE длина payload] + [postcard payload]

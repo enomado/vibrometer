@@ -7,8 +7,11 @@ use std::task::{
 };
 
 use vibro_protocol::{
+    CaptureEvent,
     CaptureFault,
+    CapturePause,
     CapturePhase,
+    CaptureState,
     Command,
     Frame,
     FrameOwned,
@@ -294,7 +297,7 @@ fn next_frame(
     packets: &mut CapturePackets,
 ) -> Option<PackedPacketOwned> {
     let mut packed = [0; MAX_PACKED_BATCH_SIZE];
-    let packet = packets.next_packet(|| queue.pop_front(), &mut packed)?;
+    let (_, packet) = packets.next_packet(|| queue.pop_front(), &mut packed)?;
     let mut wire = [0; 4096];
     let payload = postcard::to_slice(&Frame::DataPacked(packet), &mut wire).unwrap();
     let FrameOwned::DataPacked(decoded) = postcard::from_bytes(payload).unwrap() else {
@@ -454,7 +457,7 @@ fn spi_fault_preserves_backlog_and_keyphasor_until_verified_reset() {
     capture.sample_read(true, 8_000);
     capture.sample_read(false, 16_000); // SPSC переполнена.
     capture.sample_read_failed(24_000); // RDATA не вернул сэмпл.
-    capture.discard_edge();
+    capture.discard_edge(24_001);
     assert!(capture.config().is_none());
     assert_eq!(
         capture.status().phase,
@@ -466,7 +469,7 @@ fn spi_fault_preserves_backlog_and_keyphasor_until_verified_reset() {
         if enqueued {
             marks.push_back(tick);
         }
-        capture.keyphasor_received(enqueued);
+        capture.keyphasor_received(enqueued, tick);
     }
     for tick in [56_000, 64_000] {
         let reset = capture.next_reset().unwrap();
@@ -571,6 +574,27 @@ fn readback_alone_does_not_renew_the_retry_budget() {
     assert!(capture.next_reset().is_none());
     assert_eq!(adc.resets, 2);
     assert_eq!(capture.status().losses.sample_spi, 3);
+    // Отказ на первом RDATA закрывает период даже при том же статусе Recovering.
+    let pauses: Vec<_> = std::iter::from_fn(|| capture.take_event())
+        .filter_map(|event| {
+            match event {
+                CaptureEvent::Transition {
+                    tick,
+                    state: CaptureState::Paused(reason),
+                } => Some((tick, reason)),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        pauses,
+        [
+            (0, CapturePause::Startup),
+            (100, CapturePause::Recovering(CaptureFault::Spi)),
+            (210, CapturePause::Recovering(CaptureFault::Spi)),
+            (310, CapturePause::Stopped(CaptureFault::Spi)),
+        ]
+    );
 }
 
 #[test]

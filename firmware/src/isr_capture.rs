@@ -13,6 +13,7 @@ use esp_hal::ram;
 use esp_hal::timer::systimer::SystemTimer;
 use heapless::spsc::Producer;
 use vibro_protocol::{
+    CaptureEvent,
     CaptureStatus,
     Command,
     KpEvent,
@@ -53,7 +54,7 @@ fn now_tick() -> u64 {
 fn pause_drdy(capture: &mut AdcCapture, control: &mut CaptureControl) {
     capture.adc.drdy.unlisten();
     if capture.adc.drdy.is_interrupt_set() {
-        control.discard_edge();
+        control.discard_edge(now_tick());
     }
     capture.adc.drdy.clear_interrupt();
 }
@@ -105,7 +106,7 @@ fn drdy_isr() {
             if st.kp_level {
                 st.kp_count += 1;
                 st.control
-                    .keyphasor_received(st.kp_producer.enqueue(KpEvent { tick }).is_ok());
+                    .keyphasor_received(st.kp_producer.enqueue(KpEvent { tick }).is_ok(), tick);
             }
         }
     });
@@ -185,6 +186,10 @@ pub(crate) fn capture_status() -> Option<CaptureStatus> {
             .as_ref()
             .map(|st| st.control.status())
     })
+}
+
+pub(crate) fn take_capture_event() -> Option<CaptureEvent> {
+    critical_section::with(|cs| ISR_STATE.borrow(cs).borrow_mut().as_mut()?.control.take_event())
 }
 
 pub(crate) fn take_isr_stats() -> (u32, u32, CaptureStatus) {

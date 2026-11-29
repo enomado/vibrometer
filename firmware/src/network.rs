@@ -61,7 +61,12 @@ pub async fn net_task(mut runner: Runner<'static, Interface>) {
 }
 
 /// Забрать доступные команды перед отправкой следующей порции сэмплов.
-async fn recv_commands(socket: &mut TcpSocket<'_>, commands: &mut CommandRx, status_subscribed: &mut bool) {
+async fn recv_commands(
+    socket: &mut TcpSocket<'_>,
+    commands: &mut CommandRx,
+    status_subscribed: &mut bool,
+    timeline_subscribed: &mut bool,
+) {
     // Единственный отправитель CMD_QUEUE. При занятом слоте команды ждут
     // в CommandRx/сокете, пока сеть продолжает отправлять накопленные данные.
     while !CMD_QUEUE.is_full() {
@@ -87,6 +92,7 @@ async fn recv_commands(socket: &mut TcpSocket<'_>, commands: &mut CommandRx, sta
         };
         match frame {
             Ok(Command::SubscribeCaptureStatus) => *status_subscribed = true,
+            Ok(Command::SubscribeCaptureTimeline) => *timeline_subscribed = true,
             Ok(cmd) => {
                 println!("cmd recv: {:?}", cmd);
                 CMD_QUEUE
@@ -140,6 +146,7 @@ pub async fn stream_loop(
 
     let remote = (SERVER_IP, SERVER_PORT);
     let mut packets = CapturePackets::new();
+    let mut pending_event = None;
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
         socket.set_timeout(Some(Duration::from_secs(30)));
@@ -156,13 +163,20 @@ pub async fn stream_loop(
         let mut body_buf = [0u8; 4096];
         let mut packed_samples = [0; MAX_PACKED_BATCH_SIZE];
         let mut status_subscribed = false;
+        let mut timeline_subscribed = false;
         let mut last_status = None;
 
         'connected: loop {
             if !socket.may_send() {
                 break 'connected;
             }
-            recv_commands(&mut socket, &mut commands, &mut status_subscribed).await;
+            recv_commands(
+                &mut socket,
+                &mut commands,
+                &mut status_subscribed,
+                &mut timeline_subscribed,
+            )
+            .await;
 
             if status_subscribed && let Some(status) = crate::isr_capture::capture_status() {
                 let now = Instant::now();
@@ -179,6 +193,23 @@ pub async fn stream_loop(
                 }
             }
 
+            if timeline_subscribed {
+                // Ограничиваем порцию журнала, чтобы после паузы TCP
+                // следующие команды и очереди данных тоже получили время.
+                for _ in 0..8 {
+                    let Some(event) = pending_event.or_else(crate::isr_capture::take_capture_event) else {
+                        break;
+                    };
+                    if let Err(e) = send_frame(&mut socket, &Frame::CaptureEvent(event), &mut body_buf).await
+                    {
+                        pending_event = Some(event);
+                        println!("tcp: write error {:?}", e);
+                        break 'connected;
+                    }
+                    pending_event = None;
+                }
+            }
+
             // Keyphasor-события — отправляем первыми (они привязаны ко времени).
             while let Some(kp) = kp_rx.dequeue() {
                 let frame = Frame::Keyphasor(kp);
@@ -188,11 +219,17 @@ pub async fn stream_loop(
                 }
             }
 
-            let Some(packet) = packets.next_packet(|| sample_rx.dequeue(), &mut packed_samples) else {
+            let Some((epoch, packet)) = packets.next_packet(|| sample_rx.dequeue(), &mut packed_samples)
+            else {
                 Timer::after(Duration::from_millis(10)).await;
                 continue;
             };
-            if let Err(e) = send_frame(&mut socket, &Frame::DataPacked(packet), &mut body_buf).await {
+            let frame = if timeline_subscribed {
+                Frame::CaptureData(epoch, packet)
+            } else {
+                Frame::DataPacked(packet)
+            };
+            if let Err(e) = send_frame(&mut socket, &frame, &mut body_buf).await {
                 println!("tcp: write error {:?}", e);
                 break 'connected;
             }

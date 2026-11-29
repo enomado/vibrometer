@@ -1,5 +1,6 @@
 use vibro_protocol::packing::pack_sample_ch0;
 use vibro_protocol::{
+    CaptureEpoch,
     MAX_PACKED_BATCH_SIZE,
     PACKED_CH0_SAMPLE_SIZE,
     PackedPacket,
@@ -9,10 +10,7 @@ use vibro_types::{
     PacketSeq,
 };
 
-use crate::ads1256_settings::Ads1256Settings;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct CaptureEpoch(u32);
+use super::ads1256_settings::Ads1256Settings;
 
 /// Снимок подтверждённых настроек. Эпоха отделяет также возврат к прежним
 /// настройкам, если между двумя паузами в очередь не попало ни одного сэмпла.
@@ -43,6 +41,10 @@ impl CaptureConfig {
 
     pub(crate) fn settings(self) -> Ads1256Settings {
         self.settings
+    }
+
+    pub(crate) fn epoch(self) -> CaptureEpoch {
+        self.epoch
     }
 
     pub(crate) fn next(self, settings: Ads1256Settings) -> Self {
@@ -82,7 +84,7 @@ impl CapturePackets {
         &mut self,
         mut dequeue: impl FnMut() -> Option<CapturedSample>,
         packed: &'a mut [u8; MAX_PACKED_BATCH_SIZE],
-    ) -> Option<PackedPacket<'a>> {
+    ) -> Option<(CaptureEpoch, PackedPacket<'a>)> {
         let first = self.pending.take().or_else(&mut dequeue)?;
         pack_sample_ch0(&mut packed[..PACKED_CH0_SAMPLE_SIZE], first.ch0, first.flags, 0);
         let mut len = PACKED_CH0_SAMPLE_SIZE;
@@ -103,12 +105,13 @@ impl CapturePackets {
         }
 
         self.seq = PacketSeq(self.seq.as_u32().wrapping_add(1));
-        Some(PackedPacket {
+        let packet = PackedPacket {
             seq:         self.seq,
             sample_rate: first.config.settings.rate,
             pga:         first.config.settings.pga,
             base_tick:   first.tick,
             samples:     &packed[..len],
-        })
+        };
+        Some((first.config.epoch(), packet))
     }
 }
