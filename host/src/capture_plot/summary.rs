@@ -288,44 +288,57 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                             period.label_with_interval_stats(intervals, &marks)
                         };
                         let row_size = egui::vec2(ui.available_width(), row_height);
-                        ui.allocate_ui_with_layout(row_size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            if let Some(gap) = period.longest_keyphasor_interval(&marks) {
-                                let link = format!("Макс. интервал меток · {:.9} с", gap.duration_seconds());
-                                let label = gap.to_string();
-                                if ui.link(link).on_hover_text(&label).clicked() {
-                                    let (from, to) = (*gap.ticks.start(), *gap.ticks.end());
+                        ui.allocate_ui_with_layout(
+                            row_size,
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let mut show_interval = |ticks: RangeInclusive<u64>, label| {
+                                    let (from, to) = ticks.into_inner();
                                     let times = capture_mark_times(&(from..to), &recording_ticks)
-                                        .expect("обе метки входят в границы записи");
+                                        .expect("обе границы интервала входят в запись");
                                     interval = Some(CaptureMark {
                                         from: times.start,
                                         to: times.end,
                                         label,
                                         is_warning: false,
                                     });
+                                };
+                                if let Some(gap) = period.longest_keyphasor_interval(&marks) {
+                                    let link =
+                                        format!("Макс. интервал меток · {:.9} с", gap.duration_seconds());
+                                    let label = gap.to_string();
+                                    if ui.link(link).on_hover_text(&label).clicked() {
+                                        show_interval(gap.ticks.clone(), label);
+                                    }
                                 }
-                            }
-                            if let Some(intervals) = intervals {
-                                if ui
-                                    .link(label)
-                                    .on_hover_text("Показать максимальный интервал на графике")
-                                    .clicked()
-                                {
-                                    let (from, to) = intervals.longest_interval().into_inner();
-                                    let times = capture_mark_times(&(from..to), &recording_ticks)
-                                        .expect("оба сэмпла входят в запись");
-                                    interval = Some(CaptureMark {
-                                        from:       times.start,
-                                        to:         times.end,
-                                        label:      format!(
-                                            "Максимальный интервал эпохи · тики соседних сэмплов {from}–{to}"
-                                        ),
-                                        is_warning: false,
-                                    });
+                                if let Some(intervals) = intervals {
+                                    let shortest = intervals.shortest_interval();
+                                    let link = format!(
+                                        "Мин. интервал сэмплов · {:.9} с",
+                                        shortest.duration_seconds()
+                                    );
+                                    let shortest_label = shortest.to_string();
+                                    if ui.link(link).on_hover_text(&shortest_label).clicked() {
+                                        show_interval(shortest.ticks, shortest_label);
+                                    }
+                                    if ui
+                                        .link(label)
+                                        .on_hover_text("Показать максимальный интервал на графике")
+                                        .clicked()
+                                    {
+                                        let ticks = intervals.longest_interval();
+                                        let label = format!(
+                                            "Максимальный интервал эпохи · тики соседних сэмплов {}–{}",
+                                            ticks.start(),
+                                            ticks.end(),
+                                        );
+                                        show_interval(ticks, label);
+                                    }
+                                } else {
+                                    ui.label(label);
                                 }
-                            } else {
-                                ui.label(label);
-                            }
-                        });
+                            },
+                        );
                         let first_saturated =
                             [(Channel::Ch0, "ch0"), (Channel::Ch1, "ch1")].map(|(channel, name)| {
                                 period

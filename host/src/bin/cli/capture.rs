@@ -60,6 +60,9 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             Some(interval) => writeln!(out, "    {interval}")?,
             None => writeln!(out, "    {NO_KEYPHASOR_INTERVAL}")?,
         }
+        if let Some(intervals) = intervals {
+            writeln!(out, "    {}", intervals.shortest_interval())?;
+        }
     }
     if let Some(issue) = issue {
         writeln!(out, "  Интервалы между сэмплами по эпохам неизвестны · {issue}")?;

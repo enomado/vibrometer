@@ -355,6 +355,7 @@ impl fmt::Display for IntervalTicks {
 #[derive(Clone, Copy)]
 pub struct SampleIntervalStats {
     p99:       IntervalTicks,
+    min_ticks: [u64; 2],
     max_ticks: [u64; 2],
 }
 
@@ -362,14 +363,25 @@ impl SampleIntervalStats {
     fn measure(samples: &[Sample]) -> Option<Self> {
         let mut intervals: Vec<_> = samples.windows(2).map(|w| w[1].tick - w[0].tick).collect();
         let (max_index, _) = intervals.iter().enumerate().max_by_key(|&(_, ticks)| ticks)?;
-        let max_ticks = [samples[max_index].tick, samples[max_index + 1].tick];
+        let (min_index, _) = intervals
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, ticks)| ticks)
+            .unwrap();
+        let pair = |index: usize| [samples[index].tick, samples[index + 1].tick];
         // Ранг p99 равен ceil(0,99·n). Выбираем элемент без полной сортировки.
         let index = intervals.len() - intervals.len() / 100 - 1;
         let (_, &mut p99, _) = intervals.select_nth_unstable(index);
         Some(Self {
-            p99: IntervalTicks(p99),
-            max_ticks,
+            p99:       IntervalTicks(p99),
+            min_ticks: pair(min_index),
+            max_ticks: pair(max_index),
         })
+    }
+
+    pub fn shortest_interval(&self) -> ShortestSampleInterval {
+        let [from, to] = self.min_ticks;
+        ShortestSampleInterval { ticks: from..=to }
     }
 
     pub fn longest_interval(&self) -> RangeInclusive<u64> {
@@ -385,6 +397,27 @@ impl fmt::Display for SampleIntervalStats {
             f,
             "интервалы между сэмплами · p99 {} · максимум {}",
             self.p99,
+            IntervalTicks(to - from),
+        )
+    }
+}
+
+pub struct ShortestSampleInterval {
+    pub ticks: RangeInclusive<u64>,
+}
+
+impl ShortestSampleInterval {
+    pub fn duration_seconds(&self) -> f64 {
+        (self.ticks.end() - self.ticks.start()) as f64 / SYSTIMER_HZ
+    }
+}
+
+impl fmt::Display for ShortestSampleInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (from, to) = (self.ticks.start(), self.ticks.end());
+        write!(
+            f,
+            "Минимальный интервал между сэмплами · тики {from}–{to} · {}",
             IntervalTicks(to - from),
         )
     }

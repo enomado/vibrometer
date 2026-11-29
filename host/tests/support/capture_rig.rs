@@ -228,6 +228,26 @@ pub(super) fn recording_with_epoch_keyphasor_intervals() -> Recording {
 }
 
 #[allow(dead_code)] // Общий сценарий сводки захвата для CLI и приёмника.
+pub(super) fn recording_with_shortest_sample_intervals() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let boundary = rec.samples.partition_point(|sample| sample.tick < BOUNDARY);
+    let first_pair = rec.samples.partition_point(|sample| sample.tick <= BASE + REV);
+    rec.samples[first_pair].tick = BASE + REV + 4_000;
+    rec.samples[boundary + 1].tick = BOUNDARY + 12_000;
+    // На стыке эпох интервал в 1000 тиков короче обоих минимумов.
+    rec.samples[boundary - 1].tick = BOUNDARY - 1_000;
+
+    let periods = &mut rec.capture.as_mut().unwrap().periods;
+    periods[0].ticks = BASE..=BOUNDARY - 1_000;
+    let mut last = periods[1].clone();
+    periods[1].ticks = BOUNDARY..=END - 16_000;
+    last.epoch = Some(CaptureEpoch(3));
+    last.ticks = END..=END;
+    periods.push(last);
+    rec
+}
+
+#[allow(dead_code)] // Общий сценарий сводки захвата для CLI и приёмника.
 pub(super) fn recording_with_epoch_saturation_counts() -> Recording {
     let mut rec = recording_with_gain_change();
     let boundary = rec.samples.partition_point(|sample| sample.tick < BOUNDARY);

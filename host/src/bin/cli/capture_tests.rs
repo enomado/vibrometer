@@ -234,6 +234,10 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
         ),
         "Пар соседних меток оборота в эпохе нет".to_string(),
         format!(
+            "Минимальный интервал между сэмплами · тики {BASE}–{} · 8000 тиков (0.000500000 с)",
+            BASE + 8000
+        ),
+        format!(
             "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
             BOUNDARY - 4000
         ),
@@ -242,6 +246,10 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
             "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)"
         ),
         "Пар соседних меток оборота в эпохе нет".to_string(),
+        format!(
+            "Минимальный интервал между сэмплами · тики {BOUNDARY}–{} · 16000 тиков (0.001000000 с)",
+            BOUNDARY + 16_000
+        ),
         "Принято меток оборота вне границ сэмплов эпох · 0".to_string(),
         "Потери, учтённые журналом в границах записи".to_string(),
         "В скобках указаны счётчики интервалов, пересекающих границы записи. Их вклад неизвестен."
@@ -343,6 +351,7 @@ fn capture_epoch_keyphasor_max_interval_cli() {
     let mut rows = out
         .lines()
         .map(str::trim)
+        .filter(|row| !row.starts_with("Минимальный интервал между сэмплами"))
         .skip_while(|row| !row.starts_with("Эпоха "));
     for (epoch, count, expected) in [
         (
@@ -377,6 +386,41 @@ fn capture_epoch_keyphasor_max_interval_cli() {
         rows.next(),
         Some("Принято меток оборота вне границ сэмплов эпох · 1")
     );
+}
+
+#[test]
+fn shortest_sample_interval_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    write_parquet(
+        &dir.path().join("001.parquet"),
+        &capture_rig::recording_with_shortest_sample_intervals(),
+    );
+    let out = read_capture_summary(dir.path());
+    let mut rows = out
+        .lines()
+        .map(str::trim)
+        .filter(|row| row.starts_with("Эпоха ") || row.starts_with("Минимальный интервал между сэмплами"));
+    for (epoch, from, to, duration) in [
+        (1, BASE + REV, BASE + REV + 4_000, "4000 тиков (0.000250000 с)"),
+        (2, BOUNDARY, BOUNDARY + 12_000, "12000 тиков (0.000750000 с)"),
+    ] {
+        assert!(
+            rows.next().unwrap().starts_with(&format!("Эпоха {epoch} ·")),
+            "{out}"
+        );
+        assert_eq!(
+            rows.next().unwrap(),
+            format!("Минимальный интервал между сэмплами · тики {from}–{to} · {duration}"),
+        );
+    }
+    let singleton = rows.next().unwrap();
+    assert!(singleton.starts_with("Эпоха 3 ·"), "{singleton}");
+    assert!(singleton.contains("· принято сэмплов 1 ·"), "{singleton}");
+    assert!(
+        singleton.ends_with("· интервалы между сэмплами не измерены"),
+        "{singleton}"
+    );
+    assert_eq!(rows.next(), None, "{out}");
 }
 
 #[test]

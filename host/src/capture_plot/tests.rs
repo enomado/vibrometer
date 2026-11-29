@@ -1084,6 +1084,54 @@ fn capture_plot_jumps_to_keyphasor_interval() {
 }
 
 #[test]
+fn shortest_sample_interval_navigation() {
+    let mut rec = capture_rig::recording_with_shortest_sample_intervals();
+    let selection = window_between(BOUNDARY, BOUNDARY + 6 * REV);
+    rec.selection = Some(selection.clone());
+    let window = window_between(BOUNDARY + REV, BOUNDARY + 7 * REV);
+    let rec = parquet_round_trip(&rec);
+    for (from, to, ticks, duration) in [
+        (BASE + REV, BASE + REV + 4_000, 4_000, "0.000250000 с"),
+        (BOUNDARY, BOUNDARY + 12_000, 12_000, "0.000750000 с"),
+    ] {
+        let link = format!("Мин. интервал сэмплов · {duration}");
+        let (app, output) = render_with_chart(rec.clone(), false, &[SUMMARY_TITLE, &link], |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                seconds(END, BASE),
+            );
+        });
+        let (start, end) = (seconds(from, BASE), seconds(to, BASE));
+        assert_eq!(app.chart.locked_cursor_t, Some(start.midpoint(end)));
+        let marker = app.chart.capture_focus.as_ref().unwrap();
+        assert_eq!((marker.from, marker.to), (start, end));
+        assert_eq!(
+            marker.label,
+            format!("Минимальный интервал между сэмплами · тики {from}–{to} · {ticks} тиков ({duration})")
+        );
+        assert!(
+            graph_lines(&output, egui::Color32::from_rgb(105, 170, 235))
+                .any(|(_, [left, right])| right.x - left.x > 3.1)
+        );
+        assert_eq!(
+            text_shapes(&output)
+                .filter(|shape| shape.galley.text().starts_with("Мин. интервал сэмплов"))
+                .count(),
+            2,
+        );
+        assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.channel, Channel::Ch1);
+        assert_eq!(estimate.window, window);
+        assert!(estimate.result.is_ok());
+    }
+}
+
+#[test]
 fn run_rpm_extrema_navigation() {
     let mut rec = legacy_recording(&recording_with_gain_change());
     // Шаг меток растёт на 400 тиков за оборот. Границы окна режут два оборота.
