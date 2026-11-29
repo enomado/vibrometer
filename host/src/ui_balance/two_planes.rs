@@ -57,6 +57,7 @@ use super::{
     run_row,
     show_iq_warning,
     show_rpm_warning,
+    show_saturation_warning,
     show_status,
     show_trial_response,
     trial_fields,
@@ -546,12 +547,13 @@ impl Panel {
         }
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
+            let acquisition = report.setup.acquisition;
             report.show(ui, &self.history);
             let initial_rpm = Some(report.measurements.initial[0].rpm);
             self.history.show(
                 ui,
                 |ui, runs, control| {
-                    match self.acquisition {
+                    match acquisition {
                         Acquisition::MoveSensor(channel) => {
                             for (support, run) in runs.refs().enumerate() {
                                 ui.horizontal_wrapped(|ui| {
@@ -568,8 +570,14 @@ impl Panel {
                         }
                     }
                     control.show_residuals(ui, report.measurements.initial);
-                    for (support, run) in control.measured.runs.iter().enumerate() {
+                    for (support, ((source, channel), run)) in runs
+                        .sources(acquisition)
+                        .into_iter()
+                        .zip(&control.measured.runs)
+                        .enumerate()
+                    {
                         let label = format!("Опора {}", support + 1);
+                        show_saturation_warning(ui, &label, source, channel, run);
                         show_iq_warning(ui, &label, run);
                         show_rpm_warning(ui, &label, initial_rpm, run.rpm);
                     }

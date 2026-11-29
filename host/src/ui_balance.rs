@@ -740,15 +740,17 @@ impl BalancePanel {
         }
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
+            let channel = report.setup.channel;
             report.show(ui, &self.history);
             self.history.show(
                 ui,
                 |ui, run, control| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(run.label());
-                        run.chart_links(ui, channels, run_action);
+                        run.chart_links(ui, RunChannels::Single(channel), run_action);
                     });
                     control.show_residual(ui, &report.initial);
+                    show_saturation_warning(ui, "Контрольный пуск", run, channel, &control.run);
                     show_iq_warning(ui, "Контрольный пуск", &control.run);
                     show_rpm_warning(ui, "Контрольный пуск", Some(report.initial.rpm), control.run.rpm);
                 },
@@ -2132,6 +2134,101 @@ mod tests {
     }
 
     #[test]
+    fn one_plane_history_warns_about_saturation_in_the_saved_window_and_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let clean = Selection {
+            t_from: 0.30,
+            t_to:   0.50,
+        };
+        let saturated = Selection {
+            t_from: 0.35,
+            t_to:   0.55,
+        };
+        let mut shared = Shared::new();
+        for (filename, amplitude) in [
+            ("010.parquet", 800.0),
+            ("011.parquet", 1200.0),
+            ("012.parquet", 150.0),
+            ("013.parquet", 300.0),
+        ] {
+            let mut rec = super::rig::recording(8, filename, 5, |psi| [0.0, amplitude * psi.cos()]);
+            if filename == "012.parquet" {
+                rec.samples[800].ch0.0 = 8_388_607;
+                rec.samples[200].ch1.0 = -8_388_608;
+            }
+            if filename == "013.parquet" {
+                rec.samples[700].ch1.0 = 8_388_607;
+                rec.samples[900].ch1.0 = -8_388_608;
+                rec.samples[1100].ch1.0 = 8_388_607;
+                rec.samples[1120].ch1.0 = -8_388_608;
+            }
+            let path = dir.join(filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let shared = Arc::new(Mutex::new(shared));
+        let mut ui = Harness::new(dir, shared.clone());
+        ui.click("Балансировка", 0);
+        ui.click("ch1", 0);
+        for index in 0..2 {
+            ui.view_run(index, Some(clean.clone()));
+            ui.click("Назначить", index);
+        }
+        ui.fill("Масса", "2");
+        ui.fill("Угол", "0");
+        for (index, window) in [(2, clean), (3, saturated)] {
+            ui.view_run(index, Some(window));
+            ui.click("Назначить", 2);
+            ui.fill("Масса", "1");
+            ui.fill("Угол", "180");
+            ui.click("Добавить контрольный пуск", 0);
+        }
+        let name = "Ротор CH1";
+        ui.name_session("Имя сеанса", name);
+        ui.click("Сохранить сеанс", 0);
+
+        let mut ui = Harness::new(dir, shared);
+        ui.click("Балансировка", 0);
+        ui.open_session(name);
+        let check = |output: &egui::FullOutput| {
+            assert!(text_shapes(output).any(|shape| shape.galley.job.text == "012.parquet · 0.300–0.500 с"));
+            assert_eq!(
+                history_saturation_warnings(output),
+                [
+                    "Контрольный пуск · 013.parquet · 0.350–0.550 с · ch1 · Насыщение ADS1256 · число предельных отсчётов 3"
+                ]
+            );
+        };
+        check(&ui.scroll_down("Рассчитать"));
+        ui.click("Контрольный пуск 1", 0);
+        check(&ui.frame(Vec::new()));
+        ui.scroll("Контрольный пуск 1", 400.0);
+        assert_copied_lines(
+            &ui.copy_balance_result(),
+            &["Контрольный пуск · 012.parquet · 0.300–0.500 с · ch1"],
+        );
+        ui.scroll_down("Рассчитать");
+        ui.click("Контрольный пуск 2", 0);
+        check(&ui.frame(Vec::new()));
+        ui.scroll("Контрольный пуск 2", 400.0);
+        assert_copied_lines(
+            &ui.copy_balance_result(),
+            &["Контрольный пуск · 013.parquet · 0.350–0.550 с · ch1"],
+        );
+    }
+
+    fn history_saturation_warnings(output: &egui::FullOutput) -> Vec<&str> {
+        text_shapes(output)
+            .map(|shape| shape.galley.job.text.as_str())
+            .filter(|label| {
+                (label.starts_with("Контрольный пуск · ") || label.starts_with("Опора "))
+                    && label.contains("Насыщение ADS1256")
+            })
+            .collect()
+    }
+
+    #[test]
     fn chart_and_balance_warn_about_iq_spread_at_constant_speed() {
         let dir = tempfile::tempdir().unwrap();
         let rec = super::rig::recording(1, "010.parquet", 5, |psi| {
@@ -3441,6 +3538,60 @@ mod tests {
         ui.open_session(name);
         assert_eq!(ui.copy_balance_result(), copied);
         assert_comparison(&ui.scroll_down("Рассчитать"));
+    }
+
+    #[test]
+    fn two_plane_history_warns_about_saturation_on_the_measured_support() {
+        for moved_sensor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let mut ui = two_plane_panel(dir, &TwoPlaneRig::new(), moved_sensor, [[0.0; 2]; 4]);
+            let shared = ui.app.shared.clone();
+            let controls = if moved_sensor { 6..8 } else { 3..4 };
+            {
+                let mut shared = shared.lock().unwrap();
+                let rec = &mut shared.recordings[controls.end - 1];
+                if moved_sensor {
+                    rec.samples[680].ch0.0 = 8_388_607;
+                    rec.samples[900].ch0.0 = -8_388_608;
+                    rec.samples[1120].ch0.0 = 8_388_607;
+                } else {
+                    rec.samples[600].ch1.0 = 8_388_607;
+                    rec.samples[1120].ch1.0 = -8_388_608;
+                }
+                let path = dir.join(&rec.filename);
+                write_parquet(&path, rec);
+                *rec = load_recording(&path, None);
+            }
+            for index in controls {
+                let selection = shared.lock().unwrap().recordings[index].selection.clone();
+                ui.view_run(index, selection);
+                ui.click("Назначить", index);
+            }
+            if moved_sensor {
+                ui.scroll_down("Контрольный · опора 2");
+            }
+            for (mass, angle) in [("3,5", "20"), ("2", "135")] {
+                ui.fill("Масса", mass);
+                ui.fill("Угол", angle);
+            }
+            ui.click("Добавить контрольный пуск", 0);
+            let name = "Ротор с двумя опорами";
+            ui.name_session("Имя сеанса", name);
+            ui.click("Сохранить сеанс", 0);
+
+            let mut ui = Harness::new(dir, shared);
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_session(name);
+            let output = ui.scroll("Рассчитать", -600.0);
+            let expected = if moved_sensor {
+                "Опора 2 · 037.parquet · 0.340–0.560 с · ch0 · Насыщение ADS1256 · число предельных отсчётов 3"
+            } else {
+                "Опора 2 · 036.parquet · 0.300–0.560 с · ch1 · Насыщение ADS1256 · число предельных отсчётов 2"
+            };
+            assert_eq!(history_saturation_warnings(&output), [expected]);
+        }
     }
 
     #[test]
