@@ -18,21 +18,25 @@ use vibro_receiver::balancing::{
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
 
+use super::sessions::{
+    Action,
+    Mode,
+    Picker,
+    SessionFile,
+    SessionName,
+};
 use super::{
     RunChannels,
     RunRef,
     RunSlot,
     RunSource,
     TrialLoad,
-    load_session,
     run_row,
-    save_session,
     show_status,
     trial_fields,
 };
 use crate::recording::Shared;
 
-const SESSION_FILENAME: &str = "balance-2planes-session.json";
 const CALIBRATION_LABELS: [&str; 3] = ["Начальный", "Пробный 1", "Пробный 2"];
 
 #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -250,6 +254,7 @@ pub(super) struct Panel {
     angles:      [String; 2],
     influence:   Option<InfluenceMatrix>,
     report:      Option<Report>,
+    sessions:    Picker,
     status:      Option<Result<String, String>>,
 }
 
@@ -280,15 +285,16 @@ impl Panel {
         Ok(())
     }
 
-    fn save(&self, dir: &Path) -> anyhow::Result<()> {
+    fn save(&self, dir: &Path, name: &SessionName) -> anyhow::Result<()> {
         let report = self.report.as_ref().context("Сначала рассчитайте коррекцию")?;
         let setup = self.setup()?;
         for run in setup.references() {
             run.check_file(dir)?;
         }
-        save_session(
+        self.sessions.write(
             dir,
-            SESSION_FILENAME,
+            Mode::TwoPlanes,
+            name,
             &Session {
                 setup,
                 influence: report.balance.influence.components(),
@@ -296,8 +302,8 @@ impl Panel {
         )
     }
 
-    fn load(&mut self, dir: &Path) -> anyhow::Result<()> {
-        let Session { setup, influence } = load_session(dir, SESSION_FILENAME)?;
+    fn load(&mut self, dir: &Path, file: &SessionFile) -> anyhow::Result<()> {
+        let Session { setup, influence } = file.read(dir, Mode::TwoPlanes)?;
         let influence = InfluenceMatrix::from_components(influence)?;
         for run in setup.references() {
             run.check_file(dir)?;
@@ -371,28 +377,21 @@ impl Panel {
             self.status = None;
         }
 
-        ui.horizontal(|ui| {
-            if ui.button("Рассчитать").clicked() {
-                self.status = self.calculate(dir, shared).err().map(|e| Err(format!("{e:#}")));
-            }
-            if ui
-                .add_enabled(self.report.is_some(), egui::Button::new("Сохранить JSON"))
-                .clicked()
-            {
-                self.status = Some(
-                    self.save(dir)
-                        .map(|()| format!("Сеанс сохранён в {SESSION_FILENAME}"))
-                        .map_err(|e| format!("Не удалось сохранить сеанс: {e:#}")),
-                );
-            }
-            if ui.button("Открыть JSON").clicked() {
-                self.status = Some(
-                    self.load(dir)
-                        .map(|()| format!("Сеанс загружен из {SESSION_FILENAME}"))
-                        .map_err(|e| format!("Не удалось открыть сеанс: {e:#}")),
-                );
-            }
-        });
+        let action = ui
+            .horizontal_wrapped(|ui| {
+                if ui.button("Рассчитать").clicked() {
+                    self.status = self.calculate(dir, shared).err().map(|e| Err(format!("{e:#}")));
+                }
+                self.sessions.ui(ui, dir, Mode::TwoPlanes, self.report.is_some())
+            })
+            .inner;
+        if let Some(action) = action {
+            let result = match &action {
+                Action::Save(name) => self.save(dir, name),
+                Action::Open(file) => self.load(dir, file),
+            };
+            self.status = Some(self.sessions.finish(Mode::TwoPlanes, action, result));
+        }
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
             report.show(ui);

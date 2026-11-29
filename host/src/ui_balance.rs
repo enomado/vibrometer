@@ -45,11 +45,17 @@ use vibro_types::{
     Rpm,
 };
 
+use self::sessions::{
+    Action,
+    Mode,
+    Picker,
+    SessionFile,
+    SessionName,
+};
 use crate::recording::Shared;
 
+mod sessions;
 mod two_planes;
-
-const SESSION_FILENAME: &str = "balance-session.json";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RunRef {
@@ -355,6 +361,7 @@ pub(crate) struct BalancePanel {
     angle:           String,
     influence:       Option<InfluenceCoefficient>,
     report:          Option<Report>,
+    sessions:        Picker,
     status:          Option<Result<String, String>>,
     show_two_planes: bool,
     two_planes:      two_planes::Panel,
@@ -373,6 +380,7 @@ impl BalancePanel {
             angle: String::new(),
             influence: None,
             report: None,
+            sessions: Picker::default(),
             status: None,
             show_two_planes: false,
             two_planes: two_planes::Panel::default(),
@@ -407,7 +415,7 @@ impl BalancePanel {
         Ok(())
     }
 
-    fn save(&self) -> anyhow::Result<()> {
+    fn save(&self, name: &SessionName) -> anyhow::Result<()> {
         let report = self.report.as_ref().context("Сначала рассчитайте коррекцию")?;
         let setup = self.setup()?;
         for run in setup.runs() {
@@ -417,11 +425,11 @@ impl BalancePanel {
             setup,
             influence: report.balance.influence.components(),
         };
-        save_session(&self.dir, SESSION_FILENAME, &session)
+        self.sessions.write(&self.dir, Mode::OnePlane, name, &session)
     }
 
-    fn load(&mut self) -> anyhow::Result<()> {
-        let Session { setup, influence } = load_session(&self.dir, SESSION_FILENAME)?;
+    fn load(&mut self, file: &SessionFile) -> anyhow::Result<()> {
+        let Session { setup, influence } = file.read(&self.dir, Mode::OnePlane)?;
         let influence = InfluenceCoefficient::from_components(influence)?;
         for run in setup.runs() {
             run.check_file(&self.dir)?;
@@ -525,46 +533,27 @@ impl BalancePanel {
             self.status = None;
         }
 
-        ui.horizontal(|ui| {
-            if ui.button("Рассчитать").clicked() {
-                self.status = self.calculate(shared).err().map(|e| Err(format!("{e:#}")));
-            }
-            let save = ui.add_enabled(self.report.is_some(), egui::Button::new("Сохранить JSON"));
-            if save.clicked() {
-                self.status = Some(
-                    self.save()
-                        .map(|()| format!("Сеанс сохранён в {SESSION_FILENAME}"))
-                        .map_err(|e| format!("Не удалось сохранить сеанс: {e:#}")),
-                );
-            }
-            if ui.button("Открыть JSON").clicked() {
-                self.status = Some(
-                    self.load()
-                        .map(|()| format!("Сеанс загружен из {SESSION_FILENAME}"))
-                        .map_err(|e| format!("Не удалось открыть сеанс: {e:#}")),
-                );
-            }
-        });
+        let action = ui
+            .horizontal_wrapped(|ui| {
+                if ui.button("Рассчитать").clicked() {
+                    self.status = self.calculate(shared).err().map(|e| Err(format!("{e:#}")));
+                }
+                self.sessions
+                    .ui(ui, &self.dir, Mode::OnePlane, self.report.is_some())
+            })
+            .inner;
+        if let Some(action) = action {
+            let result = match &action {
+                Action::Save(name) => self.save(name),
+                Action::Open(file) => self.load(file),
+            };
+            self.status = Some(self.sessions.finish(Mode::OnePlane, action, result));
+        }
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
             report.show(ui);
         }
     }
-}
-
-fn save_session(dir: &Path, filename: &str, session: &impl Serialize) -> anyhow::Result<()> {
-    // Сначала записываем JSON целиком, затем заменяем предыдущий сеанс.
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(temp.as_file_mut(), session)?;
-    temp.as_file().sync_all()?;
-    temp.persist(dir.join(filename))?;
-    Ok(())
-}
-
-fn load_session<T: serde::de::DeserializeOwned>(dir: &Path, filename: &str) -> anyhow::Result<T> {
-    let path = dir.join(filename);
-    let json = fs::read(&path).with_context(|| format!("не удалось открыть {}", path.display()))?;
-    serde_json::from_slice(&json).context("не удалось прочитать JSON сеанса")
 }
 
 fn trial_fields(ui: &mut egui::Ui, label: &str, mass: &mut String, angle: &mut String) -> bool {
@@ -762,6 +751,9 @@ mod tests {
     use super::*;
     use crate::VibroApp;
 
+    const LEGACY_ONE_PLANE: &str = "balance-session.json";
+    const LEGACY_TWO_PLANES: &str = "balance-2planes-session.json";
+
     struct Harness {
         app:   VibroApp,
         ctx:   egui::Context,
@@ -815,6 +807,29 @@ mod tests {
                     },
                 ]);
             }
+        }
+
+        fn name_session(&mut self, current: &str, name: &str) {
+            self.click(current, 0);
+            self.frame(vec![
+                egui::Event::Key {
+                    key:          egui::Key::A,
+                    physical_key: None,
+                    pressed:      true,
+                    repeat:       false,
+                    modifiers:    egui::Modifiers::COMMAND,
+                },
+                egui::Event::Text(name.into()),
+            ]);
+        }
+
+        fn open_session(&mut self, name: &str) {
+            self.click("Открыть сеанс", 0);
+            self.click(name, 0);
+        }
+
+        fn open_legacy(&mut self, filename: &str) {
+            self.open_session(&format!("Прежний JSON ({filename})"));
         }
 
         fn view_run(&mut self, index: usize, selection: Option<Selection>) {
@@ -1008,11 +1023,13 @@ mod tests {
         assert!(contains(&panel, "Корректирующий груз"));
         assert!(ui.app.balance.report.is_some());
 
-        ui.click("Сохранить JSON", 0);
-        let mut session: Session = load_session(dir, SESSION_FILENAME).unwrap();
+        ui.name_session("Имя сеанса", "Рабочий");
+        ui.click("Сохранить сеанс", 0);
+        let mut session: Session =
+            serde_json::from_slice(&fs::read(dir.join("balance-session--Рабочий.json")).unwrap()).unwrap();
         session.setup.initial.window = crossing;
-        save_session(dir, SESSION_FILENAME, &session).unwrap();
-        ui.click("Открыть JSON", 0);
+        fs::write(dir.join(LEGACY_ONE_PLANE), serde_json::to_vec(&session).unwrap()).unwrap();
+        ui.open_legacy(LEGACY_ONE_PLANE);
         let panel = ui.frame(Vec::new());
         assert!(contains(&panel, "Сеанс загружен"));
         assert!(contains(&panel, "Пуск отклонён"));
@@ -1210,10 +1227,17 @@ mod tests {
             t_to:   0.5,
         };
         let mut shared = Shared::new();
-        for (name, masses) in [
-            ("010.parquet", vec![unbalance]),
-            ("011.parquet", vec![unbalance, trial]),
-            ("012.parquet", vec![unbalance, installed]),
+        let second_rig = Rig {
+            gain: 210.0,
+            lag_deg: 65.0,
+            ..rig
+        };
+        for (rig, name, masses) in [
+            (rig, "010.parquet", vec![unbalance]),
+            (rig, "011.parquet", vec![unbalance, trial]),
+            (rig, "012.parquet", vec![unbalance, installed]),
+            (second_rig, "014.parquet", vec![unbalance]),
+            (second_rig, "015.parquet", vec![unbalance, trial]),
         ] {
             let mut recording = rig.recording(&masses, 8, name);
             recording.selection = Some(window.clone());
@@ -1264,15 +1288,54 @@ mod tests {
         assert_eq!(report.initial.vector, selected);
         let output = ui.frame(Vec::new());
         assert!(text_shapes(&output).any(|s| s.galley.job.text.contains("Оценка погрешности по оборотам")));
-        ui.click("Сохранить JSON", 0);
-        let path = dir.join(SESSION_FILENAME);
-        let session: Session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let first = "Ротор А";
+        let second = "Ротор Б";
+        ui.name_session("Имя сеанса", first);
+        ui.click("Сохранить сеанс", 0);
+        let path = dir.join("balance-session--Ротор А.json");
+        let original = fs::read(&path).unwrap();
+        let session: Session = serde_json::from_slice(&original).unwrap();
         assert_eq!(session.setup.initial.window, initial_window);
+        for (recording, slot) in [(3, 0), (4, 1)] {
+            ui.view_run(recording, None);
+            ui.click("Назначить", slot);
+        }
+        ui.click("Рассчитать", 0);
+        ui.name_session(first, second);
+        ui.click("Сохранить сеанс", 0);
+        let other: Session =
+            serde_json::from_slice(&fs::read(dir.join("balance-session--Ротор Б.json")).unwrap()).unwrap();
+        assert_eq!(other.setup.initial.filename, "014.parquet");
+        assert_eq!(other.setup.with_trial.filename, "015.parquet");
+        assert_ne!(other.influence, session.influence);
+        ui.name_session(second, first);
+        ui.click("Сохранить сеанс", 0);
+        assert!(
+            matches!(&ui.app.balance.status, Some(Err(error)) if error.contains("с таким именем уже есть"))
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
 
         // Открываем сохранённую калибровку в новом экземпляре приёмника.
         let mut ui = Harness::new(dir, shared);
         ui.click("Балансировка", 0);
-        ui.click("Открыть JSON", 0);
+        for (name, saved) in [(first, &session), (second, &other), (first, &session)] {
+            ui.open_session(name);
+            let balance = &ui.app.balance;
+            assert_eq!(balance.initial.assigned.as_ref(), Some(&saved.setup.initial));
+            assert_eq!(
+                balance.with_trial.assigned.as_ref(),
+                Some(&saved.setup.with_trial)
+            );
+            for (restored, saved) in balance
+                .influence
+                .unwrap()
+                .components()
+                .into_iter()
+                .zip(saved.influence)
+            {
+                assert!((restored - saved).abs() < 1e-12);
+            }
+        }
         let output = ui.frame(Vec::new());
         assert_eq!(
             text_shapes(&output)
@@ -1324,12 +1387,12 @@ mod tests {
             );
         }
 
-        ui.click("Сохранить JSON", 0);
+        ui.click("Обновить сеанс", 0);
         let mut session: Session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         // Проверяем, что при открытии α берётся из JSON, даже если его можно пересчитать по записям.
         session.influence = session.influence.map(|part| 2.0 * part);
-        fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
-        ui.click("Открыть JSON", 0);
+        fs::write(dir.join(LEGACY_ONE_PLANE), serde_json::to_vec(&session).unwrap()).unwrap();
+        ui.open_legacy(LEGACY_ONE_PLANE);
         ui.click("Рассчитать", 0);
         let trim = ui
             .app
@@ -1344,7 +1407,7 @@ mod tests {
         assert_correction(trim, 0.25, 20.0);
 
         fs::remove_file(dir.join("012.parquet")).unwrap();
-        ui.click("Открыть JSON", 0);
+        ui.open_legacy(LEGACY_ONE_PLANE);
         assert!(
             matches!(&ui.app.balance.status, Some(Err(error)) if error.contains("012.parquet") && error.contains("недоступна"))
         );
@@ -1403,8 +1466,9 @@ mod tests {
         let output = ui.scroll_down("Рассчитать");
         assert_rendered_weight(&output, "Корректирующий груз в плоскости 1", 4.0, 20.0);
         assert_rendered_weight(&output, "Корректирующий груз в плоскости 2", 2.5, 135.0);
-        ui.click("Сохранить JSON", 0);
-        let path = dir.join("balance-2planes-session.json");
+        ui.name_session("Имя сеанса", "Ротор В");
+        ui.click("Сохранить сеанс", 0);
+        let path = dir.join("balance-2planes-session--Ротор В.json");
         let mut session: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let initial = &session["setup"]["calibration"][0];
         assert_eq!(initial["first"]["filename"], "030.parquet");
@@ -1415,7 +1479,7 @@ mod tests {
         let mut ui = Harness::new(dir, shared);
         ui.click("Балансировка", 0);
         ui.click("Две плоскости", 0);
-        ui.click("Открыть JSON", 0);
+        ui.open_session("Ротор В");
         let output = ui.frame(Vec::new());
         assert_eq!(
             text_shapes(&output)
@@ -1433,15 +1497,15 @@ mod tests {
         assert!(text_shapes(&output).any(|shape| shape.galley.job.text.starts_with("Остаток")));
         assert_rendered_weight(&output, "Докоррекция в плоскости 1", 0.5, 20.0);
         assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.5, 135.0);
-        ui.click("Сохранить JSON", 0);
+        ui.click("Обновить сеанс", 0);
         session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let mut matrix: [[[f64; 2]; 2]; 2] = serde_json::from_value(session["influence"].clone()).unwrap();
         for component in matrix.iter_mut().flatten().flatten() {
             *component *= 2.0;
         }
         session["influence"] = serde_json::to_value(matrix).unwrap();
-        fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
-        ui.click("Открыть JSON", 0);
+        fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+        ui.open_legacy(LEGACY_TWO_PLANES);
         ui.click("Рассчитать", 0);
         let output = ui.scroll_down("Рассчитать");
         assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.25, 135.0);
