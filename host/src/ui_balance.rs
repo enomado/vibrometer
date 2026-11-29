@@ -29,7 +29,6 @@ use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     CorrectionUncertainty,
     TrialResponse,
-    residual_prediction_spreads,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
@@ -971,7 +970,7 @@ impl Report {
             .map(|[loads]| -> anyhow::Result<_> {
                 let installed = installed_weights(loads)?;
                 self.balance
-                    .predict_control(&self.initial, &self.with_trial, &run, self.trial, &installed)
+                    .predict_control(&self.initial, &self.with_trial, self.trial, &installed)
                     .context("Прогноз контрольного пуска")
             })
             .transpose()?;
@@ -1075,14 +1074,9 @@ impl Report {
         let predicted = Load::parse(&load.mass, &load.angle)
             .and_then(Load::weight)
             .and_then(|weight| {
-                let vector = self.balance.influence.predict_residual(initial, [weight])?;
-                let [spread] = residual_prediction_spreads(
-                    &[self.initial],
-                    &[[self.with_trial]],
-                    [self.trial],
-                    [&[weight]],
-                );
-                Ok(ResidualPrediction { vector, spread })
+                Ok(self
+                    .balance
+                    .predict_control(&self.initial, &self.with_trial, self.trial, &[weight])?)
             });
         match predicted {
             Ok(prediction) => {
@@ -1199,12 +1193,16 @@ mod tests {
         window_between,
     };
     use super::control_history_rig::{
+        ONE_PLANE_PREDICTION_PHASE_ROWS,
         PHASE_ROWS,
         TWO_PLANE_PHASE_ROWS,
         adjacent_control_interval,
+        assert_two_plane_prediction_phases,
         write_adjacent_control,
+        write_one_plane_prediction_history,
         write_phase_history,
         write_two_plane_phase_history,
+        write_two_plane_prediction_history,
     };
     use super::rig::{
         Mass,
@@ -1704,10 +1702,18 @@ mod tests {
         assert_eq!(ui.app.editing_comment, "Пробный груз");
         ui.app.flush_selection();
         assert_eq!(load_recording(&path, None).selection.as_ref(), Some(&original));
-        ui.click("010", 0);
+        let select_recording = |ui: &mut Harness, number: &str| {
+            let output = ui.frame(Vec::new());
+            let label = format!("{number} · ");
+            let row = text_shapes(&output)
+                .find(|shape| shape.galley.text().starts_with(&label))
+                .unwrap_or_else(|| panic!("запись {number} отсутствует"));
+            ui.click_at(row.visual_bounding_rect().center());
+        };
+        select_recording(&mut ui, "010");
         assert_eq!(ui.app.view_recording, Some(1));
         assert_eq!(load_recording(&path, None).selection.as_ref(), Some(&original));
-        ui.click("011", 0);
+        select_recording(&mut ui, "011");
         ui.frame(Vec::new());
         assert_eq!(ui.app.chart.visible_selection(), Some(&original));
         assert_eq!(ui.app.run_estimate.as_ref().unwrap().channel, Channel::Ch0);
@@ -3509,6 +3515,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compare_control_prediction_phase_one_plane_panel() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = write_one_plane_prediction_history(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        let output = ui.scroll("Рассчитать", -750.0);
+        let phases: Vec<_> = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|row| row.starts_with("Фазы остатка 1×"))
+            .collect();
+        assert_eq!(phases, ONE_PLANE_PREDICTION_PHASE_ROWS);
+    }
+
     fn assert_adjacent_rpm_mismatch(output: &egui::FullOutput, prefix: &str, warning: egui::Color32) {
         let mut lines = text_shapes(output)
             .filter_map(|shape| shape.galley.text().strip_prefix(prefix).map(|text| (shape, text)));
@@ -3556,6 +3585,33 @@ mod tests {
                     assert_eq!(phases, rows);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn compare_control_prediction_phase_two_plane_panel() {
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let session = write_two_plane_prediction_history(dir, acquisition);
+            fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_legacy(LEGACY_TWO_PLANES);
+            let output = ui.scroll("Рассчитать", -650.0);
+            let phases: Vec<_> = text_shapes(&output)
+                .map(|shape| shape.galley.text())
+                .filter(|row| row.starts_with("Фазы остатка 1×"))
+                .collect();
+            assert_two_plane_prediction_phases(&phases, acquisition);
         }
     }
 
@@ -4716,7 +4772,7 @@ mod tests {
         ui.click("Две плоскости", 0);
         ui.open_session(name);
         assert_eq!(ui.copy_balance_result(), copied);
-        let output = ui.scroll_down("Рассчитать");
+        let output = ui.scroll("Рассчитать", -500.0);
         assert_comparison(&output);
         assert_copied_comparisons(&copied, &output, 2);
     }
@@ -4765,7 +4821,7 @@ mod tests {
             ui.click("Балансировка", 0);
             ui.click("Две плоскости", 0);
             ui.open_session(name);
-            let output = ui.scroll("Рассчитать", -600.0);
+            let output = ui.scroll("Рассчитать", -690.0);
             let expected = if moved_sensor {
                 "Опора 2 · 037.parquet · 0.340–0.560 с · ch0 · Насыщение ADS1256 · число предельных отсчётов 3"
             } else {
@@ -4865,7 +4921,7 @@ mod tests {
         assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 23.23);
         assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 20.38);
         assert!(!copied.contains("036.parquet") && !copied.contains("037.parquet"));
-        let output = ui.scroll("Контрольный пуск 1", -600.0);
+        let output = ui.scroll("Контрольный пуск 1", -700.0);
         let comparisons = assert_copied_comparisons(&copied, &output, 2);
         // Амплитуды из геометрии стенда для оставшихся 0,5/0,5 г и 0,2/0,1 г.
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0, 23.23]);

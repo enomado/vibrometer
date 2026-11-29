@@ -388,7 +388,7 @@ pub(super) fn show_residual_comparison(
             "Ожидаемый 1× · {support_label}{}",
             vector_text(expected.vector)
         ));
-        let comparison = ResidualComparison::between(measured, expected.vector, expected.spread);
+        let comparison = ResidualComparison::between(control, expected);
         let label = egui::RichText::new(format!(
             "Расхождение 1× · {support_label}{} · разброс по оборотам {:.2} LSB при PGA 1 · {}",
             text(comparison.difference),
@@ -402,6 +402,11 @@ pub(super) fn show_residual_comparison(
         };
         ui.label(label)
             .on_hover_text("Модуль разности векторов 1× и оценка её разброса по IQ отдельных оборотов.");
+        ui.label(format!(
+            "Фазы остатка 1× · {support_label}прогноз → измерение · {}",
+            comparison.phase,
+        ))
+        .on_hover_text("Интервал прогноза по разбросу IQ калибровочных пусков, интервал измерения по разбросу IQ контрольного пуска.");
     }
     let comparison = AmplitudeComparison::between(initial, control);
     show_amplitude_comparison(ui, amplitude_comparison_text(support, &comparison), &comparison);

@@ -5,11 +5,9 @@ use std::sync::Mutex;
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::balance::influence::{
-    BalanceError,
     InfluenceMatrix,
     TrialWeight,
 };
-use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::session::{
     Acquisition,
     Installed,
@@ -28,7 +26,6 @@ use vibro_receiver::balancing::session::{
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     TrialResponse,
-    residual_prediction_spreads,
 };
 use vibro_receiver::balancing::{
     ResidualPrediction,
@@ -528,13 +525,6 @@ impl Report {
         Ok(())
     }
 
-    fn predict_residual(&self, loads: [&[TrialWeight]; 2]) -> Result<[VibroVector; 2], BalanceError> {
-        self.balance.influence.predict_residual(
-            self.measurements.initial.map(|run| run.vector),
-            loads.map(|loads| loads.iter().copied()),
-        )
-    }
-
     fn measure_control(
         &self,
         runs: &RunRefs,
@@ -549,12 +539,7 @@ impl Report {
             .map(|[first, second]| -> anyhow::Result<_> {
                 let installed = [installed_weights(first)?, installed_weights(second)?];
                 self.measurements
-                    .predict_control(
-                        &control,
-                        self.weights,
-                        influence,
-                        installed.each_ref().map(Vec::as_slice),
-                    )
+                    .predict_control(self.weights, influence, installed.each_ref().map(Vec::as_slice))
                     .context("Прогноз контрольного пуска")
             })
             .transpose()?;
@@ -693,22 +678,17 @@ impl Report {
         }
         let predicted = loads.parse().and_then(|[first, second]| {
             let installed = [installed_weights(&first)?, installed_weights(&second)?];
-            let loads = installed.each_ref().map(Vec::as_slice);
-            let vectors = self.predict_residual(loads)?;
-            let spreads = residual_prediction_spreads(
-                &self.measurements.initial,
-                &self.measurements.trials,
+            Ok(self.measurements.predict_control(
                 self.weights,
-                loads,
-            );
-            Ok(vectors
-                .into_iter()
-                .zip(spreads)
-                .map(|(vector, spread)| ResidualPrediction { vector, spread }))
+                self.balance.influence,
+                installed.each_ref().map(Vec::as_slice),
+            )?)
         });
         match predicted {
             Ok(predictions) => {
-                for (i, (prediction, initial)) in predictions.zip(self.measurements.initial).enumerate() {
+                for (i, (prediction, initial)) in
+                    predictions.into_iter().zip(self.measurements.initial).enumerate()
+                {
                     show_prediction_preview(prediction, ui, Some(i + 1), initial.vector.amplitude);
                 }
             }

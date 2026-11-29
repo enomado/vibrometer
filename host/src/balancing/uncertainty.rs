@@ -14,6 +14,7 @@ use vibro_types::{
 
 use super::{
     MAX_BALANCE_RPM_CHANGE,
+    ResidualPrediction,
     relative_rpm_change,
 };
 use crate::run_estimate::RunMeasurement;
@@ -127,10 +128,10 @@ enum PhaseInterval {
 }
 
 impl PhaseInterval {
-    fn from_run(run: &RunMeasurement) -> Self {
-        disk_phase_half_width(run.vector.amplitude, run.iq_std).map_or(Self::Undefined, |half_width| {
+    fn around(vector: VibroVector, radius: f64) -> Self {
+        disk_phase_half_width(vector.amplitude, radius).map_or(Self::Undefined, |half_width| {
             Self::Bounded {
-                center: AngleRad::new(run.vector.phase),
+                center: AngleRad::new(vector.phase),
                 half_width,
             }
         })
@@ -161,8 +162,8 @@ pub struct PhaseComparison {
 impl PhaseComparison {
     fn between(before: &RunMeasurement, after: &RunMeasurement) -> Self {
         Self {
-            before: PhaseInterval::from_run(before),
-            after:  PhaseInterval::from_run(after),
+            before: PhaseInterval::around(before.vector, before.iq_std),
+            after:  PhaseInterval::around(after.vector, after.iq_std),
         }
     }
 }
@@ -243,17 +244,24 @@ impl AdjacentControlComparison {
     }
 }
 
-/// Расхождение контрольного 1× и прогнозного 1× в LSB при PGA 1.
+/// Сравнение измеренного и прогнозного остатка 1×.
 pub struct ResidualComparison {
+    /// Модуль разности и радиус её разброса в LSB при PGA 1.
     pub difference: f64,
     pub spread:     f64,
+    /// Угловые интервалы в порядке «прогноз → измерение».
+    pub phase:      PhaseComparison,
 }
 
 impl ResidualComparison {
-    pub fn between(measured: VibroVector, expected: VibroVector, spread: f64) -> Self {
+    pub fn between(measured: &RunMeasurement, expected: ResidualPrediction) -> Self {
         Self {
-            difference: (measured - expected).amplitude,
-            spread,
+            difference: (measured.vector - expected.vector).amplitude,
+            spread:     measured.iq_std + expected.spread,
+            phase:      PhaseComparison {
+                before: PhaseInterval::around(expected.vector, expected.spread),
+                after:  PhaseInterval::around(measured.vector, measured.iq_std),
+            },
         }
     }
 
@@ -268,31 +276,6 @@ impl ResidualComparison {
             "в пределах разброса"
         }
     }
-}
-
-/// Радиус разброса разности «измерение − прогноз» в LSB при PGA 1.
-pub fn control_residual_spread(
-    initial: &RunMeasurement,
-    with_trial: &RunMeasurement,
-    control: &RunMeasurement,
-    trial: TrialWeight,
-    installed: &[TrialWeight],
-) -> f64 {
-    let [spread] = control_residual_spreads(&[*initial], &[[*with_trial]], &[*control], [trial], [installed]);
-    spread
-}
-
-/// Радиусы разброса разности «измерение − прогноз» на каждой опоре, в LSB при PGA 1.
-/// Пробные пуски и установленные грузы упорядочены по плоскостям.
-pub fn control_residual_spreads<const N: usize>(
-    initial: &[RunMeasurement; N],
-    trials: &[[RunMeasurement; N]; N],
-    control: &[RunMeasurement; N],
-    weights: [TrialWeight; N],
-    installed: [&[TrialWeight]; N],
-) -> [f64; N] {
-    let predicted = residual_prediction_spreads(initial, trials, weights, installed);
-    std::array::from_fn(|support| predicted[support] + control[support].iq_std)
 }
 
 /// Радиусы разброса прогноза 1× на каждой опоре, в LSB при PGA 1.

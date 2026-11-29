@@ -15,12 +15,16 @@ use capture_rig::{
     window_between,
 };
 use control_history_rig::{
+    ONE_PLANE_PREDICTION_PHASE_ROWS,
     PHASE_ROWS,
     TWO_PLANE_PHASE_ROWS,
     adjacent_control_interval,
+    assert_two_plane_prediction_phases,
     write_adjacent_control,
+    write_one_plane_prediction_history,
     write_phase_history,
     write_two_plane_phase_history,
+    write_two_plane_prediction_history,
 };
 use rig::{
     Mass,
@@ -441,6 +445,50 @@ fn compare_adjacent_control_phases_cli() {
 }
 
 #[test]
+fn compare_control_prediction_phase_one_plane() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write_one_plane_prediction_history(dir);
+    let history = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME, "--history"]));
+    let phases: Vec<_> = history
+        .lines()
+        .filter(|row| row.starts_with("Фазы остатка 1×"))
+        .collect();
+    assert_eq!(phases, ONE_PLANE_PREDICTION_PHASE_ROWS);
+
+    let direct = |extra: &[&str]| {
+        let mut args = vec![
+            "10",
+            "11",
+            "--trial-mass",
+            "2",
+            "--trial-angle",
+            "0",
+            "--channel",
+            "ch1",
+        ];
+        args.extend(extra);
+        assert_success(cli(dir, &args))
+    };
+    for ((number, installed), row) in [("12", "2,0"), ("13", "2,0"), ("14", "2,0"), ("15", "1,0")]
+        .into_iter()
+        .zip(ONE_PLANE_PREDICTION_PHASE_ROWS)
+    {
+        let output = direct(&["--control", number, "--installed", installed]);
+        let phases: Vec<_> = output
+            .lines()
+            .filter(|row| row.starts_with("Фазы остатка 1×"))
+            .collect();
+        assert_eq!(phases, [row]);
+    }
+    let without_prediction = direct(&["--control", "12"]);
+    assert!(
+        !without_prediction.contains("Фазы остатка 1×"),
+        "{without_prediction}"
+    );
+}
+
+#[test]
 fn replay_session_history_one_plane_reports_missing_run_after_calibration() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -824,6 +872,22 @@ fn compare_adjacent_control_phases_two_plane() {
 }
 
 #[test]
+fn compare_control_prediction_phase_two_plane() {
+    for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = write_two_plane_prediction_history(dir, acquisition);
+        write_two_plane_session(dir, &session);
+        let output = assert_success(cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME]));
+        let phases: Vec<_> = output
+            .lines()
+            .filter(|row| row.starts_with("Фазы остатка 1×"))
+            .collect();
+        assert_two_plane_prediction_phases(&phases, acquisition);
+    }
+}
+
+#[test]
 fn replay_session_history_two_plane_reports_missing_run_and_support() {
     for (acquisition, filename, supports) in [
         (Acquisition::Together, "038.parquet", "Опоры 1 и 2"),
@@ -1200,7 +1264,11 @@ fn two_plane_control_prediction() {
         );
         let remaining_lines: Vec<_> = wrong
             .lines()
-            .filter(|line| !line.starts_with("Ожидаемый 1×") && !line.starts_with("Расхождение 1×"))
+            .filter(|line| {
+                !["Ожидаемый 1×", "Расхождение 1×", "Фазы остатка 1×"]
+                    .iter()
+                    .any(|label| line.starts_with(label))
+            })
             .collect();
         assert_eq!(remaining_lines, legacy.lines().collect::<Vec<_>>());
 
@@ -1443,7 +1511,11 @@ fn one_plane_control_prediction() {
 
         let previous_lines: Vec<_> = stdout
             .lines()
-            .filter(|line| !line.starts_with("Ожидаемый 1×") && !line.starts_with("Расхождение 1×"))
+            .filter(|line| {
+                !["Ожидаемый 1×", "Расхождение 1×", "Фазы остатка 1×"]
+                    .iter()
+                    .any(|label| line.starts_with(label))
+            })
             .collect();
         assert_eq!(previous_lines, legacy.lines().collect::<Vec<_>>());
     }

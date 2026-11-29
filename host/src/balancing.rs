@@ -52,9 +52,8 @@ pub mod uncertainty;
 
 use self::uncertainty::{
     CorrectionUncertainty,
-    control_residual_spread,
-    control_residual_spreads,
     propagate,
+    residual_prediction_spreads,
 };
 
 pub const MAX_BALANCE_RPM_CHANGE: f64 = 0.01;
@@ -119,6 +118,7 @@ pub struct OnePlaneBalance {
 #[derive(Clone, Copy)]
 pub struct ResidualPrediction {
     pub vector: VibroVector,
+    /// Радиус разброса прогноза по калибровочным пускам в LSB при PGA 1.
     pub spread: f64,
 }
 
@@ -160,14 +160,13 @@ impl OnePlaneBalance {
         &self,
         initial: &RunMeasurement,
         with_trial: &RunMeasurement,
-        control: &RunMeasurement,
         trial: TrialWeight,
         installed: &[TrialWeight],
     ) -> Result<ResidualPrediction, BalanceError> {
         let vector = self
             .influence
             .predict_residual(initial.vector, installed.iter().copied())?;
-        let spread = control_residual_spread(initial, with_trial, control, trial, installed);
+        let [spread] = residual_prediction_spreads(&[*initial], &[[*with_trial]], [trial], [installed]);
         Ok(ResidualPrediction { vector, spread })
     }
 
@@ -290,7 +289,6 @@ impl TwoPlaneMeasurements {
 
     pub fn predict_control(
         &self,
-        control: &[RunMeasurement; 2],
         weights: [TrialWeight; 2],
         influence: InfluenceMatrix,
         installed: [&[TrialWeight]; 2],
@@ -299,7 +297,7 @@ impl TwoPlaneMeasurements {
             self.initial.map(|run| run.vector),
             installed.map(|loads| loads.iter().copied()),
         )?;
-        let spreads = control_residual_spreads(&self.initial, &self.trials, control, weights, installed);
+        let spreads = residual_prediction_spreads(&self.initial, &self.trials, weights, installed);
         Ok(std::array::from_fn(|i| {
             ResidualPrediction {
                 vector: vectors[i],

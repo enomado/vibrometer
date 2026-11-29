@@ -2,10 +2,14 @@ use std::path::Path;
 
 use vibro_receiver::balancing::session::{
     Acquisition,
+    ControlIndex,
     Entry,
+    Load,
     OnePlaneSession,
+    OnePlaneSetup,
     RunRef,
     RunRefs,
+    SavedHistory,
     TwoPlaneSession,
 };
 use vibro_receiver::order_tracking::Channel;
@@ -13,7 +17,11 @@ use vibro_receiver::recording_file::{
     Selection,
     write_parquet,
 };
-use vibro_types::SampleRateHz;
+use vibro_types::{
+    AngleDeg,
+    MassGrams,
+    SampleRateHz,
+};
 
 use super::rig::recording;
 use super::session_rig;
@@ -52,8 +60,9 @@ fn write_control(dir: &Path, number: u32, signal: [[f64; 3]; 2], half_speed: boo
         t_from: 0.30 * rate_factor as f64,
         t_to:   0.56 * rate_factor as f64,
     };
+    rec.selection = Some(window);
     write_parquet(&dir.join(name), &rec);
-    RunRef::capture(&rec, Some(&window)).unwrap()
+    RunRef::capture(&rec, rec.selection.as_ref()).unwrap()
 }
 
 // В модели `recording` метка на один сэмпл (из 40 на оборот) раньше ψ = 0.
@@ -90,6 +99,66 @@ pub(super) const PHASE_ROWS: [&str; 3] = [
     "Сравнение фаз 1× · пуск 1 → 2 · интервалы перекрываются · 355.0° ± 12.3° → 5.0° ± 12.3°",
     "Сравнение фаз 1× · пуск 2 → 3 · сдвиг различим · 5.0° ± 12.3° → 60.0° ± 12.3°",
     "Сравнение фаз 1× · пуск 3 → 4 · сдвиг фазы не определён · 60.0° ± 12.3° → фаза не определена",
+];
+
+pub(super) fn write_one_plane_prediction_history(dir: &Path) -> OnePlaneSession {
+    let write = |number, [amplitude, phase, scatter]: [f64; 3]| {
+        write_control(
+            dir,
+            number,
+            [[50.0, 0.0, 0.0], [amplitude, phase - MARKER_OFFSET_DEG, scatter]],
+            false,
+        )
+    };
+    let load = |grams| {
+        Load {
+            mass_g:    MassGrams::new(grams),
+            angle_deg: AngleDeg::new(0.0),
+        }
+    };
+    let setup = OnePlaneSetup {
+        initial:    write(10, [250.0, 175.0, 50.0]),
+        with_trial: write(11, [250.0, 355.0, 100.0]),
+        control:    None,
+        channel:    Channel::Ch1,
+        trial:      load(2.0),
+    };
+    let calibration = setup
+        .calibrate(None, |run| run.measure_parquet(dir, setup.channel))
+        .unwrap();
+    let session = OnePlaneSession {
+        setup,
+        influence: calibration.balance.influence.components(),
+        history: SavedHistory {
+            // Полный пробный груз даёт прогноз с фазой 355°, половина гасит средний 1×.
+            entries:  [
+                (2.0, [250.0, 5.0, 80.0]),
+                (2.0, [250.0, 17.0, 80.0]),
+                (2.0, [20.0, 80.0, 80.0]),
+                (1.0, [250.0, 5.0, 80.0]),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (grams, signal))| {
+                Entry {
+                    runs:      write(12 + i as u32, signal),
+                    installed: [vec![load(grams)]],
+                }
+            })
+            .collect(),
+            selected: Some(ControlIndex(0)),
+        },
+    };
+    session_rig::write_session(dir, &session);
+    session
+}
+
+// При 12 оборотах и двух отклонениях ±A полуширина равна asin(A·√(2/11)/250).
+pub(super) const ONE_PLANE_PREDICTION_PHASE_ROWS: [&str; 4] = [
+    "Фазы остатка 1× · прогноз → измерение · интервалы перекрываются · 355.0° ± 9.8° → 5.0° ± 7.8°",
+    "Фазы остатка 1× · прогноз → измерение · сдвиг различим · 355.0° ± 9.8° → 17.0° ± 7.8°",
+    "Фазы остатка 1× · прогноз → измерение · сдвиг фазы не определён · 355.0° ± 9.8° → фаза не определена",
+    "Фазы остатка 1× · прогноз → измерение · сдвиг фазы не определён · фаза не определена → 5.0° ± 7.8°",
 ];
 
 pub(super) fn write_two_plane_phase_history(dir: &Path, acquisition: Acquisition) -> TwoPlaneSession {
@@ -136,6 +205,59 @@ pub(super) const TWO_PLANE_PHASE_ROWS: [[&str; 2]; 2] = [
         "Сравнение фаз 1× · пуск 2 → 3 · опора 2 · сдвиг различим · 5.0° ± 12.3° → 60.0° ± 12.3°",
     ],
 ];
+
+pub(super) fn write_two_plane_prediction_history(dir: &Path, acquisition: Acquisition) -> TwoPlaneSession {
+    let mut session = super::two_plane_rig::session_fixture(dir, acquisition);
+    let [first, second] = [[45.0, 145.5, 12.0], [80.92, 215.0, 60.0]]
+        .map(|[amplitude, phase, scatter]| [amplitude, phase - MARKER_OFFSET_DEG, scatter]);
+    // Оба груза влияют на обе опоры. Сохраняем их из второго контрольного пуска стенда.
+    let mut entry = session.history.entries.pop().unwrap();
+    entry.runs = match acquisition {
+        Acquisition::Together => {
+            RunRefs {
+                first:  write_control(dir, 40, [first, second], false),
+                second: None,
+            }
+        }
+        Acquisition::MoveSensor(Channel::Ch1) => {
+            RunRefs {
+                first:  write_control(dir, 40, [[50.0, 0.0, 0.0], first], false),
+                second: Some(write_control(dir, 41, [[50.0, 0.0, 0.0], second], false)),
+            }
+        }
+        Acquisition::MoveSensor(Channel::Ch0) => {
+            RunRefs {
+                first:  write_control(dir, 40, [first, [50.0, 0.0, 0.0]], false),
+                second: Some(write_control(dir, 41, [second, [50.0, 0.0, 0.0]], false)),
+            }
+        }
+    };
+    session.history.entries = vec![entry];
+    session
+}
+
+pub(super) fn assert_two_plane_prediction_phases(rows: &[&str], acquisition: Acquisition) {
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        rows[0],
+        "Фазы остатка 1× · опора 1 · прогноз → измерение · сдвиг различим · 284.0° ± 50.7° → 145.5° ± 6.5°",
+    );
+    // Прогнозы геометрической модели: 45 LSB на 284° и 80,92 LSB на 210,2°.
+    // Радиусы разброса калибровки по обеим опорам — 34,83 и 48,54 LSB при 12 оборотах.
+    // У второй опоры при перестановке 10 оборотов, поэтому её радиус растёт в √(11/9) раз.
+    let second_radius = match acquisition {
+        Acquisition::Together => 48.54,
+        Acquisition::MoveSensor(_) => 48.54 * (11.0_f64 / 9.0).sqrt(),
+    };
+    let second_width = (second_radius / 80.92).asin().to_degrees();
+    let shown = rows[1]
+        .strip_prefix("Фазы остатка 1× · опора 2 · прогноз → измерение · интервалы перекрываются · 210.2° ± ")
+        .and_then(|row| row.strip_suffix("° → 215.0° ± 18.4°"))
+        .unwrap_or_else(|| panic!("{}", rows[1]))
+        .parse::<f64>()
+        .unwrap();
+    assert!((shown - second_width).abs() < 0.15, "полуширина {shown}, ожидается {second_width}");
+}
 
 pub(super) fn adjacent_control_interval(amplitude: f64, perturbation: f64) -> [f64; 2] {
     // Два возмущённых оборота из 12 дают выборочное СКО A·√(2/11).
