@@ -53,6 +53,7 @@ pub mod uncertainty;
 use self::uncertainty::{
     CorrectionUncertainty,
     control_residual_spread,
+    control_residual_spreads,
     propagate,
 };
 
@@ -285,6 +286,26 @@ impl TwoPlaneMeasurements {
         influence: InfluenceMatrix,
     ) -> Result<TwoPlaneControl, BalanceError> {
         self.control_result(control, weights, influence, inverse_magnitudes(influence)?)
+    }
+
+    pub fn predict_control(
+        &self,
+        control: &[RunMeasurement; 2],
+        weights: [TrialWeight; 2],
+        influence: InfluenceMatrix,
+        installed: [&[TrialWeight]; 2],
+    ) -> Result<[ResidualPrediction; 2], BalanceError> {
+        let vectors = influence.predict_residual(
+            self.initial.map(|run| run.vector),
+            installed.map(|loads| loads.iter().copied()),
+        )?;
+        let spreads = control_residual_spreads(&self.initial, &self.trials, control, weights, installed);
+        Ok(std::array::from_fn(|i| {
+            ResidualPrediction {
+                vector: vectors[i],
+                spread: spreads[i],
+            }
+        }))
     }
 
     fn control_result(

@@ -17,16 +17,21 @@ use clap::{
 };
 use vibro_analysis::balance::influence::{
     InfluenceCoefficient,
+    InfluenceMatrix,
     TrialWeight,
 };
 use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::session::{
+    Acquisition,
     Mode,
     OnePlaneCalibration,
     OnePlaneSession,
     RunRef,
+    RunRefs,
     SessionFile,
     SessionName,
+    TwoPlaneCalibration,
+    TwoPlaneSession,
     check_distinct,
     installed_weights,
 };
@@ -34,10 +39,10 @@ use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     ResidualComparison,
     TrialResponse,
-    control_residual_spreads,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
+    TwoPlaneBalance,
     TwoPlaneMeasurements,
     balance_1plane,
     relative_rpm_change,
@@ -68,7 +73,7 @@ use channel::ChannelArg;
 #[command(
     name = "balance",
     about = "Балансировка по записям. Углы грузов — от метки против вращения.",
-    long_about = "Балансировка по записям. Углы грузов — от метки против вращения. По умолчанию вектор 1× считается по выделению из Parquet, без выделения используется вся запись.",
+    long_about = "Балансировка по записям. Углы грузов — от метки против вращения. Для записей, заданных по номеру, вектор 1× считается по выделению из Parquet, без выделения используется вся запись. При повторе сеанса используются закреплённые в нём окна.",
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true
 )]
@@ -131,6 +136,12 @@ enum Command {
     TwoPlane(TwoPlaneArgs),
     /// Повторить расчёт по закреплённым окнам и выбранному контрольному пуску сохранённого сеанса.
     ReplayOnePlane {
+        /// Имя сеанса из панели балансировки.
+        #[arg(value_name = "ИМЯ")]
+        name: String,
+    },
+    /// Повторить двухплоскостной расчёт по закреплённым окнам и выбранному контрольному пуску.
+    ReplayTwoPlane {
         /// Имя сеанса из панели балансировки.
         #[arg(value_name = "ИМЯ")]
         name: String,
@@ -310,12 +321,28 @@ fn print_run(num: u32, label_suffix: &str, support: u8, window: &Selection, run:
         window.t_to,
         run.capture_report()
     );
+    print_run_warnings(
+        label,
+        format_args!("{num:03}.parquet"),
+        usize::from(support),
+        window,
+        run,
+    );
+}
+
+fn print_run_warnings(
+    label: fmt::Arguments<'_>,
+    filename: fmt::Arguments<'_>,
+    support: usize,
+    window: &Selection,
+    run: RunMeasurement,
+) {
     if let Some(warning) = run.iq_warning() {
         println!("{label} · {warning}");
     }
     if let Some(warning) = run.saturation_warning() {
         println!(
-            "ВНИМАНИЕ · {num:03}.parquet · опора {support} · окно {:.3}–{:.3} с · {warning}",
+            "ВНИМАНИЕ · {filename} · опора {support} · окно {:.3}–{:.3} с · {warning}",
             window.t_from, window.t_to
         );
     }
@@ -339,6 +366,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(Command::TwoPlane(args)) => two_plane(&cli.dir, args),
         Some(Command::ReplayOnePlane { name }) => replay_one_plane(&cli.dir, &name),
+        Some(Command::ReplayTwoPlane { name }) => replay_two_plane(&cli.dir, &name),
         None => one_plane(&cli.dir, cli.one_plane),
     }
 }
@@ -574,15 +602,7 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
         args.trial1.measure(dir, channel, rpm_match)?,
         args.trial2.measure(dir, channel, rpm_match)?,
     ];
-    for (plane, trial) in trials.iter().enumerate() {
-        for (support, (initial, trial)) in initial.iter().zip(trial).enumerate() {
-            print_trial_response(
-                format_args!("Пробный пуск {} · опора {}", plane + 1, support + 1),
-                initial,
-                trial,
-            );
-        }
-    }
+    print_two_plane_trial_responses(&initial, &trials);
     let runs = TwoPlaneMeasurements {
         initial,
         trials,
@@ -595,6 +615,121 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
         eprintln!("ВНИМАНИЕ. {warning}");
     }
     let balance = runs.balance(weights, None)?;
+    let installed = [args.installed1.as_slice(), args.installed2.as_slice()];
+    let installed = (!installed.iter().all(|loads| loads.is_empty())).then_some(installed);
+    print_two_plane_result(&runs, weights, balance, installed)
+}
+
+fn replay_two_plane(dir: &Path, name: &str) -> anyhow::Result<()> {
+    let file = SessionFile::Named(SessionName::parse(name)?);
+    let TwoPlaneSession {
+        setup,
+        influence,
+        history,
+    } = file.read(dir, Mode::TwoPlanes)?;
+    check_distinct(setup.references().chain(history.runs().flat_map(RunRefs::refs)))?;
+    let selected = history.selected_entry()?;
+    let influence = InfluenceMatrix::from_components(influence)?;
+    let recording = |run: &RunRef| run.recording_parquet(dir);
+    let TwoPlaneCalibration {
+        mut measurements,
+        weights,
+        mut balance,
+    } = setup.calibrate(Some(influence), recording)?;
+
+    let (control_run, control_label, installed) = match selected {
+        Some((index, entry)) => {
+            let label = format!("Контрольный пуск {}", index.0 + 1);
+            let [first, second] = &entry.installed;
+            let installed = (|| -> anyhow::Result<_> {
+                Ok([
+                    installed_weights(first).context("Установленный груз в плоскости 1")?,
+                    installed_weights(second).context("Установленный груз в плоскости 2")?,
+                ])
+            })()
+            .with_context(|| label.clone())?;
+            (Some(&entry.runs), label, Some(installed))
+        }
+        None => (setup.control.as_ref(), String::from("Контрольный пуск"), None),
+    };
+    if let Some(run) = control_run {
+        let control = run
+            .measure(setup.acquisition, recording)
+            .with_context(|| control_label.clone())?;
+        balance.control = Some(
+            measurements
+                .trim(control, weights, influence)
+                .with_context(|| control_label.clone())?,
+        );
+        measurements.control = Some(control);
+    }
+    println!("Двухплоскостной сеанс · {name}");
+    println!("Четыре коэффициента матрицы влияния сверены по закреплённым окнам");
+    let [initial, trial1, trial2] = &setup.calibration;
+    for (label, run, values) in [
+        ("Начальный пуск", initial, measurements.initial),
+        ("Пробный пуск 1", trial1, measurements.trials[0]),
+        ("Пробный пуск 2", trial2, measurements.trials[1]),
+    ] {
+        print_saved_two_plane_run(label, run, setup.acquisition, values);
+    }
+    print_two_plane_trial_responses(&measurements.initial, &measurements.trials);
+    if let Some((run, values)) = control_run.zip(measurements.control) {
+        print_saved_two_plane_run(&control_label, run, setup.acquisition, values);
+    }
+    if let Some(warning) = measurements.rpm_warning() {
+        eprintln!("ВНИМАНИЕ. {warning}");
+    }
+    print_two_plane_result(
+        &measurements,
+        weights,
+        balance,
+        installed
+            .as_ref()
+            .map(|loads| loads.each_ref().map(Vec::as_slice)),
+    )
+}
+
+fn print_saved_two_plane_run(
+    role: &str,
+    run: &RunRefs,
+    acquisition: Acquisition,
+    measurements: [RunMeasurement; 2],
+) {
+    for (i, ((source, channel), measurement)) in
+        run.sources(acquisition).into_iter().zip(measurements).enumerate()
+    {
+        let support = i + 1;
+        let label = format!("{role} · опора {support} · {}", source.source_label(channel));
+        println!("{label} · {measurement} · {}", measurement.capture_report());
+        print_run_warnings(
+            format_args!("{label}"),
+            format_args!("{}", source.filename),
+            support,
+            &source.window,
+            measurement,
+        );
+    }
+}
+
+fn print_two_plane_trial_responses(initial: &[RunMeasurement; 2], trials: &[[RunMeasurement; 2]; 2]) {
+    for (plane, trial) in trials.iter().enumerate() {
+        for (support, (initial, trial)) in initial.iter().zip(trial).enumerate() {
+            print_trial_response(
+                format_args!("Пробный пуск {} · опора {}", plane + 1, support + 1),
+                initial,
+                trial,
+            );
+        }
+    }
+}
+
+fn print_two_plane_result(
+    runs: &TwoPlaneMeasurements,
+    weights: [TrialWeight; 2],
+    balance: TwoPlaneBalance,
+    installed: Option<[&[TrialWeight]; 2]>,
+) -> anyhow::Result<()> {
     let diag = balance.diagnostics;
     println!(
         "Обусловленность матрицы κ_F = {:.2} · {}",
@@ -619,21 +754,10 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
         println!("{}", balance.uncertainty[i]);
     }
     if let Some(control) = balance.control {
-        let installed = [args.installed1.as_slice(), args.installed2.as_slice()];
-        let prediction = if installed.iter().all(|loads| loads.is_empty()) {
-            None
-        } else {
-            let expected = balance
-                .influence
-                .predict_residual(
-                    runs.initial.map(|run| run.vector),
-                    installed.map(|loads| loads.iter().copied()),
-                )
-                .context("Прогноз контрольного пуска")?;
-            let spreads =
-                control_residual_spreads(&runs.initial, &runs.trials, &control.runs, weights, installed);
-            Some((expected, spreads))
-        };
+        let prediction = installed
+            .map(|loads| runs.predict_control(&control.runs, weights, balance.influence, loads))
+            .transpose()
+            .context("Прогноз контрольного пуска")?;
         for (i, ratio) in control.residual_ratios.into_iter().enumerate() {
             if let Some(ratio) = ratio {
                 println!(
@@ -642,12 +766,12 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
                     ratio * 100.0
                 );
             }
-            if let Some((expected, spreads)) = prediction {
+            if let Some(expected) = prediction {
                 print_control_prediction(
                     format_args!("опора {} · ", i + 1),
-                    expected[i],
+                    expected[i].vector,
                     control.runs[i].vector,
-                    spreads[i],
+                    expected[i].spread,
                 );
             }
             let comparison = AmplitudeComparison::between(&runs.initial[i], &control.runs[i]);

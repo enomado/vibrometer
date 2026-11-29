@@ -21,10 +21,21 @@ use rig::{
 };
 use two_plane_rig::{
     INSTALLED,
+    TRIALS,
     TwoPlaneRig,
     iq_perturbation,
 };
-use vibro_receiver::balancing::session::ControlIndex;
+use vibro_receiver::balancing::session::{
+    Acquisition,
+    ControlIndex,
+    Entry,
+    Load,
+    RunRef,
+    RunRefs,
+    SavedHistory,
+    TwoPlaneSession,
+    TwoPlaneSetup,
+};
 use vibro_receiver::balancing::{
     measure_run,
     measure_run_pair,
@@ -36,7 +47,11 @@ use vibro_receiver::recording_file::{
     Selection,
     write_parquet,
 };
-use vibro_types::SampleRateHz;
+use vibro_types::{
+    AngleDeg,
+    MassGrams,
+    SampleRateHz,
+};
 
 #[path = "support/capture_rig.rs"]
 mod capture_rig;
@@ -263,6 +278,194 @@ fn replay_one_plane_session_refuses_replaced_calibration() {
     assert!(output.stdout.is_empty());
     assert!(error.contains("коэффициент влияния расходится"), "{error}");
     assert!(error.contains("011.parquet · 0.320–0.540 с"), "{error}");
+}
+
+const TWO_PLANE_SESSION_NAME: &str = "Ротор Б";
+const TWO_PLANE_SESSION_FILE: &str = "balance-2planes-session--Ротор Б.json";
+
+fn write_two_plane_session(dir: &Path, session: &TwoPlaneSession) {
+    fs::write(
+        dir.join(TWO_PLANE_SESSION_FILE),
+        serde_json::to_vec_pretty(session).unwrap(),
+    )
+    .unwrap();
+}
+
+fn two_plane_session_fixture(dir: &Path, acquisition: Acquisition) -> TwoPlaneSession {
+    let rig = TwoPlaneRig::new();
+    let write_run = |number, loads, scatter| {
+        let moved = matches!(acquisition, Acquisition::MoveSensor(_));
+        let mut refs = rig.run(loads, moved, number, scatter).into_iter().map(|mut rec| {
+            let run = RunRef::capture(&rec, rec.selection.as_ref()).unwrap();
+            if matches!(acquisition, Acquisition::MoveSensor(Channel::Ch1)) {
+                for sample in &mut rec.samples {
+                    std::mem::swap(&mut sample.ch0, &mut sample.ch1);
+                }
+            }
+            // Текущее выделение слишком короткое для оценки 1×. Сеанс хранит исходное окно.
+            rec.selection = Some(Selection {
+                t_from: 0.02,
+                t_to:   0.04,
+            });
+            write_parquet(&dir.join(&rec.filename), &rec);
+            run
+        });
+        RunRefs {
+            first:  refs.next().unwrap(),
+            second: refs.next(),
+        }
+    };
+    let load = |mass: Mass| {
+        Load {
+            mass_g:    MassGrams::new(mass.grams),
+            angle_deg: AngleDeg::new(mass.angle_deg),
+        }
+    };
+    let setup = TwoPlaneSetup {
+        acquisition,
+        calibration: [
+            write_run(30, [None, None], [24.0, 36.0]),
+            write_run(32, [Some(TRIALS[0]), None], [36.0, 48.0]),
+            write_run(34, [None, Some(TRIALS[1])], [42.0, 60.0]),
+        ],
+        control: None,
+        trials: TRIALS.map(load),
+    };
+    let calibration = setup.calibrate(None, |run| run.recording_parquet(dir)).unwrap();
+    let session = TwoPlaneSession {
+        setup,
+        influence: calibration.balance.influence.components(),
+        history: SavedHistory {
+            entries:  vec![
+                Entry {
+                    runs:      write_run(36, [None, Some(INSTALLED[1])], [12.0, 240.0]),
+                    installed: [vec![], vec![load(INSTALLED[1])]],
+                },
+                Entry {
+                    runs:      write_run(38, INSTALLED.map(Some), [12.0, 240.0]),
+                    installed: INSTALLED.map(|mass| vec![load(mass)]),
+                },
+            ],
+            selected: Some(ControlIndex(0)),
+        },
+    };
+    write_two_plane_session(dir, &session);
+    session
+}
+
+#[test]
+fn replay_two_plane_session_uses_saved_acquisition_windows_and_selected_loads() {
+    for (acquisition, support1, support2) in [
+        (
+            Acquisition::Together,
+            "036.parquet · 0.300–0.560 с · ch0",
+            "036.parquet · 0.300–0.560 с · ch1",
+        ),
+        (
+            Acquisition::MoveSensor(Channel::Ch1),
+            "036.parquet · 0.300–0.560 с · ch1",
+            "037.parquet · 0.340–0.560 с · ch1",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut session = two_plane_session_fixture(dir, acquisition);
+        let path = dir.join(TWO_PLANE_SESSION_FILE);
+        let original = fs::read(&path).unwrap();
+        let replay = || assert_success(cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME]));
+        let stdout = replay();
+        assert!(
+            stdout.contains("Четыре коэффициента матрицы влияния сверены"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("Контрольный пуск 1 · опора 1 · {support1}")),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("Контрольный пуск 1 · опора 2 · {support2}")),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("038.parquet"), "{stdout}");
+        assert_corrections(&stdout, "Корректирующий груз", [(4.0, 20.0), (2.5, 135.0)]);
+        assert_corrections(&stdout, "Докоррекция", [(4.0, 20.0), (0.5, 135.0)]);
+        // При перестановке окно второй опоры содержит 10 оборотов вместо 12.
+        let second_spread_factor = match acquisition {
+            Acquisition::Together => 1.0,
+            Acquisition::MoveSensor(_) => (11.0_f64 / 9.0).sqrt(),
+        };
+        assert_control_prediction(
+            &stdout,
+            "опора 1 · ",
+            [564.41, 311.7],
+            [0.0, 20.87],
+            "в пределах разброса",
+        );
+        assert_control_prediction(
+            &stdout,
+            "опора 2 · ",
+            [255.27, 177.2],
+            [0.0, 125.23 * second_spread_factor],
+            "в пределах разброса",
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        session.history.selected = Some(ControlIndex(1));
+        write_two_plane_session(dir, &session);
+        let stdout = replay();
+        assert!(
+            stdout.contains("Контрольный пуск 2 · опора 1 · 038.parquet"),
+            "{stdout}"
+        );
+        assert_corrections(&stdout, "Докоррекция", [(0.5, 20.0), (0.5, 135.0)]);
+        assert_control_prediction(
+            &stdout,
+            "опора 1 · ",
+            [45.00, 284.0],
+            [0.0, 39.95],
+            "в пределах разброса",
+        );
+        assert_control_prediction(
+            &stdout,
+            "опора 2 · ",
+            [80.92, 210.2],
+            [0.0, 150.88 * second_spread_factor],
+            "в пределах разброса",
+        );
+
+        session.setup.control = Some(session.history.entries[0].runs.clone());
+        session.history = Default::default();
+        write_two_plane_session(dir, &session);
+        let stdout = replay();
+        assert!(
+            stdout.contains("Контрольный пуск · опора 1 · 036.parquet"),
+            "{stdout}"
+        );
+        assert_corrections(&stdout, "Докоррекция", [(4.0, 20.0), (0.5, 135.0)]);
+        assert!(!stdout.contains("Ожидаемый 1×"), "{stdout}");
+    }
+}
+
+#[test]
+fn replay_two_plane_session_refuses_replaced_cross_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let session = two_plane_session_fixture(dir, Acquisition::Together);
+    let [initial, trial1, _] = &session.setup.calibration;
+    let initial = initial.first.recording_parquet(dir).unwrap();
+    let mut trial = trial1.first.recording_parquet(dir).unwrap();
+    // Меняем фазу отклика груза 1 только на опоре 2, сохраняя его амплитуду.
+    for (measured, baseline) in trial.samples.iter_mut().zip(&initial.samples) {
+        measured.ch1.0 = 2 * baseline.ch1.0 - measured.ch1.0;
+    }
+    write_parquet(&dir.join(&trial.filename), &trial);
+    let output = cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(error.contains("коэффициент влияния расходится"), "{error}");
+    assert!(error.contains("опора 2, плоскость 1"), "{error}");
+    assert!(error.contains("032.parquet · 0.300–0.560 с · ch1"), "{error}");
 }
 
 #[test]

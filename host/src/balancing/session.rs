@@ -14,6 +14,7 @@ use serde::{
 };
 use vibro_analysis::balance::influence::{
     InfluenceCoefficient,
+    InfluenceMatrix,
     TrialWeight,
 };
 use vibro_types::{
@@ -23,9 +24,12 @@ use vibro_types::{
 
 use super::{
     OnePlaneBalance,
+    TwoPlaneBalance,
+    TwoPlaneMeasurements,
     balance_1plane,
     balance_with_influence,
     measure_run,
+    measure_run_pair,
     whole_recording,
 };
 use crate::order_tracking::Channel;
@@ -354,9 +358,150 @@ impl OnePlaneSetup {
     }
 }
 
-pub fn same_influence([re, im]: [f64; 2], [calc_re, calc_im]: [f64; 2]) -> bool {
+fn same_influence([re, im]: [f64; 2], [calc_re, calc_im]: [f64; 2]) -> bool {
     // Допуск на округление JSON и вычислений. Общий масштаб сохраняет чувствительность к фазе.
     let scale = re.abs().max(im.abs()).max(calc_re.abs()).max(calc_im.abs());
     [re, im] == [calc_re, calc_im]
         || (re / scale - calc_re / scale).hypot(im / scale - calc_im / scale) <= 1e-9
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Acquisition {
+    #[default]
+    Together,
+    MoveSensor(Channel),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RunRefs {
+    pub first:  RunRef,
+    pub second: Option<RunRef>,
+}
+
+impl RunRefs {
+    pub fn refs(&self) -> impl Iterator<Item = &RunRef> {
+        std::iter::once(&self.first).chain(self.second.as_ref())
+    }
+
+    /// Источники по опорам после проверки состава пуска в `measure`.
+    pub fn sources(&self, acquisition: Acquisition) -> [(&RunRef, Channel); 2] {
+        match acquisition {
+            Acquisition::Together => [(&self.first, Channel::Ch0), (&self.first, Channel::Ch1)],
+            Acquisition::MoveSensor(channel) => {
+                [
+                    (&self.first, channel),
+                    (self.second.as_ref().expect("проверена запись опоры 2"), channel),
+                ]
+            }
+        }
+    }
+
+    pub fn measure(
+        &self,
+        acquisition: Acquisition,
+        recording: impl Fn(&RunRef) -> anyhow::Result<Recording>,
+    ) -> anyhow::Result<[RunMeasurement; 2]> {
+        match (acquisition, &self.second) {
+            (Acquisition::Together, None) => {
+                let rec = recording(&self.first)?;
+                self.first
+                    .measurement_context(measure_run_pair(&rec, &self.first.window))
+            }
+            (Acquisition::MoveSensor(channel), Some(second)) => {
+                ensure!(
+                    self.first.filename != second.filename,
+                    "перестановка датчика требует двух разных записей"
+                );
+                let measure = |run: &RunRef| {
+                    let rec = recording(run)?;
+                    run.measurement_context(measure_run(&rec, &run.window, channel))
+                };
+                Ok([
+                    measure(&self.first).context("Опора 1")?,
+                    measure(second).context("Опора 2")?,
+                ])
+            }
+            _ => anyhow::bail!("число записей пуска не соответствует способу измерения"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TwoPlaneSetup {
+    pub acquisition: Acquisition,
+    pub calibration: [RunRefs; 3],
+    pub control:     Option<RunRefs>,
+    pub trials:      [Load; 2],
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TwoPlaneSession {
+    pub setup:     TwoPlaneSetup,
+    // [опора][плоскость][Re, Im], LSB при PGA 1 на грамм.
+    pub influence: [[[f64; 2]; 2]; 2],
+    #[serde(default, skip_serializing_if = "SavedHistory::is_empty")]
+    pub history:   SavedHistory<RunRefs, Installed<2>>,
+}
+
+pub struct TwoPlaneCalibration {
+    pub measurements: TwoPlaneMeasurements,
+    pub weights:      [TrialWeight; 2],
+    pub balance:      TwoPlaneBalance,
+}
+
+impl TwoPlaneSetup {
+    pub fn references(&self) -> impl Iterator<Item = &RunRef> {
+        self.calibration
+            .iter()
+            .chain(self.control.as_ref())
+            .flat_map(RunRefs::refs)
+    }
+
+    pub fn calibrate(
+        &self,
+        saved: Option<InfluenceMatrix>,
+        recording: impl Fn(&RunRef) -> anyhow::Result<Recording>,
+    ) -> anyhow::Result<TwoPlaneCalibration> {
+        let [load1, load2] = self.trials;
+        let weights = [
+            load1.weight().context("Плоскость 1")?,
+            load2.weight().context("Плоскость 2")?,
+        ];
+        let measure = |run: &RunRefs, label| run.measure(self.acquisition, &recording).context(label);
+        let [initial, trial1, trial2] = &self.calibration;
+        let measurements = TwoPlaneMeasurements {
+            initial: measure(initial, "Начальный пуск")?,
+            trials:  [
+                measure(trial1, "Пробный пуск 1")?,
+                measure(trial2, "Пробный пуск 2")?,
+            ],
+            control: None,
+        };
+        if let Some(matrix) = saved {
+            let recalculated = measurements.runs(weights).influence_components();
+            for (support, (saved_row, recalculated_row)) in
+                matrix.components().into_iter().zip(recalculated).enumerate()
+            {
+                for (plane, (saved, recalculated)) in saved_row.into_iter().zip(recalculated_row).enumerate()
+                {
+                    let (initial, channel) = initial.sources(self.acquisition)[support];
+                    let (trial, _) = self.calibration[plane + 1].sources(self.acquisition)[support];
+                    ensure!(
+                        same_influence(saved, recalculated),
+                        "Сохранённый коэффициент влияния расходится с расчётом по закреплённым окнам · опора {}, плоскость {} ({}; {})",
+                        support + 1,
+                        plane + 1,
+                        initial.source_label(channel),
+                        trial.source_label(channel),
+                    );
+                }
+            }
+        }
+        Ok(TwoPlaneCalibration {
+            balance: measurements.balance(weights, saved)?,
+            measurements,
+            weights,
+        })
+    }
 }
