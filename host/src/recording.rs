@@ -86,11 +86,11 @@ pub(crate) fn save_recording(rec: &Recording) -> PathBuf {
 }
 
 /// Перезаписать существующий parquet-файл (обновление metadata, например selection).
-pub(crate) fn resave_recording(rec: &Recording) {
+pub(crate) fn resave_recording(dir: &Path, rec: &Recording) {
     if rec.filename.is_empty() {
         return;
     }
-    let path = recordings_dir().join(&rec.filename);
+    let path = dir.join(&rec.filename);
     write_parquet(&path, rec);
 }
 

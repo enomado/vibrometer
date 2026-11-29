@@ -62,6 +62,7 @@ use self::sessions::{
     SessionName,
 };
 use crate::recording::Shared;
+use crate::strip::RunPreview;
 
 mod controls;
 mod sessions;
@@ -72,6 +73,11 @@ struct RunRef {
     filename: String,
     // Снимок выделения в момент назначения. Правка выделения в Parquet не меняет сеанс.
     window:   Selection,
+}
+
+pub(crate) struct ChartRun {
+    pub filename: String,
+    pub preview:  RunPreview,
 }
 
 impl RunRef {
@@ -508,26 +514,43 @@ impl BalancePanel {
         shared: &Mutex<Shared>,
         viewed: Option<usize>,
         selection: Option<&Selection>,
-    ) {
+    ) -> Option<ChartRun> {
         if !self.open {
-            return;
+            return None;
         }
         let current = viewed.and_then(|idx| {
             let shared = shared.lock().unwrap();
             RunRef::capture(shared.recordings.get(idx)?, selection)
         });
         let mut open = self.open;
+        let mut chart_run = None;
         egui::Window::new("Балансировка ротора")
             .id(egui::Id::unique("balance_panel"))
             .open(&mut open)
             .default_width(680.0)
             .default_height(730.0)
             .vscroll(true)
-            .show(ctx, |ui| self.ui(ui, current.as_ref(), shared));
+            .show(ctx, |ui| self.ui(ui, current.as_ref(), shared, &mut chart_run));
         self.open = open;
+        chart_run
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, current: Option<&RunRef>, shared: &Mutex<Shared>) {
+    pub(crate) fn show_chart_error(&mut self, message: String) {
+        let status = Some(Err(message));
+        if self.show_two_planes {
+            self.two_planes.status = status;
+        } else {
+            self.status = status;
+        }
+    }
+
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        current: Option<&RunRef>,
+        shared: &Mutex<Shared>,
+        chart_run: &mut Option<ChartRun>,
+    ) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.show_two_planes, false, "Одна плоскость");
             ui.selectable_value(&mut self.show_two_planes, true, "Две плоскости");
@@ -537,50 +560,52 @@ impl BalancePanel {
             ui.label(format!("Выбрана {}", run.label()));
         }
         if self.show_two_planes {
-            self.two_planes.ui(ui, current, &self.dir, shared);
+            self.two_planes.ui(ui, current, &self.dir, shared, chart_run);
             return;
         }
-        let source = RunSource {
-            dir: &self.dir,
-            shared,
+        let editable = self.history.is_empty();
+        let mut rows = RunRows {
+            current,
+            source: RunSource {
+                dir: &self.dir,
+                shared,
+            },
+            editable,
+            chart_run,
         };
-        let calibration_changed = ui
-            .add_enabled_ui(self.history.is_empty(), |ui| {
+        let mut calibration_changed = ui
+            .add_enabled_ui(editable, |ui| {
                 let mut changed = false;
                 ui.horizontal(|ui| {
                     ui.label("Канал всех пусков");
                     changed |= ui.radio_value(&mut self.channel, Channel::Ch0, "ch0").changed();
                     changed |= ui.radio_value(&mut self.channel, Channel::Ch1, "ch1").changed();
                 });
-                let channels = RunChannels::Single(self.channel);
-                changed |= run_row(
-                    ui,
-                    "Начальный",
-                    &mut self.initial,
-                    current,
-                    channels,
-                    &source,
-                    None,
-                );
-                changed |= run_row(
-                    ui,
-                    "Пробный",
-                    &mut self.with_trial,
-                    current,
-                    channels,
-                    &source,
-                    self.initial.rpm(),
-                );
-                changed | trial_fields(ui, "Пробный груз", &mut self.mass, &mut self.angle)
+                changed
             })
             .inner;
+        let channels = RunChannels::Single(self.channel);
+        calibration_changed |= run_row(ui, "Начальный", &mut self.initial, channels, &mut rows, None);
+        calibration_changed |= run_row(
+            ui,
+            "Пробный",
+            &mut self.with_trial,
+            channels,
+            &mut rows,
+            self.initial.rpm(),
+        );
+        calibration_changed |= ui
+            .add_enabled_ui(editable, |ui| {
+                trial_fields(ui, "Пробный груз", &mut self.mass, &mut self.angle)
+            })
+            .inner;
+        rows.editable = true;
         if run_row(
             ui,
             "Контрольный",
             &mut self.control,
-            current,
-            RunChannels::Single(self.channel),
-            &source,
+            channels,
+            &mut rows,
             self.initial.rpm(),
         ) {
             self.installed = InstalledFields::default();
@@ -629,7 +654,10 @@ impl BalancePanel {
             self.history.show(
                 ui,
                 |ui, run, control| {
-                    ui.label(run.label());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(run.label());
+                        run.chart_links(ui, channels, chart_run);
+                    });
                     control.show_residual(ui, report.initial.vector.amplitude);
                     show_iq_warning(ui, "Контрольный пуск", &control.run);
                     show_rpm_warning(ui, "Контрольный пуск", Some(report.initial.rpm), control.run.rpm);
@@ -683,15 +711,44 @@ impl RunRef {
             self.filename, self.window.t_from, self.window.t_to
         )
     }
+
+    fn chart_links(&self, ui: &mut egui::Ui, channels: RunChannels, chart_run: &mut Option<ChartRun>) {
+        let links: &[_] = match channels {
+            RunChannels::Single(channel) => &[("На графике", channel)],
+            RunChannels::Pair => {
+                &[
+                    ("На графике · ch0", Channel::Ch0),
+                    ("На графике · ch1", Channel::Ch1),
+                ]
+            }
+        };
+        for &(label, channel) in links {
+            if ui.link(label).clicked() {
+                *chart_run = Some(ChartRun {
+                    filename: self.filename.clone(),
+                    preview:  RunPreview {
+                        window: self.window.clone(),
+                        channel,
+                    },
+                });
+            }
+        }
+    }
+}
+
+struct RunRows<'a> {
+    current:   Option<&'a RunRef>,
+    source:    RunSource<'a>,
+    editable:  bool,
+    chart_run: &'a mut Option<ChartRun>,
 }
 
 fn run_row(
     ui: &mut egui::Ui,
     role: &str,
     slot: &mut RunSlot,
-    current: Option<&RunRef>,
     channels: RunChannels,
-    source: &RunSource<'_>,
+    rows: &mut RunRows<'_>,
     reference_rpm: Option<Rpm>,
 ) -> bool {
     let changed = ui
@@ -703,12 +760,21 @@ fn run_row(
                     .map_or_else(|| "Выберите запись".into(), RunRef::label),
             );
             let assign = ui
-                .add_enabled(current.is_some(), egui::Button::new("Назначить"))
+                .add_enabled(
+                    rows.editable && rows.current.is_some(),
+                    egui::Button::new("Назначить"),
+                )
                 .on_hover_text("Назначить текущую запись с выделением на графике");
-            let clear = ui.add_enabled(slot.assigned.is_some(), egui::Button::new("Снять"));
+            let clear = ui.add_enabled(
+                rows.editable && slot.assigned.is_some(),
+                egui::Button::new("Снять"),
+            );
+            if let Some(run) = &slot.assigned {
+                run.chart_links(ui, channels, rows.chart_run);
+            }
             if assign.clicked() {
-                let changed = slot.assigned.as_ref() != current;
-                slot.assign(current.cloned());
+                let changed = slot.assigned.as_ref() != rows.current;
+                slot.assign(rows.current.cloned());
                 changed
             } else if clear.clicked() {
                 slot.assign(None);
@@ -718,7 +784,7 @@ fn run_row(
             }
         })
         .inner;
-    slot.show_check(ui, role, channels, source, reference_rpm);
+    slot.show_check(ui, role, channels, &rows.source, reference_rpm);
     changed
 }
 
@@ -864,10 +930,9 @@ mod tests {
 
     impl Harness {
         fn new(dir: &Path, shared: Arc<Mutex<Shared>>) -> Self {
-            let mut app = VibroApp::from_shared(shared, Default::default(), Default::default());
+            let mut app = VibroApp::from_shared(shared, Default::default(), Default::default(), dir.into());
             // Изменения фазы на графике не должны зеркалить балансировочный угол.
             app.velocity_sensor = true;
-            app.balance = BalancePanel::new(dir.into());
             let ctx = egui::Context::default();
             ctx.all_styles_mut(|style| style.animation_time = 0.0);
             Self {
@@ -898,6 +963,10 @@ mod tests {
             self.frame(Vec::new());
             let output = self.frame(Vec::new());
             let pos = button_pos(&output, text, occurrence);
+            self.click_at(pos);
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
             for pressed in [true, false] {
                 self.frame(vec![
                     egui::Event::PointerMoved(pos),
@@ -1004,6 +1073,86 @@ mod tests {
         for (amplitude, expected) in actual.into_iter().zip(expected) {
             assert!((amplitude - expected).abs() < 0.1, "{prefix} · {amplitude}");
         }
+    }
+
+    fn assert_run_on_chart(ui: &mut Harness, run: &RunRef, channel: Channel, expected: RunMeasurement) {
+        let output = ui.frame(Vec::new());
+        assert!(!ui.app.balance.open);
+        let viewed = ui.app.view_recording.unwrap();
+        assert_eq!(
+            ui.app.shared.lock().unwrap().recordings[viewed].filename,
+            run.filename
+        );
+        assert_eq!(ui.app.chart.visible_selection(), Some(&run.window));
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.recording, viewed);
+        assert_eq!(estimate.window, run.window);
+        assert_eq!(estimate.channel, channel);
+        let measured = estimate.result.as_ref().unwrap();
+        assert_eq!(measured.vector, expected.vector);
+        assert_eq!(measured.revolutions, expected.revolutions);
+        let vector_label = expected.to_string();
+        assert!(text_shapes(&output).any(|shape| shape.galley.job.text == vector_label));
+        assert!(text_shapes(&output).any(|shape| shape.galley.job.text.starts_with("Окно пуска")));
+    }
+
+    #[test]
+    fn opens_trial_window_from_named_session_without_saving_it_to_parquet() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut trial = recording_with_gain_change();
+        let mut initial = legacy_recording(&trial);
+        initial.filename = "010.parquet".into();
+        trial.filename = "011.parquet".into();
+        // Выделение записи относится к первому периоду, а назначение — ко второму.
+        let original = window_between(BASE + REV, BOUNDARY - 8000);
+        trial.selection = Some(original.clone());
+        let run = RunRef::capture(&trial, Some(&window_between(BOUNDARY + REV, END))).unwrap();
+        let session = Session {
+            setup:     Setup {
+                initial:    RunRef::capture(&initial, None).unwrap(),
+                with_trial: run.clone(),
+                control:    None,
+                channel:    Channel::Ch1,
+                trial:      Load::parse("3", "60").unwrap(),
+            },
+            influence: [20.0, 0.0],
+            history:   Default::default(),
+        };
+        fs::write(
+            dir.join("balance-session--Ротор А.json"),
+            serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+
+        let mut shared = Shared::new();
+        for rec in [trial, initial] {
+            let path = dir.join(&rec.filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let path = dir.join(&run.filename);
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.app
+            .rec_comments
+            .insert(run.filename.clone(), "Пробный груз".into());
+        ui.click("Балансировка", 0);
+        ui.open_session("Ротор А");
+        let expected = run.measure(dir, &ui.app.shared, Channel::Ch1).unwrap();
+        assert!((expected.vector.amplitude - 600.0).abs() < 0.1);
+        assert!((expected.vector.phase_deg() - 0.6_f64.to_degrees()).abs() < 0.1);
+        ui.click("На графике", 1);
+        assert_run_on_chart(&mut ui, &run, Channel::Ch1, expected);
+        assert_eq!(ui.app.editing_comment, "Пробный груз");
+        ui.app.flush_selection();
+        assert_eq!(load_recording(&path, None).selection.as_ref(), Some(&original));
+        ui.click("010", 0);
+        assert_eq!(ui.app.view_recording, Some(1));
+        assert_eq!(load_recording(&path, None).selection.as_ref(), Some(&original));
+        ui.click("011", 0);
+        ui.frame(Vec::new());
+        assert_eq!(ui.app.chart.visible_selection(), Some(&original));
+        assert_eq!(ui.app.run_estimate.as_ref().unwrap().channel, Channel::Ch0);
     }
 
     #[test]
@@ -1763,6 +1912,54 @@ mod tests {
         let output = ui.frame(Vec::new());
         assert_rendered_weight(&output, "Докоррекция в плоскости 1", 0.5, 20.0);
         assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.5, 135.0);
+
+        // Имитируем изменение выделений записей после сохранения сеанса.
+        let runs = ["first", "second"]
+            .map(|key| serde_json::from_value::<RunRef>(entries[0]["runs"][key].clone()).unwrap());
+        let original = Selection {
+            t_from: 0.40,
+            t_to:   0.56,
+        };
+        for run in &runs {
+            let path = dir.join(&run.filename);
+            let mut rec = load_recording(&path, None);
+            rec.selection = Some(original.clone());
+            write_parquet(&path, &rec);
+            let mut sh = ui.app.shared.lock().unwrap();
+            let loaded = sh
+                .recordings
+                .iter_mut()
+                .find(|rec| rec.filename == run.filename)
+                .unwrap();
+            loaded.selection = rec.selection;
+        }
+        for (index, run) in runs.iter().enumerate() {
+            let support = index + 1;
+            let output = ui.frame(Vec::new());
+            let label = format!("Опора {support} · {}", run.label());
+            let pos = button_pos(&output, &label, 0);
+            let link = text_shapes(&output)
+                .find(|shape| {
+                    shape.galley.job.text == "На графике"
+                        && (shape.visual_bounding_rect().center().y - pos.y).abs() < 2.0
+                })
+                .expect("переход к выбранной опоре")
+                .visual_bounding_rect()
+                .center();
+            let expected = run.measure(dir, &ui.app.shared, Channel::Ch0).unwrap();
+            ui.click_at(link);
+            assert_run_on_chart(&mut ui, run, Channel::Ch0, expected);
+            if support == 1 {
+                ui.click("Балансировка", 0);
+            }
+        }
+        ui.click("Live", 0);
+        for run in &runs {
+            assert_eq!(
+                load_recording(&dir.join(&run.filename), None).selection.as_ref(),
+                Some(&original)
+            );
+        }
     }
 
     #[test]

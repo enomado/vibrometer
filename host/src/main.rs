@@ -7,6 +7,7 @@ mod tcp;
 mod ui_balance;
 mod ui_polar;
 
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     Mutex,
@@ -261,8 +262,9 @@ struct ViewData {
 
 struct ViewedRunEstimate {
     recording: usize,
-    window: Selection,
-    result: Result<RunMeasurement, RunError>,
+    window:    Selection,
+    channel:   Channel,
+    result:    Result<RunMeasurement, RunError>,
 }
 
 impl ViewData {
@@ -302,6 +304,7 @@ impl Default for SectionState {
 
 struct VibroApp {
     shared:              Arc<Mutex<Shared>>,
+    recordings_dir:      PathBuf,
     pga_idx:             usize,
     data_rate_idx:       usize,
     /// Strip chart для записи. None если нет данных.
@@ -369,7 +372,12 @@ impl VibroApp {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        let app = Self::from_shared(shared.clone(), sections, load_comments());
+        let app = Self::from_shared(
+            shared.clone(),
+            sections,
+            load_comments(),
+            recording::recordings_dir(),
+        );
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || tcp_listener_thread(shared, ctx));
         app
@@ -379,6 +387,7 @@ impl VibroApp {
         shared: Arc<Mutex<Shared>>,
         sections: SectionState,
         rec_comments: std::collections::HashMap<String, String>,
+        recordings_dir: PathBuf,
     ) -> Self {
         let mut chart = StripChart::new(0.0);
         let (n_loaded, editing_comment) = {
@@ -405,7 +414,8 @@ impl VibroApp {
             polar_mirror: false,
             invert_ch0: false,
             velocity_sensor: false,
-            balance: ui_balance::BalancePanel::new(recording::recordings_dir()),
+            balance: ui_balance::BalancePanel::new(recordings_dir.clone()),
+            recordings_dir,
             lane_visible: [true; 6],
             sections,
             rec_comments,
@@ -436,13 +446,20 @@ impl VibroApp {
 
         self.view_recording = new_idx;
         self.steady_window_error = None;
+        self.chart.run_preview = None;
         // Восстановить выделение новой записи.
-        if let Some(idx) = new_idx {
+        let (selection, comment) = {
             let sh = self.shared.lock().unwrap();
-            self.chart.selection = sh.recordings.get(idx).and_then(|r| r.selection.clone());
-        } else {
-            self.chart.selection = None;
-        }
+            let rec = new_idx.and_then(|idx| sh.recordings.get(idx));
+            (
+                rec.and_then(|r| r.selection.clone()),
+                rec.and_then(|r| self.rec_comments.get(&r.filename))
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        self.chart.selection = selection;
+        self.editing_comment = comment;
 
         if keep_y {
             // Только X fit — Y остаётся от предыдущей записи.
@@ -453,11 +470,36 @@ impl VibroApp {
         }
     }
 
+    fn open_balance_run(&mut self, run: ui_balance::ChartRun) {
+        let viewed = {
+            let sh = self.shared.lock().unwrap();
+            sh.recordings
+                .iter()
+                .enumerate()
+                .find(|(_, rec)| rec.filename == run.filename)
+                .and_then(|(idx, rec)| {
+                    let first = rec.samples.first()?;
+                    let last = rec.samples.last().unwrap();
+                    Some((idx, last.tick.saturating_sub(first.tick) as f64 / SYSTIMER_HZ))
+                })
+        };
+        if let Some((idx, duration)) = viewed {
+            self.switch_recording(Some(idx));
+            self.chart.open_run(run.preview, duration);
+            self.sections.chart = true;
+            self.balance.open = false;
+        } else {
+            self.balance
+                .show_chart_error(format!("Запись {} не загружена в приёмник", run.filename));
+        }
+    }
+
     fn select_steady_window(&mut self, idx: usize) {
         let rec = self.shared.lock().unwrap().recordings[idx].clone();
         match measure_recording(&rec, None, RunLimits::default(), [Channel::Ch0]) {
             Ok((_, window)) => {
                 self.chart.fit_x();
+                self.chart.run_preview = None;
                 self.chart.selection = Some(window);
                 self.run_estimate = None;
                 self.steady_window_error = None;
@@ -474,7 +516,7 @@ impl VibroApp {
                 let changed = rec.selection != self.chart.selection;
                 if changed {
                     rec.selection = self.chart.selection.clone();
-                    recording::resave_recording(rec);
+                    recording::resave_recording(&self.recordings_dir, rec);
                 }
             }
         }
@@ -676,20 +718,42 @@ impl eframe::App for VibroApp {
             .filter(|points| !points.is_empty())
             .collect();
 
+        let chart_channel = self
+            .chart
+            .run_preview
+            .as_ref()
+            .map_or(Channel::Ch0, |run| run.channel);
+        let channel_label = match chart_channel {
+            Channel::Ch0 => "CH0",
+            Channel::Ch1 => "CH1",
+        };
         if let Some((idx, vd)) = self.view_recording.zip(view_data.as_ref()) {
-            let window = self.chart.selection.clone().unwrap_or_else(|| Selection {
-                t_from: 0.0,
-                t_to: vd.end_tick().saturating_sub(vd.start_tick()) as f64 / SYSTIMER_HZ,
+            let window = self.chart.visible_selection().cloned().unwrap_or_else(|| {
+                Selection {
+                    t_from: 0.0,
+                    t_to:   vd.end_tick().saturating_sub(vd.start_tick()) as f64 / SYSTIMER_HZ,
+                }
             });
-            if self.run_estimate.as_ref().is_none_or(|prev| prev.recording != idx || prev.window != window) {
+            if self.run_estimate.as_ref().is_none_or(|prev| {
+                prev.recording != idx || prev.window != window || prev.channel != chart_channel
+            }) {
                 let rec = self.shared.lock().unwrap().recordings[idx].clone();
-                let result = measure_run(&rec, &window, Channel::Ch0);
-                self.run_estimate = Some(ViewedRunEstimate { recording: idx, window, result });
+                let result = measure_run(&rec, &window, chart_channel);
+                self.run_estimate = Some(ViewedRunEstimate {
+                    recording: idx,
+                    window,
+                    channel: chart_channel,
+                    result,
+                });
             }
-            if let (Some(_), Ok(run)) = (&self.chart.selection, &self.run_estimate.as_ref().unwrap().result) {
-                self.rec_mean_1x.insert(idx, run.vector);
-            } else {
-                self.rec_mean_1x.remove(&idx);
+            if self.chart.run_preview.is_none() {
+                if let (Some(_), Ok(run)) =
+                    (&self.chart.selection, &self.run_estimate.as_ref().unwrap().result)
+                {
+                    self.rec_mean_1x.insert(idx, run.vector);
+                } else {
+                    self.rec_mean_1x.remove(&idx);
+                }
             }
         } else {
             self.run_estimate = None;
@@ -790,7 +854,6 @@ impl eframe::App for VibroApp {
                                     .clicked()
                                 {
                                     self.switch_recording(None);
-                                    self.editing_comment.clear();
                                 }
                                 // Обратный порядок: свежие записи сверху.
                                 for i in (0..n_recs).rev() {
@@ -817,10 +880,6 @@ impl eframe::App for VibroApp {
 
                                     if clicked {
                                         self.switch_recording(Some(i));
-                                        self.editing_comment = self.rec_comments
-                                            .get(&self.rec_list_cache[i].1)
-                                            .cloned()
-                                            .unwrap_or_default();
                                     }
                                 }
                             });
@@ -911,7 +970,7 @@ impl eframe::App for VibroApp {
                     .show(ui, |ui| {
                         // Lane visibility toggles.
                         {
-                            let names = ["Tacho", "CH0", "1x A", "1x Φ", "2x A", "2x Φ"];
+                            let names = ["Tacho", channel_label, "1x A", "1x Φ", "2x A", "2x Φ"];
                             for (i, name) in names.iter().enumerate() {
                                 ui.checkbox(&mut self.lane_visible[i], *name);
                             }
@@ -920,7 +979,7 @@ impl eframe::App for VibroApp {
                             self.chart.fit_all();
                         }
                         if ui.button("Clear selection").clicked() {
-                            self.chart.selection = None;
+                            self.chart.clear_selection();
                         }
                         if ui.button("Clear cursor lock").clicked() {
                             self.chart.locked_cursor_t = None;
@@ -934,9 +993,10 @@ impl eframe::App for VibroApp {
                         if let Some(error) = &self.steady_window_error {
                             ui.colored_label(ui.visuals().warn_fg_color, format!("Поиск окна · {error}"));
                         }
-                        if let Some(ref sel) = self.chart.selection {
+                        if let Some(sel) = self.chart.visible_selection() {
+                            let label = if self.chart.run_preview.is_some() { "Окно пуска" } else { "Sel" };
                             ui.label(format!(
-                                "Sel: {:.3}s – {:.3}s ({:.3}s)",
+                                "{label}: {:.3}s – {:.3}s ({:.3}s)",
                                 sel.t_from,
                                 sel.t_to,
                                 sel.t_to - sel.t_from
@@ -1137,19 +1197,29 @@ impl eframe::App for VibroApp {
 
             // KP flag spans — прямоугольники из KEYPHASOR_LEVEL_FLAG (ширина метки).
             // Рисуем step_line внизу 10% Y-range.
-            let ch0_sign = if self.invert_ch0 { -1.0 } else { 1.0 };
-            let wave_ch0: Vec<_> = capture_plot
+            let sign = if self.invert_ch0 && chart_channel == Channel::Ch0 {
+                -1.0
+            } else {
+                1.0
+            };
+            let wave: Vec<_> = capture_plot
                 .spans
                 .iter()
-                .map(|span| span.wave_ch0(start_tick, ch0_sign))
+                .map(|span| span.wave(start_tick, chart_channel, sign))
                 .collect();
             let spans = &capture_plot.spans;
-            let (ch0_min, ch0_max) = waveform_range(&wave_ch0);
+            let (wave_min, wave_max) = waveform_range(&wave);
 
-            let amp_line = order_lines(&order_points, |p| p.vv_ch0_1x.amplitude);
-            let phase_line = order_lines(&order_points, |p| p.vv_ch0_1x.phase_deg());
-            let amp_2x_line = order_lines(&order_points, |p| p.vv_ch0_2x.amplitude);
-            let phase_2x_line = order_lines(&order_points, |p| p.vv_ch0_2x.phase_deg());
+            let amp_line = order_lines(&order_points, |p| p.vv_1x(chart_channel).amplitude);
+            let phase_line = order_lines(&order_points, |p| p.vv_1x(chart_channel).phase_deg());
+            let vv_2x = |p: &OrderPoint| {
+                match chart_channel {
+                    Channel::Ch0 => p.vv_ch0_2x,
+                    Channel::Ch1 => p.vv_ch1_2x,
+                }
+            };
+            let amp_2x_line = order_lines(&order_points, |p| vv_2x(p).amplitude);
+            let phase_2x_line = order_lines(&order_points, |p| vv_2x(p).phase_deg());
 
             let (amp_min, amp_max) = amplitude_range(&amp_line);
             let (amp_2x_min, amp_2x_max) = amplitude_range(&amp_2x_line);
@@ -1162,7 +1232,7 @@ impl eframe::App for VibroApp {
             let rpm_color = egui::Color32::from_rgb(255, 200, 50);
             let kp_color = egui::Color32::from_rgb(255, 100, 100);
             let flag_color = egui::Color32::from_rgb(100, 180, 255);
-            let ch0_color = egui::Color32::from_rgb(100, 200, 100);
+            let wave_color = egui::Color32::from_rgb(100, 200, 100);
 
             let pll_color = egui::Color32::from_rgb(50, 255, 150);
             let pll_kp_color = egui::Color32::from_rgb(50, 200, 255);
@@ -1208,12 +1278,12 @@ impl eframe::App for VibroApp {
                     }),
                 },
                 LaneData {
-                    label:      "CH0",
-                    color:      ch0_color,
-                    y_range:    Some((ch0_min, ch0_max)),
+                    label:      channel_label,
+                    color:      wave_color,
+                    y_range:    Some((wave_min, wave_max)),
                     y_view_idx: 1,
                     draw:       Box::new(move |lp| {
-                        lp.lines(&wave_ch0, ch0_color, 1.0);
+                        lp.lines(&wave, wave_color, 1.0);
                     }),
                 },
                 LaneData {
@@ -1271,7 +1341,15 @@ impl eframe::App for VibroApp {
                 .collect();
             show_strip_chart(ui, &mut self.chart, visible_lanes, &capture_plot.marks);
         });
-        self.balance.show(ui.ctx(), &self.shared, self.view_recording, self.chart.selection.as_ref());
+        if let Some(run) = self.balance.show(
+            ui.ctx(),
+            &self.shared,
+            self.view_recording,
+            self.chart.visible_selection(),
+        ) {
+            self.open_balance_run(run);
+            ui.ctx().request_repaint();
+        }
     }
 }
 

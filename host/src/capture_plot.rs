@@ -4,6 +4,7 @@ use vibro_protocol::{
     CaptureState,
     Sample,
 };
+use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::SYSTIMER_HZ;
 use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
@@ -43,16 +44,20 @@ impl PlotSpan<'_> {
         &ticks[from..to]
     }
 
-    pub fn wave_ch0(&self, start_tick: u64, sign: f64) -> Vec<(f64, f64)> {
+    pub fn wave(&self, start_tick: u64, channel: Channel, sign: f64) -> Vec<(f64, f64)> {
         if self.pga == 0 {
             return Vec::new();
         }
         self.samples
             .iter()
             .map(|sample| {
+                let value = match channel {
+                    Channel::Ch0 => sample.ch0,
+                    Channel::Ch1 => sample.ch1,
+                };
                 (
                     seconds(sample.tick, start_tick),
-                    sign * sample.ch0.as_f64() / f64::from(self.pga),
+                    sign * value.as_f64() / f64::from(self.pga),
                 )
             })
             .collect()

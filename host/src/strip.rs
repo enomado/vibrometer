@@ -19,6 +19,7 @@ use egui::{
     Stroke,
     Vec2,
 };
+use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::Selection;
 
 use crate::capture_plot::CaptureMark;
@@ -193,8 +194,10 @@ pub(crate) struct StripChart {
     auto_follow_x: bool,
     /// Per-lane Y viewport.
     y_views: Vec<YView>,
-    /// Выделенный диапазон.
+    /// Выделение записи, которое сохраняется в Parquet.
     pub(crate) selection: Option<Selection>,
+    /// Окно назначенного пуска поверх выделения записи.
+    pub(crate) run_preview: Option<RunPreview>,
     /// Идёт ли drag для выделения (Shift+drag).
     selecting: bool,
     /// Начало drag-выделения (секунды).
@@ -206,6 +209,11 @@ pub(crate) struct StripChart {
     pub(crate) locked_cursor_t: Option<f64>,
 }
 
+pub(crate) struct RunPreview {
+    pub window:  Selection,
+    pub channel: Channel,
+}
+
 impl StripChart {
     pub(crate) fn new(t_total: f64) -> Self {
         Self {
@@ -215,10 +223,41 @@ impl StripChart {
             auto_follow_x:   true,
             y_views:         Vec::new(),
             selection:       None,
+            run_preview:     None,
             selecting:       false,
             sel_anchor:      0.0,
             cursor_t:        None,
             locked_cursor_t: None,
+        }
+    }
+
+    pub(crate) fn visible_selection(&self) -> Option<&Selection> {
+        self.run_preview
+            .as_ref()
+            .map(|run| &run.window)
+            .or(self.selection.as_ref())
+    }
+
+    pub(crate) fn open_run(&mut self, preview: RunPreview, duration: f64) {
+        self.set_total(duration, false);
+        // Масштаб ограничен записанными данными, выделение берётся из сеанса целиком.
+        let from = preview.window.t_from.max(0.0);
+        let to = preview.window.t_to.min(duration);
+        if from < to {
+            self.x_min = from;
+            self.x_max = to;
+            self.auto_follow_x = false;
+        }
+        self.cursor_t = None;
+        self.locked_cursor_t = None;
+        self.run_preview = Some(preview);
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        if self.run_preview.take().is_some() {
+            self.fit_x();
+        } else {
+            self.selection = None;
         }
     }
 
@@ -670,7 +709,7 @@ pub(crate) fn show_strip_chart(
         };
 
         // Selection overlay.
-        if let Some(ref sel) = chart.selection {
+        if let Some(sel) = chart.visible_selection() {
             let x0 = lp.t_to_x(sel.t_from);
             let x1 = lp.t_to_x(sel.t_to);
             let sel_rect = Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), lane_rect.y_range());
@@ -860,6 +899,7 @@ fn handle_input(
             } else {
                 (t_now, chart.sel_anchor)
             };
+            chart.run_preview = None;
             chart.selection = Some(Selection { t_from: a, t_to: b });
         } else {
             // Pan по X.
@@ -901,11 +941,11 @@ fn handle_input(
     }
 
     // Shift+click (без drag) или Escape → снять выделение.
-    if chart.selection.is_some() {
+    if chart.visible_selection().is_some() {
         let shift_click = response.clicked() && modifiers.shift;
         let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
         if shift_click || escape {
-            chart.selection = None;
+            chart.clear_selection();
         }
     }
 }
@@ -1102,6 +1142,7 @@ mod tests {
             Arc::new(Mutex::new(shared)),
             Default::default(),
             Default::default(),
+            crate::recording::recordings_dir(),
         );
         let ctx = egui::Context::default();
         let mut frame = eframe::Frame::_new_kittest();

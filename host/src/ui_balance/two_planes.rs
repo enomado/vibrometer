@@ -39,9 +39,11 @@ use super::sessions::{
     SessionName,
 };
 use super::{
+    ChartRun,
     Load,
     RunChannels,
     RunRef,
+    RunRows,
     RunSlot,
     RunSource,
     run_row,
@@ -74,32 +76,20 @@ impl RunSlots {
         ui: &mut egui::Ui,
         role: &str,
         acquisition: Acquisition,
-        current: Option<&RunRef>,
-        source: &RunSource<'_>,
+        rows: &mut RunRows<'_>,
         initial: Option<&RunSlot>,
     ) -> bool {
         let initial_rpm = initial.and_then(RunSlot::rpm);
         match acquisition {
-            Acquisition::Together => {
-                run_row(
-                    ui,
-                    role,
-                    &mut self.first,
-                    current,
-                    RunChannels::Pair,
-                    source,
-                    initial_rpm,
-                )
-            }
+            Acquisition::Together => run_row(ui, role, &mut self.first, RunChannels::Pair, rows, initial_rpm),
             Acquisition::MoveSensor(channel) => {
                 let channels = RunChannels::Single(channel);
                 let first = run_row(
                     ui,
                     &format!("{role} · опора 1"),
                     &mut self.first,
-                    current,
                     channels,
-                    source,
+                    rows,
                     initial_rpm,
                 );
                 // В начальном пуске опора 1 задаёт эталон и для опоры 2.
@@ -108,9 +98,8 @@ impl RunSlots {
                     ui,
                     &format!("{role} · опора 2"),
                     &mut self.second,
-                    current,
                     channels,
-                    source,
+                    rows,
                     reference_rpm,
                 );
                 first || second
@@ -268,17 +257,17 @@ impl Setup {
 
 #[derive(Default)]
 pub(super) struct Panel {
-    acquisition: Acquisition,
-    calibration: [RunSlots; 3],
-    control:     RunSlots,
-    installed:   InstalledFields<2>,
-    history:     History<RunRefs, Installed<2>, TwoPlaneControl>,
-    masses:      [String; 2],
-    angles:      [String; 2],
-    influence:   Option<InfluenceMatrix>,
-    report:      Option<Report>,
-    sessions:    Picker,
-    status:      Option<Result<String, String>>,
+    acquisition:       Acquisition,
+    calibration:       [RunSlots; 3],
+    control:           RunSlots,
+    installed:         InstalledFields<2>,
+    history:           History<RunRefs, Installed<2>, TwoPlaneControl>,
+    masses:            [String; 2],
+    angles:            [String; 2],
+    influence:         Option<InfluenceMatrix>,
+    report:            Option<Report>,
+    sessions:          Picker,
+    pub(super) status: Option<Result<String, String>>,
 }
 
 impl Panel {
@@ -391,9 +380,16 @@ impl Panel {
         current: Option<&RunRef>,
         dir: &Path,
         shared: &Mutex<Shared>,
+        chart_run: &mut Option<ChartRun>,
     ) {
-        let source = RunSource { dir, shared };
-        let calibration_changed = ui.add_enabled_ui(self.history.is_empty(), |ui| {
+        let editable = self.history.is_empty();
+        let mut rows = RunRows {
+            current,
+            source: RunSource { dir, shared },
+            editable,
+            chart_run,
+        };
+        let mut calibration_changed = ui.add_enabled_ui(editable, |ui| {
             let old_acquisition = self.acquisition;
             let current_channel = match self.acquisition {
                 Acquisition::MoveSensor(channel) => channel,
@@ -420,23 +416,28 @@ impl Panel {
                     });
                 }
             }
-            let mut changed = self.acquisition != old_acquisition;
-            let [initial, trials @ ..] = &mut self.calibration;
-            let [initial_role, trial_roles @ ..] = CALIBRATION_LABELS;
-            changed |= initial.ui(ui, initial_role, self.acquisition, current, &source, None);
-            let reference = Some(&initial.first);
-            for (role, slot) in trial_roles.into_iter().zip(trials) {
-                changed |= slot.ui(ui, role, self.acquisition, current, &source, reference);
-            }
-            for (i, (mass, angle)) in self.masses.iter_mut().zip(&mut self.angles).enumerate() {
-                changed |= trial_fields(ui, &format!("Груз в плоскости {}", i + 1), mass, angle);
-            }
-            changed
+            self.acquisition != old_acquisition
         }).inner;
-        let reference = Some(&self.calibration[0].first);
+        let [initial, trials @ ..] = &mut self.calibration;
+        let [initial_role, trial_roles @ ..] = CALIBRATION_LABELS;
+        calibration_changed |= initial.ui(ui, initial_role, self.acquisition, &mut rows, None);
+        let reference = Some(&initial.first);
+        for (role, slot) in trial_roles.into_iter().zip(trials) {
+            calibration_changed |= slot.ui(ui, role, self.acquisition, &mut rows, reference);
+        }
+        calibration_changed |= ui
+            .add_enabled_ui(editable, |ui| {
+                let mut changed = false;
+                for (i, (mass, angle)) in self.masses.iter_mut().zip(&mut self.angles).enumerate() {
+                    changed |= trial_fields(ui, &format!("Груз в плоскости {}", i + 1), mass, angle);
+                }
+                changed
+            })
+            .inner;
+        rows.editable = true;
         if self
             .control
-            .ui(ui, "Контрольный", self.acquisition, current, &source, reference)
+            .ui(ui, "Контрольный", self.acquisition, &mut rows, reference)
         {
             self.installed = InstalledFields::default();
             if let Some(report) = &mut self.report {
@@ -483,11 +484,21 @@ impl Panel {
             self.history.show(
                 ui,
                 |ui, runs, control| {
-                    if let Some(second) = &runs.second {
-                        ui.label(format!("Опора 1 · {}", runs.first.label()));
-                        ui.label(format!("Опора 2 · {}", second.label()));
-                    } else {
-                        ui.label(runs.first.label());
+                    match self.acquisition {
+                        Acquisition::MoveSensor(channel) => {
+                            for (support, run) in runs.refs().enumerate() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(format!("Опора {} · {}", support + 1, run.label()));
+                                    run.chart_links(ui, RunChannels::Single(channel), chart_run);
+                                });
+                            }
+                        }
+                        Acquisition::Together => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(runs.first.label());
+                                runs.first.chart_links(ui, RunChannels::Pair, chart_run);
+                            });
+                        }
                     }
                     show_residuals(ui, control);
                     for (support, run) in control.runs.iter().enumerate() {

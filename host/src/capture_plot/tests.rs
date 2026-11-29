@@ -46,6 +46,7 @@ fn render(rec: Recording, use_spline: bool) -> (VibroApp, egui::FullOutput) {
         Arc::new(Mutex::new(shared)),
         Default::default(),
         Default::default(),
+        crate::recording::recordings_dir(),
     );
     app.use_spline = use_spline;
     app.smooth_1x = 5;
@@ -166,7 +167,7 @@ fn capture_plot_normalizes_each_period_and_breaks_at_loss() {
                     p.vv_ch0_1x.amplitude
                 );
             }
-            let wave = span.wave_ch0(BASE, 1.0);
+            let wave = span.wave(BASE, Channel::Ch0, 1.0);
             assert!(wave.iter().any(|&(_, y)| (y - 1200.0).abs() < 1.0));
         }
 
