@@ -102,6 +102,7 @@ fn render(rec: Recording, use_spline: bool, sections: &[&str]) -> (VibroApp, egu
             ]);
         }
     }
+    let output = run_ui(Vec::new());
     (app, output)
 }
 
@@ -495,8 +496,22 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
     let mut rec = recording_with_gain_change();
     rec.selection = Some(window_between(BOUNDARY + REV, END - REV));
     let first_missing = BASE + REV;
+    let middle = first_missing + 16_000..=BOUNDARY - 8_000;
     rec.samples
         .retain(|sample| ![first_missing, first_missing + 8000].contains(&sample.tick));
+    for sample in &mut rec.samples {
+        if sample.tick >= BOUNDARY {
+            sample.ch0.0 /= 2;
+        }
+        // Крайние отсчёты лежат за пределами полных оборотов. По счётчику
+        // видно, что выделение захватило оба и исключило соседние участки.
+        if [first_missing - 8_000, *middle.start()].contains(&sample.tick) {
+            sample.ch0.0 = 8_388_607;
+        }
+        if [*middle.end(), BOUNDARY].contains(&sample.tick) {
+            sample.ch0.0 = -8_388_608;
+        }
+    }
     let capture = rec.capture.as_mut().unwrap();
     capture.periods[1].epoch = Some(CaptureEpoch(3));
     capture.journal_coverage = Some(BASE + 1..END - 1);
@@ -525,10 +540,15 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         armed(BOUNDARY - 1000, 3, 1000, 8),
     ];
 
-    let (_, output) = render(
+    let middle_label = format!(
+        "0.021000–0.239500 с · тики сэмплов {}–{}",
+        middle.start(),
+        middle.end(),
+    );
+    let (app, output) = render(
         parquet_round_trip(&rec),
         false,
-        &[SUMMARY_TITLE, VERIFIED_RANGES_TITLE],
+        &[SUMMARY_TITLE, VERIFIED_RANGES_TITLE, &middle_label],
     );
     assert_shown(&output, "Целостность всей записи · неполное покрытие журнала");
     assert_shown(&output, "Длительность подтверждённых участков · 0.476500 с");
@@ -564,6 +584,24 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
     ] {
         assert_shown(&output, &format!("{bounds} с · тики сэмплов {first}–{last}"));
     }
+
+    let expected = window_between(*middle.start(), *middle.end());
+    assert_eq!(app.chart.visible_selection(), Some(&expected));
+    let estimate = app.run_estimate.as_ref().unwrap();
+    assert_eq!(estimate.window, expected);
+    let run = estimate.result.as_ref().unwrap();
+    assert!((run.vector.amplitude - 1200.0).abs() < 0.2, "{run}");
+    assert!((run.vector.phase - 0.6).abs() < 0.001, "{run}");
+    assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01, "{run}");
+    assert_eq!(run.saturated_samples.0, 2);
+    assert_shown(
+        &output,
+        &format!(
+            "Целостность подтверждена · тики окна {}–{}",
+            middle.start(),
+            middle.end()
+        ),
+    );
 }
 
 #[test]

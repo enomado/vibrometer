@@ -276,6 +276,11 @@ pub(super) fn residual_text(amplitude: f64, initial_amplitude: f64) -> String {
     format!("{amplitude:.2} LSB при PGA 1{ratio}")
 }
 
+pub(super) fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeComparison) -> String {
+    let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
+    format!("Изменение 1× · {support}{comparison}")
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ResidualPrediction {
     pub vector: VibroVector,
@@ -300,11 +305,11 @@ pub(super) fn show_residual_comparison(
             value
         }
     };
-    let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
-    ui.label(format!("Остаток · {support}{}", vector_text(measured)));
+    let support_label = support.map_or_else(String::new, |support| format!("опора {support} · "));
+    ui.label(format!("Остаток · {support_label}{}", vector_text(measured)));
     if let Some(expected) = expected {
         ui.label(format!(
-            "Ожидаемый 1× · {support}{}",
+            "Ожидаемый 1× · {support_label}{}",
             vector_text(expected.vector)
         ));
         let difference = (measured - expected.vector).amplitude;
@@ -316,7 +321,7 @@ pub(super) fn show_residual_comparison(
             "в пределах разброса"
         };
         let mut comparison = egui::RichText::new(format!(
-            "Расхождение 1× · {support}{} · разброс по оборотам {spread:.2} LSB при PGA 1 · {verdict}",
+            "Расхождение 1× · {support_label}{} · разброс по оборотам {spread:.2} LSB при PGA 1 · {verdict}",
             text(difference)
         ));
         if exceeds {
@@ -325,17 +330,8 @@ pub(super) fn show_residual_comparison(
         ui.label(comparison)
             .on_hover_text("Модуль разности векторов 1× и оценка её разброса по IQ отдельных оборотов.");
     }
-    show_amplitude_comparison(ui, &support, initial, control);
-}
-
-fn show_amplitude_comparison(
-    ui: &mut egui::Ui,
-    support: &str,
-    initial: &RunMeasurement,
-    control: &RunMeasurement,
-) {
     let comparison = AmplitudeComparison::between(initial, control);
-    let mut label = egui::RichText::new(format!("Изменение 1× · {support}{comparison}"));
+    let mut label = egui::RichText::new(amplitude_comparison_text(support, &comparison));
     if !comparison.is_decrease() {
         label = label.color(ui.visuals().warn_fg_color);
     }

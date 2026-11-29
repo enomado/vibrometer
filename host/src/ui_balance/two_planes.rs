@@ -15,7 +15,10 @@ use vibro_analysis::balance::influence::{
     InfluenceMatrix,
     TrialWeight,
 };
-use vibro_receiver::balancing::uncertainty::control_residual_spreads;
+use vibro_receiver::balancing::uncertainty::{
+    AmplitudeComparison,
+    control_residual_spreads,
+};
 use vibro_receiver::balancing::{
     TwoPlaneBalance,
     TwoPlaneControl,
@@ -31,6 +34,7 @@ use super::controls::{
     PREDICTION_HINT,
     ResidualPrediction,
     SavedHistory,
+    amplitude_comparison_text,
     check_distinct,
     installed_weights,
     new_session,
@@ -642,13 +646,14 @@ impl Report {
             for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
                 let support = i + 1;
                 let source = run.source_label(channel);
-                let residual = residual_text(
-                    result.measured.runs[i].vector.amplitude,
-                    self.measurements.initial[i].vector.amplitude,
-                );
+                let initial = &self.measurements.initial[i];
+                let measured = &result.measured.runs[i];
+                let residual = residual_text(measured.vector.amplitude, initial.vector.amplitude);
+                let comparison = AmplitudeComparison::between(initial, measured);
+                let change = amplitude_comparison_text(Some(support), &comparison);
                 writeln!(
                     text,
-                    "Контрольный пуск · опора {support} · {source}\nОстаток 1× · опора {support} · {residual}"
+                    "Контрольный пуск · опора {support} · {source}\nОстаток 1× · опора {support} · {residual}\n{change}"
                 )
                 .unwrap();
             }

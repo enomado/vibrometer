@@ -21,6 +21,7 @@ use vibro_analysis::balance::influence::{
     TrialWeight,
 };
 use vibro_receiver::balancing::uncertainty::{
+    AmplitudeComparison,
     CorrectionUncertainty,
     TrialResponse,
     control_residual_spread,
@@ -60,6 +61,7 @@ use self::controls::{
     PREDICTION_HINT,
     ResidualPrediction,
     SavedHistory,
+    amplitude_comparison_text,
     check_distinct,
     installed_weights,
     new_session,
@@ -1104,9 +1106,11 @@ impl Report {
         if let Some((run, result)) = control {
             let source = run.source_label(self.setup.channel);
             let residual = residual_text(result.run.vector.amplitude, self.initial.vector.amplitude);
+            let comparison = AmplitudeComparison::between(&self.initial, &result.run);
+            let change = amplitude_comparison_text(None, &comparison);
             writeln!(
                 text,
-                "Контрольный пуск · {source}\nОстаток 1× · {residual}\nДокоррекция · {}°",
+                "Контрольный пуск · {source}\nОстаток 1× · {residual}\n{change}\nДокоррекция · {}°",
                 result.trim
             )
             .unwrap();
@@ -1412,6 +1416,27 @@ mod tests {
                 "нет строки {line:?} в {text:?}"
             );
         }
+    }
+
+    fn assert_copied_comparisons<'a>(
+        text: &'a str,
+        output: &egui::FullOutput,
+        supports: usize,
+    ) -> Vec<&'a str> {
+        let prefix = "Изменение 1× · ";
+        let shown: Vec<_> = text_shapes(output)
+            .map(|shape| shape.galley.text())
+            .filter(|line| line.starts_with(prefix))
+            .collect();
+        let copied: Vec<_> = text.lines().filter(|line| line.starts_with(prefix)).collect();
+        assert_eq!(copied.len(), supports, "{copied:?}");
+        for (i, line) in copied.iter().enumerate() {
+            if supports > 1 {
+                assert!(line.starts_with(&format!("{prefix}опора {} · ", i + 1)), "{line}");
+            }
+            assert!(shown.contains(line), "нет строки {line:?} среди {shown:?}");
+        }
+        copied
     }
 
     fn assert_copied_residual(text: &str, prefix: &str, expected: f64) {
@@ -2511,6 +2536,8 @@ mod tests {
             ui.click("Рассчитать", 0);
             let output = ui.frame(Vec::new());
             assert_amplitude_comparison(&output, prefix, verdict, [initial, interval], warning);
+            let copied = ui.copy_balance_result();
+            assert_copied_comparisons(&copied, &output, 1);
             assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
         }
 
@@ -2901,6 +2928,7 @@ mod tests {
         assert_copied_residual(&copied, "Остаток 1× · ", 30.0);
         assert!(!copied.contains("017.parquet"));
         let output = ui.scroll_down("Рассчитать");
+        let comparisons = assert_copied_comparisons(&copied, &output, 1);
         assert_shown_amplitudes(&output, "Остаток · ", &[75.0 + bias, 30.0]);
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0, 30.0]);
         assert_shown_amplitudes(&output, "Расхождение 1× · ", &[bias, 0.0]);
@@ -2917,7 +2945,8 @@ mod tests {
         assert_eq!(installed, ["3.50 г @ 20.0°", "3.50 г @ 20.0° + 0.30 г @ 20.0°"]);
         assert_rendered_weight(&output, "Докоррекция", 0.2, 20.0);
         ui.click("Контрольный пуск 1", 0);
-        assert_rendered_weight(&ui.frame(Vec::new()), "Докоррекция", 0.58, 20.0);
+        let output = ui.frame(Vec::new());
+        assert_rendered_weight(&output, "Докоррекция", 0.58, 20.0);
         ui.scroll("Контрольный пуск 1", 400.0);
         let copied = ui.copy_balance_result();
         assert!(copied.starts_with(&calibration_text));
@@ -2929,6 +2958,7 @@ mod tests {
             ],
         );
         assert_copied_residual(&copied, "Остаток 1× · ", 75.0 + bias);
+        assert_ne!(assert_copied_comparisons(&copied, &output, 1), comparisons);
         assert!(!copied.contains("016.parquet"));
 
         fs::remove_file(dir.join("012.parquet")).unwrap();
@@ -3571,7 +3601,9 @@ mod tests {
         ui.click("Две плоскости", 0);
         ui.open_session(name);
         assert_eq!(ui.copy_balance_result(), copied);
-        assert_comparison(&ui.scroll_down("Рассчитать"));
+        let output = ui.scroll_down("Рассчитать");
+        assert_comparison(&output);
+        assert_copied_comparisons(&copied, &output, 2);
     }
 
     #[test]
@@ -3719,6 +3751,7 @@ mod tests {
         assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 20.38);
         assert!(!copied.contains("036.parquet") && !copied.contains("037.parquet"));
         let output = ui.scroll("Контрольный пуск 1", -600.0);
+        let comparisons = assert_copied_comparisons(&copied, &output, 2);
         // Амплитуды из геометрии стенда для оставшихся 0,5/0,5 г и 0,2/0,1 г.
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0, 23.23]);
         assert_shown_amplitudes(&output, "Остаток · опора 2 · ", &[80.92, 20.38]);
@@ -3755,6 +3788,10 @@ mod tests {
         assert_copied_two_plane_trim(&copied, [0.5, 0.5]);
         assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 45.0);
         assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 80.92);
+        let selected = assert_copied_comparisons(&copied, &output, 2);
+        for (old, new) in comparisons.into_iter().zip(selected) {
+            assert_ne!(old, new);
+        }
         assert!(!copied.contains("038.parquet") && !copied.contains("039.parquet"));
         ui.scroll("Копировать результат", -400.0);
 

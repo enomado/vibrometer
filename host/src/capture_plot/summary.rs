@@ -16,6 +16,7 @@ use vibro_protocol::{
 use vibro_receiver::recording_file::{
     ReceivedFrameGap,
     RecordingCapture,
+    Selection,
 };
 use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
@@ -243,36 +244,54 @@ fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<&[ReceivedFrameGap]>) {
         });
 }
 
-fn show_verified_ranges(ui: &mut egui::Ui, ranges: &[RangeInclusive<u64>], start_tick: u64) {
+fn show_verified_ranges(
+    ui: &mut egui::Ui,
+    ranges: &[RangeInclusive<u64>],
+    start_tick: u64,
+    current: Option<&Selection>,
+) -> Option<Selection> {
     egui::CollapsingHeader::new(format!("Непрерывные подтверждённые участки · {}", ranges.len()))
         .id_salt("verified_capture_ranges")
         .show(ui, |ui| {
-            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+            let row_height = ui.spacing().interact_size.y;
             egui::ScrollArea::both()
                 .id_salt("verified_capture_range_rows")
                 .max_height(180.0)
                 .show_rows(ui, row_height, ranges.len(), |ui, rows| {
+                    let mut selection = None;
                     for range in &ranges[rows] {
                         let (first, last) = (*range.start(), *range.end());
+                        let window = Selection {
+                            t_from: seconds(first, start_tick),
+                            t_to:   seconds(last, start_tick),
+                        };
                         let label = format!(
                             "{:.6}–{:.6} с · тики сэмплов {first}–{last}",
-                            seconds(first, start_tick),
-                            seconds(last, start_tick),
+                            window.t_from, window.t_to,
                         );
-                        ui.add(egui::Label::new(label).wrap_mode(egui::TextWrapMode::Extend));
+                        let row = egui::Button::selectable(current == Some(&window), label)
+                            .wrap_mode(egui::TextWrapMode::Extend);
+                        if ui.add(row).on_hover_text("Выделить участок на графике").clicked()
+                        {
+                            selection = Some(window);
+                        }
                     }
-                });
-        });
+                    selection
+                })
+                .inner
+        })
+        .body_returned
+        .flatten()
 }
 
-pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
+pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selection>) -> Option<Selection> {
     const TITLE: &str = "Целостность всей записи";
     const DURATION: &str = "Длительность подтверждённых участков";
     let Some(capture) = &view.capture else {
         ui.label(format!(
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {DURATION} неизвестна"
         ));
-        return;
+        return None;
     };
 
     let ticks = view.start_tick()..view.end_tick().saturating_add(1);
@@ -289,12 +308,14 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
-            match verified_capture_ranges(&view.samples, capture) {
+            let selection = match verified_capture_ranges(&view.samples, capture) {
                 Ok(ranges) => {
                     let duration_ticks = ranges.iter().map(|range| range.end() - range.start()).sum();
                     ui.label(format!("{DURATION} · {:.6} с", seconds(duration_ticks, 0)));
-                    if !ranges.is_empty() {
-                        show_verified_ranges(ui, &ranges, ticks.start);
+                    if ranges.is_empty() {
+                        None
+                    } else {
+                        show_verified_ranges(ui, &ranges, ticks.start, current)
                     }
                 }
                 Err(issue) => {
@@ -302,8 +323,9 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
                         ui.visuals().warn_fg_color,
                         format!("{DURATION} неизвестна · {issue}"),
                     );
+                    None
                 }
-            }
+            };
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                 if !confirmed.is_empty() {
                     ui.label("Подтверждённые тики журнала (верхняя граница исключена)");
@@ -336,5 +358,8 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
                 show_frame_gaps(ui, capture.frame_gaps.as_deref());
                 show_journal_timeline(ui, capture, view.start_tick()..=view.end_tick());
             }
-        });
+            selection
+        })
+        .body_returned
+        .flatten()
 }
