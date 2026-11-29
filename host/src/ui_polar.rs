@@ -1,5 +1,6 @@
 use eframe::egui;
 use vibro_analysis::math::complex::VibroVector;
+use vibro_receiver::balancing::ResidualPrediction;
 use vibro_receiver::run_estimate::RunMeasurement;
 
 use crate::format::format_compact_value;
@@ -134,7 +135,7 @@ pub(crate) fn draw_polar_view(
 #[derive(Clone, Copy)]
 pub(crate) struct ControlVectors<'a> {
     pub measured: &'a RunMeasurement,
-    pub expected: Option<VibroVector>,
+    pub expected: Option<ResidualPrediction>,
 }
 
 pub(crate) fn draw_balance_polar<'a>(
@@ -152,13 +153,16 @@ pub(crate) fn draw_balance_polar<'a>(
     let expected_color = egui::Color32::from_rgb(90, 215, 215);
     let measured = control.map(|control| control.measured);
     let expected = control.and_then(|control| control.expected);
-    // Край диска или прогноз любого пуска может задать масштаб всей истории.
+    // Масштаб учитывает края обоих дисков каждого пуска, включая невыбранные.
     let disk_extent = |run: &RunMeasurement| run.vector.amplitude + run.iq_std;
     let max_amp = calibration
         .iter()
         .map(|&(_, run)| disk_extent(run))
         .chain(all_controls.map(|control| {
-            disk_extent(control.measured).max(control.expected.map_or(0.0, |vector| vector.amplitude))
+            let expected_extent = control
+                .expected
+                .map_or(0.0, |prediction| prediction.vector.amplitude + prediction.spread);
+            disk_extent(control.measured).max(expected_extent)
         }))
         .fold(1.0_f64, f64::max);
     let vectors = calibration
@@ -183,15 +187,24 @@ pub(crate) fn draw_balance_polar<'a>(
                 );
             }
         }
-        if let Some(vector) = expected.filter(|vector| vector.amplitude > 0.0) {
-            let end = endpoint(vector);
-            // Широкий луч и полое кольцо остаются видны при совпадении с измерением.
-            painter.line_segment([center, end], egui::Stroke::new(6.0, expected_color));
-            painter.circle_stroke(end, 7.0, egui::Stroke::new(1.5, expected_color));
+        if let Some(prediction) = expected {
+            let end = endpoint(prediction.vector);
+            if prediction.spread > 0.0 {
+                painter.circle_stroke(
+                    end,
+                    screen_radius(prediction.spread),
+                    egui::Stroke::new(2.0, expected_color),
+                );
+            }
+            if prediction.vector.amplitude > 0.0 {
+                // Широкий луч и полое кольцо остаются видны при совпадении с измерением.
+                painter.line_segment([center, end], egui::Stroke::new(6.0, expected_color));
+                painter.circle_stroke(end, 7.0, egui::Stroke::new(1.5, expected_color));
+            }
         }
         ui.vertical(|ui| {
             ui.small(format!("Шкала до {max_amp:.2} LSB при PGA 1"));
-            ui.small("Диски · СКО IQ по оборотам");
+            ui.small("Диски · разброс IQ по оборотам");
             for (label, run, color) in vectors {
                 let vector = run.vector;
                 if vector.amplitude > 0.0 {
@@ -199,11 +212,12 @@ pub(crate) fn draw_balance_polar<'a>(
                 }
                 ui.colored_label(color, balance_vector_label(label, vector));
             }
-            if let Some(vector) = expected {
+            if let Some(prediction) = expected {
                 ui.colored_label(
                     expected_color,
-                    balance_vector_label("Контрольный · прогноз", vector),
-                );
+                    balance_vector_label("Контрольный · прогноз", prediction.vector),
+                )
+                .on_hover_text("Контур прогноза · разброс IQ начального и пробных пусков.");
             }
         });
     });

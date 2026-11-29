@@ -717,7 +717,7 @@ impl ControlResult {
     fn vectors(&self, support: usize) -> ControlVectors<'_> {
         ControlVectors {
             measured: &self.measured.runs[support],
-            expected: self.expected.map(|predictions| predictions[support].vector),
+            expected: self.expected.map(|predictions| predictions[support]),
         }
     }
 

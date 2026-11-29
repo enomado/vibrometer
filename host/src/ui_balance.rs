@@ -1121,7 +1121,7 @@ impl ControlResult {
     fn vectors(&self) -> ControlVectors<'_> {
         ControlVectors {
             measured: &self.run,
-            expected: self.expected.map(|prediction| prediction.vector),
+            expected: self.expected,
         }
     }
 
@@ -4129,6 +4129,196 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn assert_balance_prediction_disks<const N: usize>(
+        output: &egui::FullOutput,
+        scales: [f64; N],
+        predictions: [ResidualPrediction; N],
+        contains_zero: [bool; N],
+    ) {
+        assert_shown_amplitudes(output, "Шкала до ", &scales);
+        let color = text_shapes(output)
+            .find(|shape| shape.galley.text().starts_with("Контрольный · прогноз · "))
+            .unwrap()
+            .galley
+            .job
+            .sections[0]
+            .format
+            .color;
+        let circles = output.shapes.iter().filter_map(|clipped| {
+            match &clipped.shape {
+                egui::Shape::Circle(circle) => Some(circle),
+                _ => None,
+            }
+        });
+        let rings = circles
+            .clone()
+            .filter(|circle| circle.stroke == egui::Stroke::new(1.5, egui::Color32::from_gray(90)))
+            .collect::<Vec<_>>();
+        let disks = circles
+            .filter(|circle| circle.stroke.color == color && circle.stroke.width == 2.0)
+            .collect::<Vec<_>>();
+        assert_eq!(rings.len(), N);
+        assert_eq!(disks.len(), N);
+        for (support, (ring, disk)) in rings.into_iter().zip(disks).enumerate() {
+            let prediction = predictions[support];
+            let vector = prediction.vector;
+            let scale = scales[support];
+            let expected_center = egui::vec2(vector.phase.sin() as f32, -vector.phase.cos() as f32)
+                * (vector.amplitude / scale) as f32;
+            assert_eq!(disk.fill, egui::Color32::TRANSPARENT);
+            assert!(((disk.center - ring.center) / ring.radius - expected_center).length() < 0.001);
+            if vector.amplitude == 0.0 {
+                assert_eq!(disk.center, ring.center);
+            }
+            assert!(disk.radius > 0.0);
+            assert!((disk.radius / ring.radius - (prediction.spread / scale) as f32).abs() < 0.001);
+            assert_eq!(
+                ring.center.distance(disk.center) <= disk.radius,
+                contains_zero[support]
+            );
+        }
+    }
+
+    #[test]
+    fn balance_polar_prediction_iq_disk_one_plane() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = write_one_plane_prediction_history(dir);
+        let write = |number, signal| write_adjacent_control(dir, number, [[50.0, 0.0], signal], false);
+        session.setup.initial = write(20, [250.0, 80.0]);
+        session.setup.with_trial = write(21, [-250.0, -80.0]);
+        let measure = |run: &RunRef| run.measure_parquet(dir, session.setup.channel).unwrap();
+        let initial = measure(&session.setup.initial);
+        let trial = measure(&session.setup.with_trial);
+        let baseline = initial.vector.to_complex();
+        // При пробном грузе 2 г коэффициент равен −V₀, поскольку Vпроб = −V₀.
+        session.influence = [-baseline.re, -baseline.im];
+        session.history.entries.truncate(2);
+        for (entry, grams) in session.history.entries.iter_mut().zip([1.0, 4.0]) {
+            entry.installed[0][0].mass_g = MassGrams::new(grams);
+        }
+        session_rig::write_session(dir, &session);
+        let first = ResidualPrediction {
+            vector: VibroVector::ZERO,
+            spread: 0.5 * (initial.iq_std + trial.iq_std),
+        };
+        let second = ResidualPrediction {
+            vector: VibroVector::from_complex(-3.0 * baseline),
+            spread: initial.iq_std + 2.0 * trial.iq_std,
+        };
+        // Край второго прогноза должен задавать масштаб и при показе первого.
+        let scale = [second.vector.amplitude + second.spread];
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        ui.scroll_down("Рассчитать");
+        ui.click("Векторы пусков 1×", 0);
+        let output = ui.scroll_down("Векторы пусков 1×");
+        assert_balance_prediction_disks(&output, scale, [first], [true]);
+        let control = measure(&session.history.entries[0].runs);
+        assert_balance_iq_disks(&output, scale, &[("Контрольный · измерение", [control], [false])]);
+        ui.click("Контрольный пуск 2", 0);
+        assert_balance_prediction_disks(&ui.frame(Vec::new()), scale, [second], [false]);
+    }
+
+    #[test]
+    fn balance_polar_prediction_iq_disk_two_plane() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let write = |number, signals| {
+            RunRefs {
+                first:  write_adjacent_control(dir, number, signals, false),
+                second: None,
+            }
+        };
+        let load = |grams| {
+            Load {
+                mass_g:    MassGrams::new(grams),
+                angle_deg: AngleDeg::new(0.0),
+            }
+        };
+        let setup = TwoPlaneSetup {
+            acquisition: Acquisition::Together,
+            calibration: [
+                write(30, [[100.0, 30.0], [300.0, 20.0]]),
+                write(31, [[-100.0, -50.0], [400.0, 30.0]]),
+                write(32, [[160.0, 35.0], [100.0, 40.0]]),
+            ],
+            control:     None,
+            trials:      [load(2.0), load(1.0)],
+        };
+        let calibration = setup.calibrate(None, |run| run.recording_parquet(dir)).unwrap();
+        let initial = calibration.measurements.initial;
+        let [trial1, trial2] = calibration.measurements.trials;
+        // Для сонаправленных грузов r₁ и r₂ вещественны. Прогноз использует веса
+        // 1 − r₁ − r₂, r₁, r₂; его радиус складывается с модулями этих весов.
+        let forecast = |weights: [f64; 3]| {
+            std::array::from_fn::<_, 2, _>(|support| {
+                let [a, b, c] = [initial[support], trial1[support], trial2[support]];
+                let [w0, w1, w2] = weights;
+                ResidualPrediction {
+                    vector: VibroVector::from_complex(
+                        a.vector.to_complex() * w0 + b.vector.to_complex() * w1 + c.vector.to_complex() * w2,
+                    ),
+                    spread: w0.abs() * a.iq_std + w1.abs() * b.iq_std + w2.abs() * c.iq_std,
+                }
+            })
+        };
+        let first = forecast([0.5, 0.5, 0.0]);
+        let second = forecast([-4.0, 3.0, 2.0]);
+        let third = forecast([-3.0, 0.0, 4.0]);
+        assert!((first[0].spread - first[1].spread).abs() > 5.0);
+        let scales = [second[0], third[1]].map(|prediction| prediction.vector.amplitude + prediction.spread);
+        let session = TwoPlaneSession {
+            setup,
+            influence: calibration.balance.influence.components(),
+            history: SavedHistory {
+                entries:  [
+                    [vec![load(1.0)], vec![]],
+                    [vec![load(6.0)], vec![load(2.0)]],
+                    [vec![], vec![load(4.0)]],
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, installed)| {
+                    Entry {
+                        runs: write(33 + i as u32, [[60.0, 20.0], [120.0, 50.0]]),
+                        installed,
+                    }
+                })
+                .collect(),
+                selected: Some(ControlIndex(1)),
+            },
+        };
+        fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .references()
+            .chain(session.history.runs().flat_map(RunRefs::refs))
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_legacy(LEGACY_TWO_PLANES);
+        ui.scroll_down("Рассчитать");
+        ui.click("Векторы пусков 1×", 0);
+        let output = ui.scroll_down("Векторы пусков 1×");
+        assert_balance_prediction_disks(&output, scales, second, [false; 2]);
+        ui.scroll("История остатка 1× · LSB при PGA 1", -100.0);
+        ui.click("Контрольный пуск 1", 0);
+        let output = ui.scroll("Контрольный пуск 1", 100.0);
+        assert_balance_prediction_disks(&output, scales, first, [true, false]);
     }
 
     #[test]
