@@ -10,6 +10,7 @@ use vibro_analysis::balance::influence::{
 };
 use vibro_receiver::balancing::session::{
     Acquisition,
+    Entry,
     Installed,
     Load,
     Mode,
@@ -34,6 +35,7 @@ use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::controls::{
+    DraftControl,
     History,
     InstalledFields,
     PREDICTION_HINT,
@@ -41,6 +43,7 @@ use super::controls::{
     show_prediction_preview,
     show_residual_comparison,
     write_control_residual,
+    write_installed_loads,
 };
 use super::sessions::{
     Action,
@@ -166,7 +169,7 @@ struct Report {
     balance:      TwoPlaneBalance,
     measurements: TwoPlaneMeasurements,
     weights:      [TrialWeight; 2],
-    control:      Option<ControlResult>,
+    control:      Option<DraftControl<ControlResult, 2>>,
 }
 
 struct ControlResult {
@@ -219,7 +222,7 @@ impl Panel {
         &mut self,
         dir: &Path,
         shared: &Mutex<Shared>,
-        installed: Option<&Installed<2>>,
+        installed: Option<Installed<2>>,
     ) -> anyhow::Result<()> {
         let mut setup = self.setup()?;
         setup.control = self.control.control(self.acquisition)?;
@@ -240,9 +243,13 @@ impl Panel {
     fn add_control(&mut self, dir: &Path, shared: &Mutex<Shared>) -> anyhow::Result<()> {
         let installed = self.installed.parse()?;
         let runs = self.control.run("Контрольный пуск", self.acquisition)?;
-        self.calculate(dir, shared, Some(&installed))?;
-        let result = self.report.as_mut().unwrap().control.take().unwrap();
-        self.history.push(runs, installed, result);
+        self.calculate(dir, shared, Some(installed))?;
+        let DraftControl { result, installed } = self.report.as_mut().unwrap().control.take().unwrap();
+        self.history.push(
+            runs,
+            installed.expect("грузы проверены для сохранения пуска"),
+            result,
+        );
         self.control = RunSlots::default();
         self.installed = InstalledFields::default();
         Ok(())
@@ -404,7 +411,7 @@ impl Panel {
                 if ui.button("Рассчитать").clicked() {
                     let installed = self.installed.parse().ok();
                     self.status = self
-                        .calculate(dir, shared, installed.as_ref())
+                        .calculate(dir, shared, installed)
                         .err()
                         .map(|e| Err(format!("{e:#}")));
                 }
@@ -429,7 +436,8 @@ impl Panel {
             if action.changed()
                 && let Some(control) = self.report.as_mut().and_then(|report| report.control.as_mut())
             {
-                control.expected = None;
+                control.result.expected = None;
+                control.installed = None;
             }
             if action.clicked() {
                 self.status = self.add_control(dir, shared).err().map(|e| Err(format!("{e:#}")));
@@ -508,15 +516,17 @@ impl Report {
     fn measure_draft(
         &mut self,
         source: &RunSource<'_>,
-        installed: Option<&Installed<2>>,
+        installed: Option<Installed<2>>,
     ) -> anyhow::Result<()> {
         self.control = self
             .setup
             .control
             .as_ref()
             .map(|runs| {
-                self.measure_control(runs, self.setup.acquisition, source, installed)
-                    .context("Контрольный пуск")
+                let result = self
+                    .measure_control(runs, self.setup.acquisition, source, installed.as_ref())
+                    .context("Контрольный пуск")?;
+                Ok::<_, anyhow::Error>(DraftControl { result, installed })
             })
             .transpose()?;
         Ok(())
@@ -543,7 +553,7 @@ impl Report {
         Ok(ControlResult { measured, expected })
     }
 
-    fn operator_text(&self, control: Option<(&RunRefs, &ControlResult)>) -> String {
+    fn operator_text(&self, selected: Option<(&Entry<RunRefs, Installed<2>>, &ControlResult)>) -> String {
         let mut text = format!("Двухплоскостная балансировка\n{LOAD_ANGLE_CONVENTION}\n");
         for (i, correction) in self.balance.correction.into_iter().enumerate() {
             writeln!(text, "Корректирующий груз в плоскости {} · {correction}°", i + 1).unwrap();
@@ -577,7 +587,13 @@ impl Report {
                 writeln!(text, "{line}").unwrap();
             }
         }
-        if let Some((runs, result)) = control {
+        let control = selected
+            .map(|(entry, result)| (&entry.runs, Some(&entry.installed), result))
+            .or_else(|| {
+                let (runs, draft) = self.setup.control.as_ref().zip(self.control.as_ref())?;
+                Some((runs, draft.installed.as_ref(), &draft.result))
+            });
+        if let Some((runs, installed, result)) = control {
             for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
                 let support = i + 1;
                 let initial = &self.measurements.initial[i];
@@ -597,6 +613,7 @@ impl Report {
                     vectors.expected,
                 );
             }
+            write_installed_loads(&mut text, installed);
             if result.expected.is_none() {
                 writeln!(text, "{PREDICTION_HINT}").unwrap();
             }
@@ -614,9 +631,8 @@ impl Report {
         preview: &mut ResidualPreview,
     ) {
         ui.separator();
-        let selected = history
-            .selected()
-            .or_else(|| self.setup.control.as_ref().zip(self.control.as_ref()));
+        let selected = history.selected();
+        let draft = self.control.as_ref().map(|draft| &draft.result);
         let diag = self.balance.diagnostics;
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
@@ -644,7 +660,7 @@ impl Report {
                 self.show_residual_preview(ui, &mut preview.loads)
             });
         }
-        if let Some(control) = &self.control {
+        if let Some(control) = draft {
             ui.strong("Черновик контрольного пуска");
             control.show_residuals(ui, self.measurements.initial);
             control.show_trim(ui);
@@ -677,9 +693,12 @@ impl Report {
                 ];
                 let controls = history
                     .results()
-                    .chain(self.control.as_ref())
+                    .chain(draft)
                     .map(|result| result.vectors(support));
-                let control = selected.map(|(_, result)| result.vectors(support));
+                let control = selected
+                    .map(|(_, result)| result)
+                    .or(draft)
+                    .map(|result| result.vectors(support));
                 draw_balance_polar(ui, &calibration, control, controls);
             }
         });

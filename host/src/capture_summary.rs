@@ -119,6 +119,7 @@ impl<'a> CaptureSummary<'a> {
                     ticks,
                     issue: cut.issue,
                     recording_start: first.tick,
+                    pause_end_unknown: cut.pause_end_unknown,
                 })
             })
             .collect()
@@ -302,10 +303,11 @@ impl fmt::Display for SampleGapRow {
 pub const JOURNAL_TIMELINE_TITLE: &str = "Хронология журнала захвата (секунды от начала записи)";
 
 pub struct JournalEntry {
-    ticks:           Range<u64>,
-    issue:           CaptureIssue,
-    recording_start: u64,
-    clipped:         bool,
+    ticks:             Range<u64>,
+    issue:             CaptureIssue,
+    recording_start:   u64,
+    clipped:           bool,
+    pause_end_unknown: bool,
 }
 
 impl JournalEntry {
@@ -349,6 +351,9 @@ impl fmt::Display for JournalEntry {
         let (from, to) = (self.ticks.start, self.ticks.end);
         write!(f, "тики {from}–{to} · {:.9}–{:.9} с · ", times.start, times.end)?;
         self.write_issue(f)?;
+        if self.pause_end_unknown {
+            return f.write_str(" · конец паузы неизвестен (пропущены переходы журнала)");
+        }
         let duration = to - from;
         let label = if self.clipped
             && matches!(

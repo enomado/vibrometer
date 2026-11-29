@@ -35,8 +35,10 @@ use capture_rig::{
     END,
     REV,
     assert_capture_pause_duration_rows,
+    assert_capture_pause_end,
     assert_epoch_interval_rows,
     legacy_recording,
+    recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
     recording_with_epoch_interval_stats,
     recording_with_gain_change,
@@ -556,6 +558,20 @@ fn capture_pause_duration_cli() {
         .split_once("Хронология журнала захвата (секунды от начала записи)\n")
         .unwrap();
     assert_capture_pause_duration_rows(timeline.lines().map(str::trim));
+}
+
+#[test]
+fn capture_pause_unknown_end_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    for omitted in [0, 1] {
+        let rec = recording_with_capture_pause_and_gap(omitted);
+        write_parquet(&dir.path().join("001.parquet"), &rec);
+        let out = read_capture_summary(dir.path());
+        let (_, timeline) = out
+            .split_once("Хронология журнала захвата (секунды от начала записи)\n")
+            .unwrap();
+        assert_capture_pause_end(timeline.lines().map(str::trim), omitted);
+    }
 }
 
 #[test]

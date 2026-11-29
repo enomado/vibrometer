@@ -13,6 +13,7 @@ use vibro_analysis::balance::influence::{
     TrialWeight,
 };
 use vibro_receiver::balancing::session::{
+    Entry,
     Installed,
     Load,
     Mode,
@@ -52,6 +53,7 @@ use vibro_receiver::run_estimate::{
 use vibro_types::Rpm;
 
 use self::controls::{
+    DraftControl,
     History,
     InstalledFields,
     PREDICTION_HINT,
@@ -60,6 +62,7 @@ use self::controls::{
     show_prediction_preview,
     show_residual_comparison,
     write_control_residual,
+    write_installed_loads,
 };
 use self::sessions::{
     Action,
@@ -309,7 +312,7 @@ struct Report {
     initial:    RunMeasurement,
     with_trial: RunMeasurement,
     trial:      TrialWeight,
-    control:    Option<ControlResult>,
+    control:    Option<DraftControl<ControlResult, 1>>,
     balance:    OnePlaneBalance,
 }
 
@@ -406,7 +409,7 @@ impl BalancePanel {
         })
     }
 
-    fn calculate(&mut self, shared: &Mutex<Shared>, installed: Option<&Installed<1>>) -> anyhow::Result<()> {
+    fn calculate(&mut self, shared: &Mutex<Shared>, installed: Option<Installed<1>>) -> anyhow::Result<()> {
         let mut setup = self.setup()?;
         setup.control = self.control.assigned.clone();
         check_distinct(setup.runs().chain(self.history.runs()))?;
@@ -429,9 +432,13 @@ impl BalancePanel {
             .assigned
             .clone()
             .context("Назначьте контрольный пуск")?;
-        self.calculate(shared, Some(&installed))?;
-        let result = self.report.as_mut().unwrap().control.take().unwrap();
-        self.history.push(run, installed, result);
+        self.calculate(shared, Some(installed))?;
+        let DraftControl { result, installed } = self.report.as_mut().unwrap().control.take().unwrap();
+        self.history.push(
+            run,
+            installed.expect("грузы проверены для сохранения пуска"),
+            result,
+        );
         self.control = RunSlot::default();
         self.installed = InstalledFields::default();
         Ok(())
@@ -624,7 +631,7 @@ impl BalancePanel {
                 if ui.button("Рассчитать").clicked() {
                     let installed = self.installed.parse().ok();
                     self.status = self
-                        .calculate(shared, installed.as_ref())
+                        .calculate(shared, installed)
                         .err()
                         .map(|e| Err(format!("{e:#}")));
                 }
@@ -651,7 +658,8 @@ impl BalancePanel {
             if action.changed()
                 && let Some(control) = self.report.as_mut().and_then(|r| r.control.as_mut())
             {
-                control.expected = None;
+                control.result.expected = None;
+                control.installed = None;
             }
             if action.clicked() {
                 self.status = self.add_control(shared).err().map(|e| Err(format!("{e:#}")));
@@ -956,15 +964,17 @@ impl Report {
     fn measure_draft(
         &mut self,
         source: &RunSource<'_>,
-        installed: Option<&Installed<1>>,
+        installed: Option<Installed<1>>,
     ) -> anyhow::Result<()> {
         self.control = self
             .setup
             .control
             .as_ref()
             .map(|run| {
-                self.measure_control(run, self.setup.channel, source, installed)
-                    .context("Контрольный пуск")
+                let result = self
+                    .measure_control(run, self.setup.channel, source, installed.as_ref())
+                    .context("Контрольный пуск")?;
+                Ok::<_, anyhow::Error>(DraftControl { result, installed })
             })
             .transpose()?;
         Ok(())
@@ -997,7 +1007,7 @@ impl Report {
         })
     }
 
-    fn operator_text(&self, control: Option<(&RunRef, &ControlResult)>) -> String {
+    fn operator_text(&self, selected: Option<(&Entry<RunRef, Installed<1>>, &ControlResult)>) -> String {
         let correction = self.balance.correction;
         let mut text = format!(
             "Одноплоскостная балансировка\n\
@@ -1022,8 +1032,15 @@ impl Report {
         );
         let response = TrialResponse::between(&self.initial, &self.with_trial);
         writeln!(text, "{}", trial_response_text("Пробный", &response)).unwrap();
-        if let Some((run, result)) = control {
+        let control = selected
+            .map(|(entry, result)| (&entry.runs, Some(&entry.installed), result))
+            .or_else(|| {
+                let (run, draft) = self.setup.control.as_ref().zip(self.control.as_ref())?;
+                Some((run, draft.installed.as_ref(), &draft.result))
+            });
+        if let Some((run, installed, result)) = control {
             write_run_iq_intervals(&mut text, "Контрольный пуск", run, channel, &result.run);
+            write_installed_loads(&mut text, installed);
             write_control_residual(&mut text, None, &self.initial, &result.run, result.expected);
             if result.expected.is_none() {
                 writeln!(text, "{PREDICTION_HINT}").unwrap();
@@ -1040,9 +1057,8 @@ impl Report {
         preview: &mut ResidualPreview,
     ) {
         ui.separator();
-        let selected = history
-            .selected()
-            .or_else(|| self.setup.control.as_ref().zip(self.control.as_ref()));
+        let selected = history.selected();
+        let draft = self.control.as_ref().map(|draft| &draft.result);
         let balance = self.balance;
         let ratio = if balance.trial_ratio.is_finite() {
             format!("{:.0} % начальной вибрации · ", balance.trial_ratio * 100.0)
@@ -1065,18 +1081,18 @@ impl Report {
         if preview.open {
             self.show_residual_preview(ui, &mut preview.load);
         }
-        if let Some(control) = &self.control {
+        if let Some(control) = draft {
             ui.strong("Черновик контрольного пуска");
             control.show_residual(ui, &self.initial);
             control.show_trim(ui);
         }
         ui.collapsing("Векторы пусков 1×", |ui| {
             let calibration = [("Начальный", &self.initial), ("Пробный", &self.with_trial)];
-            let controls = history
-                .results()
-                .chain(self.control.as_ref())
+            let controls = history.results().chain(draft).map(ControlResult::vectors);
+            let control = selected
+                .map(|(_, result)| result)
+                .or(draft)
                 .map(ControlResult::vectors);
-            let control = selected.map(|(_, result)| result.vectors());
             draw_balance_polar(ui, &calibration, control, controls);
         });
         history.show_amplitudes(ui, [self.initial], |control| [control.run]);
@@ -1508,6 +1524,14 @@ mod tests {
                 "нет строки {line:?} в {text:?}"
             );
         }
+    }
+
+    fn assert_copied_installed_loads(text: &str, expected: &[&str]) {
+        let rows = text
+            .lines()
+            .filter(|line| line.starts_with("Установлено"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected, "{text}");
     }
 
     fn assert_copied_run_iq_intervals(text: &str, dir: &Path, role: &str, run: &RunRef, channel: Channel) {
@@ -3324,7 +3348,7 @@ mod tests {
         {
             assert!((restored - saved).abs() < 1e-12);
         }
-        let control = report.control.as_ref().unwrap();
+        let control = &report.control.as_ref().unwrap().result;
         assert!((control.run.vector.amplitude / report.initial.vector.amplitude - 0.125).abs() < 0.002);
         assert_correction(control.trim, 0.5, 20.0);
         let trimmed = Mass {
@@ -3356,6 +3380,7 @@ mod tests {
         assert_copied_residual(&draft, "Остаток 1× · ", 75.0);
         assert_copied_control_prediction(&draft, &output, 0);
         assert_copied_lines(&draft, &[PREDICTION_HINT]);
+        assert_copied_installed_loads(&draft, &["Установлено · нет сведений о грузах"]);
 
         ui.click("Обновить сеанс", 0);
         let legacy = fs::read(&path).unwrap();
@@ -3396,11 +3421,13 @@ mod tests {
             .control
             .as_ref()
             .unwrap()
+            .result
             .trim;
         assert_correction(trim, 0.5, 20.0);
         let output = ui.frame(Vec::new());
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[75.0]);
         assert_shown_amplitudes(&output, "Расхождение 1× · ", &[0.0]);
+        assert_copied_installed_loads(&ui.copy_balance_result(), &["Установлено · 3.50 г @ 20.0°"]);
 
         ui.open_session(first);
         ui.view_run(6, Some(window));
@@ -3430,6 +3457,7 @@ mod tests {
             .control
             .as_ref()
             .unwrap()
+            .result
             .run;
         let control_spread = run.iq_std;
         assert!(
@@ -3443,9 +3471,14 @@ mod tests {
         let output = ui.frame(Vec::new());
         assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
         assert_spreads(&output, &[]);
+        assert_copied_installed_loads(
+            &ui.copy_balance_result(),
+            &["Установлено · нет сведений о грузах"],
+        );
         ui.click("Рассчитать", 0);
         let output = ui.frame(Vec::new());
-        let control = ui.app.balance.report.as_ref().unwrap().control.as_ref().unwrap();
+        let report = ui.app.balance.report.as_ref().unwrap();
+        let control = &report.control.as_ref().unwrap().result;
         assert_eq!(control.run.vector, run.vector);
         // Модель датчика даёт компоненты вектора при поворотах на 0° и 90°.
         let wrong_load = Mass {
@@ -3906,6 +3939,33 @@ mod tests {
     }
 
     #[test]
+    fn copied_control_installed_loads_one_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let session = super::session_rig::write_fixture(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(super::session_rig::NAME);
+        let copied = ui.copy_balance_result();
+        assert_copied_lines(&copied, &["Контрольный пуск · 012.parquet · 0.340–0.560 с · ch1"]);
+        assert_copied_installed_loads(&copied, &["Установлено · 2.00 г @ -10.0° + 2.00 г @ 50.0°"]);
+
+        ui.scroll_down("Рассчитать");
+        ui.click("Контрольный пуск 2", 0);
+        ui.scroll("Контрольный пуск 2", 500.0);
+        let copied = ui.copy_balance_result();
+        assert_copied_lines(&copied, &["Контрольный пуск · 013.parquet · 0.360–0.580 с · ch1"]);
+        assert_copied_installed_loads(&copied, &["Установлено · без груза"]);
+    }
+
+    #[test]
     fn replay_one_plane_session_matches_panel() {
         use super::session_rig;
 
@@ -3921,9 +3981,9 @@ mod tests {
         let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
         ui.click("Балансировка", 0);
         ui.open_session(session_rig::NAME);
-        let (run, selected) = ui.app.balance.history.selected().unwrap();
-        assert_eq!(run.filename, "012.parquet");
-        assert_eq!(run.window.t_from, 0.34);
+        let (entry, selected) = ui.app.balance.history.selected().unwrap();
+        assert_eq!(entry.runs.filename, "012.parquet");
+        assert_eq!(entry.runs.window.t_from, 0.34);
         let expected = selected.expected.unwrap().vector;
         assert!((expected.amplitude - session_rig::EXPECTED_AMPLITUDE).abs() < 0.1);
         assert!((expected.phase_deg().rem_euclid(360.0) - session_rig::EXPECTED_PHASE).abs() < 0.1);
@@ -5243,6 +5303,57 @@ mod tests {
     }
 
     #[test]
+    fn copied_control_installed_loads_two_planes() {
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let mut session = super::two_plane_rig::session_fixture(dir, acquisition);
+            session.history.selected = Some(ControlIndex(1));
+            fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_legacy(LEGACY_TWO_PLANES);
+            ui.scroll("Рассчитать", -200.0);
+            let copied = ui.copy_balance_result();
+            assert_copied_lines(
+                &copied,
+                &["Контрольный пуск · опора 1 · 038.parquet · 0.300–0.560 с · ch0"],
+            );
+            assert_copied_installed_loads(
+                &copied,
+                &[
+                    "Установлено в плоскости 1 · 3.50 г @ 20.0°",
+                    "Установлено в плоскости 2 · 2.00 г @ 135.0°",
+                ],
+            );
+
+            ui.scroll(COPY_RESULT_LABEL, -550.0);
+            ui.click("Контрольный пуск 1", 0);
+            ui.scroll("Контрольный пуск 1", 400.0);
+            let copied = ui.copy_balance_result();
+            assert_copied_lines(
+                &copied,
+                &["Контрольный пуск · опора 1 · 036.parquet · 0.300–0.560 с · ch0"],
+            );
+            assert_copied_installed_loads(
+                &copied,
+                &[
+                    "Установлено в плоскости 1 · без груза",
+                    "Установлено в плоскости 2 · 2.00 г @ 135.0°",
+                ],
+            );
+        }
+    }
+
+    #[test]
     fn copied_control_prediction_comparison_per_channel() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
@@ -5258,6 +5369,7 @@ mod tests {
         ui.click("Рассчитать", 0);
         let draft = ui.copy_balance_result();
         assert_copied_control_prediction(&draft, &ui.frame(Vec::new()), 0);
+        assert_copied_installed_loads(&draft, &["Установлено · нет сведений о грузах"]);
         assert_eq!(draft.matches(PREDICTION_HINT).count(), 1);
         for (mass, angle) in [("3,5", "20"), ("2,5", "135")] {
             ui.fill("Масса", mass);

@@ -41,8 +41,10 @@ use capture_rig::{
     END,
     REV,
     assert_capture_pause_duration_rows,
+    assert_capture_pause_end,
     assert_epoch_interval_rows,
     legacy_recording,
+    recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
     recording_with_epoch_interval_stats,
     recording_with_gain_change,
@@ -990,6 +992,15 @@ fn capture_pause_duration_panel() {
             (line.starts_with("тики ") && line.contains("· пауза захвата")) || line.contains("· Допуск DRDY")
         });
     assert_capture_pause_duration_rows(timeline);
+}
+
+#[test]
+fn capture_pause_unknown_end_panel() {
+    for omitted in [0, 1] {
+        let rec = parquet_round_trip(&recording_with_capture_pause_and_gap(omitted));
+        let (_, output) = render(rec, false, &[SUMMARY_TITLE, TIMELINE_TITLE]);
+        assert_capture_pause_end(text_shapes(&output).map(|shape| shape.galley.text()), omitted);
+    }
 }
 
 #[test]

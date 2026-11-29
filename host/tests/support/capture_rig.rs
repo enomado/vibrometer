@@ -3,8 +3,10 @@ use std::f64::consts::TAU;
 use vibro_protocol::{
     CaptureEpoch,
     CaptureEvent,
+    CaptureJournalGap,
     CaptureLoss,
     CaptureLossKind,
+    CaptureLosses,
     CapturePause,
     CaptureState,
     Sample,
@@ -119,6 +121,48 @@ pub(super) fn assert_capture_pause_duration_rows<'a>(rows: impl Iterator<Item = 
             ),
         ],
     );
+}
+
+#[allow(dead_code)] // Общий сценарий сводки захвата для CLI и приёмника.
+pub(super) fn recording_with_capture_pause_and_gap(omitted_transitions: u64) -> Recording {
+    let mut rec = recording_with_capture_pauses();
+    let mut losses = CaptureLosses::default();
+    losses.record(CaptureLossKind::SampleQueue, 2);
+    rec.capture.as_mut().unwrap().events.insert(
+        1,
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick: BOUNDARY - 32_000,
+            last_tick: BOUNDARY - 16_001,
+            omitted_transitions,
+            losses,
+        }),
+    );
+    rec
+}
+
+#[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.
+pub(super) fn assert_capture_pause_end<'a>(rows: impl Iterator<Item = &'a str>, omitted_transitions: u64) {
+    let pause = BOUNDARY - 32_000;
+    let gap_end = BOUNDARY - 16_000;
+    let expected = if omitted_transitions > 0 {
+        format!(
+            "тики {pause}–{gap_end} · 0.238000000–0.239000000 с · пауза захвата (смена настроек), тик {pause} · конец паузы неизвестен (пропущены переходы журнала)"
+        )
+    } else {
+        format!(
+            "тики {pause}–{BOUNDARY} · 0.238000000–0.240000000 с · пауза захвата (смена настроек), тик {pause} · длительность 32000 тиков (0.002000000 с)"
+        )
+    };
+    let pause_start = format!("тики {pause}–");
+    let rows = rows.collect::<Vec<_>>();
+    assert_eq!(
+        rows.iter()
+            .copied()
+            .filter(|line| line.starts_with(&pause_start) && line.contains("· пауза захвата"))
+            .collect::<Vec<_>>(),
+        [expected]
+    );
+    assert!(rows.contains(&format!("0.240000000 с · Допуск DRDY · эпоха 2 · тик {BOUNDARY}").as_str()));
 }
 
 pub(super) fn window_between(from: u64, to: u64) -> Selection {

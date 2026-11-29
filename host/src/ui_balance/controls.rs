@@ -27,6 +27,11 @@ use super::{
 
 pub(super) const PREDICTION_HINT: &str = "Для прогноза укажите установленные грузы и нажмите «Рассчитать».";
 
+pub(super) struct DraftControl<T, const N: usize> {
+    pub(super) result:    T,
+    pub(super) installed: Option<Installed<N>>,
+}
+
 pub(super) struct History<R, L, T> {
     entries:  Vec<(Entry<R, L>, T)>,
     selected: Option<ControlIndex>,
@@ -50,10 +55,10 @@ impl<R, L, T> History<R, L, T> {
         self.entries.iter().map(|(_, result)| result)
     }
 
-    pub(super) fn selected(&self) -> Option<(&R, &T)> {
+    pub(super) fn selected(&self) -> Option<(&Entry<R, L>, &T)> {
         self.selected.map(|index| {
             let (entry, result) = &self.entries[index.0];
-            (&entry.runs, result)
+            (entry, result)
         })
     }
 
@@ -210,27 +215,43 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                 ui.ctx().request_repaint();
             }
             show_run(ui, &entry.runs, result);
-            for (plane, loads) in entry.installed.iter().enumerate() {
-                let label = if N == 1 {
-                    "Установлено".into()
-                } else {
-                    format!("Установлено в плоскости {}", plane + 1)
-                };
-                let values = if loads.is_empty() {
-                    "без груза".into()
-                } else {
-                    loads
-                        .iter()
-                        .map(|load| format!("{} г @ {}°", load.mass_g, load.angle_deg))
-                        .collect::<Vec<_>>()
-                        .join(" + ")
-                };
-                ui.label(format!("{label} · {values}"));
+            for line in installed_load_lines(&entry.installed) {
+                ui.label(line);
             }
             if selected {
                 show_trim(ui, result);
             }
         }
+    }
+}
+
+fn installed_load_lines<const N: usize>(installed: &Installed<N>) -> impl Iterator<Item = String> {
+    installed.iter().enumerate().map(|(plane, loads)| {
+        let label = if N == 1 {
+            "Установлено".into()
+        } else {
+            format!("Установлено в плоскости {}", plane + 1)
+        };
+        let values = if loads.is_empty() {
+            "без груза".into()
+        } else {
+            loads
+                .iter()
+                .map(|load| format!("{} г @ {}°", load.mass_g, load.angle_deg))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        format!("{label} · {values}")
+    })
+}
+
+pub(super) fn write_installed_loads<const N: usize>(text: &mut String, installed: Option<&Installed<N>>) {
+    if let Some(installed) = installed {
+        for line in installed_load_lines(installed) {
+            writeln!(text, "{line}").unwrap();
+        }
+    } else {
+        writeln!(text, "Установлено · нет сведений о грузах").unwrap();
     }
 }
 

@@ -519,6 +519,8 @@ pub struct CaptureCut {
     /// Пустой диапазон означает переход в одном тике.
     pub ticks: Range<u64>,
     pub issue: CaptureIssue,
+    /// Правый край исключённого диапазона задан пропуском переходов журнала.
+    pub(crate) pause_end_unknown: bool,
 }
 
 fn frame_gaps(capture: &RecordingCapture) -> impl Iterator<Item = &ReceivedFrameGap> {
@@ -540,8 +542,9 @@ pub fn capture_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
         CaptureCut {
             // journal_spans оперирует целыми тиками и исключает правую границу.
             // Оба сэмпла по краям пропуска остаются в своих участках.
-            ticks: gap.before_tick + 1..gap.after_tick,
-            issue: CaptureIssue::FrameGap(gap.clone()),
+            ticks:             gap.before_tick + 1..gap.after_tick,
+            issue:             CaptureIssue::FrameGap(gap.clone()),
+            pause_end_unknown: false,
         }
     }));
     cuts.sort_unstable_by_key(|cut| cut.ticks.start);
@@ -557,15 +560,17 @@ pub fn journal_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
             CaptureEvent::Transition { tick, state } => transitions.push((tick, Some(state))),
             CaptureEvent::Loss(loss) => {
                 cuts.push(CaptureCut {
-                    ticks: loss.first_tick..loss.last_tick.saturating_add(1),
-                    issue: CaptureIssue::Loss(loss),
+                    ticks:             loss.first_tick..loss.last_tick.saturating_add(1),
+                    issue:             CaptureIssue::Loss(loss),
+                    pause_end_unknown: false,
                 })
             }
             CaptureEvent::JournalGap(gap) => {
                 let end = gap.last_tick.saturating_add(1);
                 cuts.push(CaptureCut {
-                    ticks: gap.first_tick..end,
-                    issue: CaptureIssue::JournalGap(gap),
+                    ticks:             gap.first_tick..end,
+                    issue:             CaptureIssue::JournalGap(gap),
+                    pause_end_unknown: false,
                 });
                 if gap.omitted_transitions > 0 {
                     transitions.push((end, None));
@@ -577,19 +582,21 @@ pub fn journal_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
     // тике период сэмплов уже можно использовать, если нет новой паузы.
     transitions.sort_by_key(|&(tick, state)| (tick, state.is_some()));
     let mut paused = None;
-    for (tick, state) in transitions {
+    for (tick, next_state) in transitions {
         if let Some((start, state)) = paused.take() {
             cuts.push(CaptureCut {
-                ticks: start..tick,
-                issue: CaptureIssue::Transition { tick: start, state },
+                ticks:             start..tick,
+                issue:             CaptureIssue::Transition { tick: start, state },
+                pause_end_unknown: next_state.is_none(),
             });
         }
-        match state {
+        match next_state {
             Some(state @ CaptureState::Paused(_)) => paused = Some((tick, state)),
             Some(state @ CaptureState::Armed { .. }) => {
                 cuts.push(CaptureCut {
-                    ticks: tick..tick,
-                    issue: CaptureIssue::Transition { tick, state },
+                    ticks:             tick..tick,
+                    issue:             CaptureIssue::Transition { tick, state },
+                    pause_end_unknown: false,
                 })
             }
             None => {}
@@ -597,8 +604,9 @@ pub fn journal_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
     }
     if let Some((start, state)) = paused {
         cuts.push(CaptureCut {
-            ticks: start..end_tick,
-            issue: CaptureIssue::Transition { tick: start, state },
+            ticks:             start..end_tick,
+            issue:             CaptureIssue::Transition { tick: start, state },
+            pause_end_unknown: false,
         });
     }
     cuts.sort_unstable_by_key(|cut| cut.ticks.start);
