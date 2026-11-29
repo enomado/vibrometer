@@ -11,6 +11,7 @@ use vibro_protocol::{
 use vibro_receiver::capture_summary::{
     clip_capture_ticks,
     journal_bounds,
+    unconfirmed_journal_edges,
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::SYSTIMER_HZ;
@@ -105,18 +106,16 @@ impl<'a> CapturePlot<'a> {
         // Для сохранённой записи границы уже окончательны.
         let analysis_bounds = if saved_recording {
             let confirmed = journal_bounds(capture, &bounds);
-            for ticks in [bounds.start..confirmed.start, confirmed.end..bounds.end] {
-                if !ticks.is_empty() {
-                    plot.marks.push(CaptureMark {
-                        from:       seconds(ticks.start, start),
-                        to:         seconds(ticks.end.min(end), start),
-                        label:      format!(
-                            "Покрытие журнала не подтверждено · тики [{}, {})",
-                            ticks.start, ticks.end
-                        ),
-                        is_warning: true,
-                    });
-                }
+            for ticks in unconfirmed_journal_edges(&bounds, &confirmed) {
+                plot.marks.push(CaptureMark {
+                    from:       seconds(ticks.start, start),
+                    to:         seconds(ticks.end.min(end), start),
+                    label:      format!(
+                        "Покрытие журнала не подтверждено · тики [{}, {})",
+                        ticks.start, ticks.end
+                    ),
+                    is_warning: true,
+                });
             }
             confirmed
         } else {

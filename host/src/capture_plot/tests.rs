@@ -646,7 +646,7 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
 }
 
 #[test]
-fn capture_plot_shows_actual_sample_rate_by_confirmed_range() {
+fn capture_plot_verified_ranges_show_actual_sample_rate() {
     let mut rec = recording_with_gain_change();
     let second = BASE + 64_000;
     let singleton = BASE + 176_000;

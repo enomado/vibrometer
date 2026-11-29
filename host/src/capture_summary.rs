@@ -19,11 +19,15 @@ use vibro_types::SampleRateHz;
 use crate::recording_file::{
     ReceivedFrameGap,
     RecordingCapture,
+    SYSTIMER_HZ,
+    Selection,
 };
 use crate::run_estimate::capture::{
     CaptureIssue,
+    VerifiedCaptureRange,
     journal_cuts,
     journal_spans,
+    verified_capture_ranges_with_settings,
 };
 
 pub struct CaptureSummary<'a> {
@@ -55,6 +59,11 @@ impl<'a> CaptureSummary<'a> {
         }
     }
 
+    pub fn unconfirmed_journal_edges(&self) -> impl Iterator<Item = Range<u64>> {
+        let confirmed = journal_bounds(self.capture, &self.recording_ticks);
+        unconfirmed_journal_edges(&self.recording_ticks, &confirmed)
+    }
+
     pub fn periods(&self) -> Vec<Period<'a>> {
         periods(self.capture, self.samples)
     }
@@ -84,6 +93,85 @@ impl<'a> CaptureSummary<'a> {
         let gaps = self.capture.frame_gaps.as_deref()?;
         let total = gaps.iter().map(|gap| u128::from(gap.missing_frames)).sum();
         Some(FrameGaps { gaps, total })
+    }
+
+    pub fn verified_ranges(&self) -> Result<VerifiedRanges, CaptureIssue> {
+        let ranges = verified_capture_ranges_with_settings(self.samples, self.capture)?;
+        let duration_ticks: u64 = ranges
+            .iter()
+            .map(|range| range.ticks.end() - range.ticks.start())
+            .sum();
+        let inside = ranges.iter().map(|range| range.sample_count).sum();
+        let rows = ranges
+            .into_iter()
+            .map(|range| {
+                VerifiedRangeRow {
+                    window: Selection {
+                        t_from: (*range.ticks.start() - self.recording_ticks.start) as f64 / SYSTIMER_HZ,
+                        t_to:   (*range.ticks.end() - self.recording_ticks.start) as f64 / SYSTIMER_HZ,
+                    },
+                    range,
+                }
+            })
+            .collect();
+        Ok(VerifiedRanges {
+            rows,
+            duration_ticks,
+            inside,
+            outside: self.samples.len() - inside,
+        })
+    }
+}
+
+pub const VERIFIED_DURATION: &str = "Длительность подтверждённых участков";
+pub const UNKNOWN_VERIFIED_COUNTS: &str = "Число сэмплов в подтверждённых участках и вне их неизвестно";
+pub const VERIFIED_RANGES_TITLE: &str = "Непрерывные подтверждённые участки";
+
+pub struct VerifiedRanges {
+    pub rows:       Vec<VerifiedRangeRow>,
+    duration_ticks: u64,
+    inside:         usize,
+    outside:        usize,
+}
+
+impl VerifiedRanges {
+    pub fn duration_label(&self) -> String {
+        format!(
+            "{VERIFIED_DURATION} · {:.6} с",
+            self.duration_ticks as f64 / SYSTIMER_HZ
+        )
+    }
+
+    pub fn sample_counts_label(&self) -> String {
+        format!(
+            "Сэмплы в подтверждённых участках · {} · вне участков · {}",
+            self.inside, self.outside
+        )
+    }
+}
+
+pub struct VerifiedRangeRow {
+    pub window: Selection,
+    pub range:  VerifiedCaptureRange,
+}
+
+impl fmt::Display for VerifiedRangeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let range = &self.range;
+        write!(
+            f,
+            "{:.6}–{:.6} с · тики сэмплов {}–{} · PGA ×{} · номинал {} Гц · ",
+            self.window.t_from,
+            self.window.t_to,
+            range.ticks.start(),
+            range.ticks.end(),
+            range.pga,
+            range.sample_rate,
+        )?;
+        match range.actual_sample_rate() {
+            Some(rate) => write!(f, "фактически {rate} Гц"),
+            None => f.write_str("фактическая частота неизвестна"),
+        }
     }
 }
 
@@ -232,6 +320,15 @@ pub fn journal_bounds(capture: &RecordingCapture, ticks: &Range<u64>) -> Range<u
         .map(|coverage| ticks.start.max(coverage.start)..ticks.end.min(coverage.end))
         .filter(|bounds| !bounds.is_empty())
         .unwrap_or(ticks.end..ticks.end)
+}
+
+pub fn unconfirmed_journal_edges(
+    recording: &Range<u64>,
+    confirmed: &Range<u64>,
+) -> impl Iterator<Item = Range<u64>> + use<> {
+    [recording.start..confirmed.start, confirmed.end..recording.end]
+        .into_iter()
+        .filter(|edge| !edge.is_empty())
 }
 
 fn confirmed_journal(capture: &RecordingCapture, ticks: &Range<u64>) -> Vec<Range<u64>> {

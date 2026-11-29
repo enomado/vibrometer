@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{
     self,
     Write,
@@ -8,6 +9,9 @@ use vibro_receiver::capture_summary::{
     CaptureSummary,
     LOSS_BOUNDARY_NOTE,
     UNKNOWN_FRAME_GAPS,
+    UNKNOWN_VERIFIED_COUNTS,
+    VERIFIED_DURATION,
+    VERIFIED_RANGES_TITLE,
 };
 use vibro_receiver::recording_file::{
     Recording,
@@ -22,7 +26,8 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             out,
             "  Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно"
         )?;
-        return writeln!(out, "  {UNKNOWN_FRAME_GAPS}");
+        writeln!(out, "  {UNKNOWN_FRAME_GAPS}")?;
+        return write_unknown_ranges(out, "в записи нет журнала захвата");
     };
     let summary = CaptureSummary::new(capture, &rec.samples);
     writeln!(out, "  {}", summary.coverage_title())?;
@@ -54,6 +59,38 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
     } else {
         writeln!(out, "  {UNKNOWN_FRAME_GAPS}")?;
     }
+    match summary.verified_ranges() {
+        Ok(ranges) => {
+            writeln!(out, "  {}", ranges.duration_label())?;
+            writeln!(out, "  {}", ranges.sample_counts_label())?;
+            writeln!(out, "  {VERIFIED_RANGES_TITLE} · {}", ranges.rows.len())?;
+            for row in ranges.rows {
+                writeln!(out, "    {row} · сэмплов {}", row.range.sample_count)?;
+            }
+        }
+        Err(issue) => write_unknown_ranges(out, issue)?,
+    }
+    if let (Some(first), Some(last)) = (rec.samples.first(), rec.samples.last()) {
+        let seconds = |tick: u64| (i128::from(tick) - i128::from(first.tick)) as f64 / SYSTIMER_HZ;
+        for edge in summary.unconfirmed_journal_edges() {
+            writeln!(
+                out,
+                "  Покрытие журнала не подтверждено · тики [{}, {}) · {:.9}–{:.9} с от начала записи (верхняя граница исключена)",
+                edge.start,
+                edge.end,
+                seconds(edge.start),
+                seconds(edge.end),
+            )?;
+        }
+        if capture.ended_by_disconnect {
+            let issue = CaptureIssue::Disconnected {
+                last_sample_tick: last.tick,
+            };
+            writeln!(out, "  {issue} ({:.9} с от начала записи)", seconds(last.tick))?;
+        }
+    } else if capture.ended_by_disconnect {
+        writeln!(out, "  Запись прервана обрывом связи до первого сэмпла")?;
+    }
     let timeline = summary.journal_timeline();
     writeln!(out, "  Хронология журнала захвата (секунды от начала записи)")?;
     if timeline.is_empty() {
@@ -83,6 +120,11 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         }
     }
     Ok(())
+}
+
+fn write_unknown_ranges(out: &mut impl Write, reason: impl fmt::Display) -> io::Result<()> {
+    writeln!(out, "  {VERIFIED_DURATION} неизвестна · {reason}")?;
+    writeln!(out, "  {UNKNOWN_VERIFIED_COUNTS}")
 }
 
 #[cfg(test)]

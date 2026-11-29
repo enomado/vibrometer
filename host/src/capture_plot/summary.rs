@@ -7,12 +7,12 @@ use vibro_receiver::capture_summary::{
     LOSS_BOUNDARY_NOTE,
     LossCount,
     UNKNOWN_FRAME_GAPS,
+    UNKNOWN_VERIFIED_COUNTS,
+    VERIFIED_DURATION,
+    VERIFIED_RANGES_TITLE,
+    VerifiedRangeRow,
 };
 use vibro_receiver::recording_file::Selection;
-use vibro_receiver::run_estimate::capture::{
-    VerifiedCaptureRange,
-    verified_capture_ranges_with_settings,
-};
 
 use super::seconds;
 use crate::ViewData;
@@ -98,38 +98,24 @@ fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<FrameGaps<'_>>) {
 
 fn show_verified_ranges(
     ui: &mut egui::Ui,
-    ranges: &[VerifiedCaptureRange],
-    start_tick: u64,
+    rows: &[VerifiedRangeRow],
     current: Option<&Selection>,
 ) -> Option<Selection> {
-    egui::CollapsingHeader::new(format!("Непрерывные подтверждённые участки · {}", ranges.len()))
+    egui::CollapsingHeader::new(format!("{VERIFIED_RANGES_TITLE} · {}", rows.len()))
         .id_salt("verified_capture_ranges")
         .show(ui, |ui| {
             let row_height = ui.spacing().interact_size.y;
             egui::ScrollArea::both()
                 .id_salt("verified_capture_range_rows")
                 .max_height(180.0)
-                .show_rows(ui, row_height, ranges.len(), |ui, rows| {
+                .show_rows(ui, row_height, rows.len(), |ui, visible| {
                     let mut selection = None;
-                    for range in &ranges[rows] {
-                        let (first, last) = (*range.ticks.start(), *range.ticks.end());
-                        let window = Selection {
-                            t_from: seconds(first, start_tick),
-                            t_to:   seconds(last, start_tick),
-                        };
-                        let actual = range.actual_sample_rate().map_or_else(
-                            || "фактическая частота неизвестна".into(),
-                            |rate| format!("фактически {rate} Гц"),
-                        );
-                        let label = format!(
-                            "{:.6}–{:.6} с · тики сэмплов {first}–{last} · PGA ×{} · номинал {} Гц · {actual}",
-                            window.t_from, window.t_to, range.pga, range.sample_rate,
-                        );
-                        let row = egui::Button::selectable(current == Some(&window), label)
+                    for entry in &rows[visible] {
+                        let row = egui::Button::selectable(current == Some(&entry.window), entry.to_string())
                             .wrap_mode(egui::TextWrapMode::Extend);
                         if ui.add(row).on_hover_text("Выделить участок на графике").clicked()
                         {
-                            selection = Some(window);
+                            selection = Some(entry.window.clone());
                         }
                     }
                     selection
@@ -142,13 +128,11 @@ fn show_verified_ranges(
 
 pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selection>) -> Option<Action> {
     const TITLE: &str = "Целостность всей записи";
-    const DURATION: &str = "Длительность подтверждённых участков";
-    const UNKNOWN_COUNTS: &str = "Число сэмплов в подтверждённых участках и вне их неизвестно";
     let Some(capture) = &view.capture else {
         ui.label(format!(
-            "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {DURATION} неизвестна"
+            "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {VERIFIED_DURATION} неизвестна"
         ));
-        ui.label(UNKNOWN_COUNTS);
+        ui.label(UNKNOWN_VERIFIED_COUNTS);
         return None;
     };
 
@@ -157,30 +141,22 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
-            let selection = match verified_capture_ranges_with_settings(&view.samples, capture) {
+            let selection = match summary.verified_ranges() {
                 Ok(ranges) => {
-                    let duration_ticks = ranges
-                        .iter()
-                        .map(|range| range.ticks.end() - range.ticks.start())
-                        .sum();
-                    ui.label(format!("{DURATION} · {:.6} с", seconds(duration_ticks, 0)));
-                    let inside: usize = ranges.iter().map(|range| range.sample_count).sum();
-                    let outside = view.samples.len() - inside;
-                    ui.label(format!(
-                        "Сэмплы в подтверждённых участках · {inside} · вне участков · {outside}"
-                    ));
-                    if ranges.is_empty() {
+                    ui.label(ranges.duration_label());
+                    ui.label(ranges.sample_counts_label());
+                    if ranges.rows.is_empty() {
                         None
                     } else {
-                        show_verified_ranges(ui, &ranges, view.start_tick(), current)
+                        show_verified_ranges(ui, &ranges.rows, current)
                     }
                 }
                 Err(issue) => {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        format!("{DURATION} неизвестна · {issue}"),
+                        format!("{VERIFIED_DURATION} неизвестна · {issue}"),
                     );
-                    ui.label(UNKNOWN_COUNTS);
+                    ui.label(UNKNOWN_VERIFIED_COUNTS);
                     None
                 }
             };

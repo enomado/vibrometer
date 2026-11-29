@@ -168,7 +168,7 @@ fn read_capture_summary(dir: &Path) -> String {
 }
 
 #[test]
-fn capture_summary_marks_missing_journal_on_legacy_parquet() {
+fn verified_ranges_reports_missing_journal_on_legacy_parquet() {
     let dir = tempfile::tempdir().unwrap();
     let mut rec = legacy_recording(&recording_with_gain_change());
     rec.kp_ticks.clear();
@@ -181,8 +181,133 @@ fn capture_summary_marks_missing_journal_on_legacy_parquet() {
             "Принято сэмплов · 480",
             "Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно",
             "Число пропущенных кадров данных неизвестно",
+            "Длительность подтверждённых участков неизвестна · в записи нет журнала захвата",
+            "Число сэмплов в подтверждённых участках и вне их неизвестно",
         ]
     );
+}
+
+#[test]
+fn verified_ranges_splits_at_the_frame_gap_and_epoch_and_measures_actual_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = recording_with_gain_change();
+    rec.kp_ticks.clear();
+    rec.selection = Some(window_between(BASE + 64_000, BASE + 111_904));
+    let offsets = [
+        0, 8016, 16_032, 24_048, 35_056, 43_072, 51_088, 64_000, 79_968, 95_936, 111_904, 176_000, 191_968,
+    ];
+    rec.samples.truncate(offsets.len());
+    for (sample, offset) in rec.samples.iter_mut().zip(offsets) {
+        sample.tick = BASE + offset;
+    }
+    let capture = rec.capture.as_mut().unwrap();
+    capture.periods[0].ticks = BASE..=BASE + 51_088;
+    capture.periods[1].ticks = BASE + 64_000..=BASE + 191_968;
+    capture.events.push(CaptureEvent::Transition {
+        tick:  BASE + 64_000,
+        state: CaptureState::Armed {
+            epoch:       CaptureEpoch(2),
+            sample_rate: SampleRateHz(1000),
+            pga:         8,
+        },
+    });
+    capture.journal_coverage = Some(BASE + 1..BASE + 191_968);
+    // Разность тиков соседей меньше порога разрыва по номинальной частоте.
+    // Первую эпоху делит именно счётчик кадров.
+    capture.frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    BASE + 24_048,
+        after_tick:     BASE + 35_056,
+    }]);
+    write_parquet(&dir.path().join("001.parquet"), &rec);
+
+    let out = read_capture_summary(dir.path());
+    let rows = out
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("Длительность подтверждённых участков"))
+        .take(7)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            "Длительность подтверждённых участков · 0.004998 с".to_string(),
+            "Сэмплы в подтверждённых участках · 11 · вне участков · 2".to_string(),
+            "Непрерывные подтверждённые участки · 4".to_string(),
+            format!(
+                "0.000501–0.001503 с · тики сэмплов {}–{} · PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц · сэмплов 3",
+                BASE + 8016,
+                BASE + 24_048
+            ),
+            format!(
+                "0.002191–0.003193 с · тики сэмплов {}–{} · PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц · сэмплов 3",
+                BASE + 35_056,
+                BASE + 51_088
+            ),
+            format!(
+                "0.004000–0.006994 с · тики сэмплов {}–{} · PGA ×8 · номинал 1000 Гц · фактически 1002.004 Гц · сэмплов 4",
+                BASE + 64_000,
+                BASE + 111_904
+            ),
+            format!(
+                "0.011000–0.011000 с · тики сэмплов {tick}–{tick} · PGA ×8 · номинал 1000 Гц · фактическая частота неизвестна · сэмплов 1",
+                tick = BASE + 176_000
+            ),
+        ]
+    );
+}
+
+#[test]
+fn capture_edges_reports_unconfirmed_ticks_and_the_last_sample_on_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    let mut rec = recording_with_gain_change();
+    let left_end = BASE + 8000;
+    let right_start = END - 16_000;
+    rec.capture.as_mut().unwrap().journal_coverage = Some(left_end..right_start);
+    write_parquet(&path, &rec);
+
+    let out = read_capture_summary(dir.path());
+    let edge_rows = out
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("Покрытие журнала не подтверждено"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        edge_rows,
+        [
+            format!(
+                "Покрытие журнала не подтверждено · тики [{BASE}, {left_end}) · 0.000000000–0.000500000 с от начала записи (верхняя граница исключена)"
+            ),
+            format!(
+                "Покрытие журнала не подтверждено · тики [{right_start}, {}) · 0.479000000–0.480000062 с от начала записи (верхняя граница исключена)",
+                END + 1
+            ),
+        ]
+    );
+    assert!(!out.contains("обрывом связи"), "{out}");
+    assert!(
+        out.contains("Сэмплы в подтверждённых участках · 718 · вне участков · 3"),
+        "{out}"
+    );
+
+    rec.capture.as_mut().unwrap().journal_coverage = Some(BASE..END + 1);
+    for (ended_by_disconnect, (inside, outside)) in [(true, (720, 1)), (false, (721, 0))] {
+        rec.capture.as_mut().unwrap().ended_by_disconnect = ended_by_disconnect;
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        assert!(!out.contains("Покрытие журнала не подтверждено"), "{out}");
+        let disconnect = format!(
+            "запись прервана обрывом связи, последний сэмпл на тике {END} (0.480000000 с от начала записи)"
+        );
+        assert_eq!(out.contains(&disconnect), ended_by_disconnect, "{out}");
+        assert!(
+            out.contains(&format!(
+                "Сэмплы в подтверждённых участках · {inside} · вне участков · {outside}"
+            )),
+            "{out}"
+        );
+    }
 }
 
 #[test]
