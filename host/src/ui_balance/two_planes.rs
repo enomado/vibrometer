@@ -10,7 +10,6 @@ use vibro_analysis::balance::influence::{
 };
 use vibro_receiver::balancing::session::{
     Acquisition,
-    Entry,
     Installed,
     Load,
     Mode,
@@ -561,7 +560,7 @@ impl Report {
         )
     }
 
-    fn operator_text(&self, selected: Option<(&Entry<RunRefs, Installed<2>>, &ControlResult)>) -> String {
+    fn operator_text(&self, history: &History<RunRefs, Installed<2>, ControlResult>) -> String {
         let mut text = format!("Двухплоскостная балансировка\n{LOAD_ANGLE_CONVENTION}\n");
         writeln!(text, "{}", self.matrix_conditioning_text()).unwrap();
         if let Some(warning) = self.balance.diagnostics.matrix_warning() {
@@ -600,7 +599,8 @@ impl Report {
                 writeln!(text, "{line}").unwrap();
             }
         }
-        let control = selected
+        let control = history
+            .selected()
             .map(|(entry, result)| (&entry.runs, Some(&entry.installed), result))
             .or_else(|| {
                 let (runs, draft) = self.setup.control.as_ref().zip(self.control.as_ref())?;
@@ -635,6 +635,7 @@ impl Report {
                 writeln!(text, "{}", result.measured.uncertainty[i]).unwrap();
             }
         }
+        history.write_adjacent_comparison(&mut text, |control| control.measured.runs);
         text
     }
 
@@ -651,7 +652,7 @@ impl Report {
         ui.horizontal_wrapped(|ui| {
             ui.label(self.matrix_conditioning_text());
             if ui.button(COPY_RESULT_LABEL).clicked() {
-                ui.ctx().copy_text(self.operator_text(selected));
+                ui.ctx().copy_text(self.operator_text(history));
             }
             ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });

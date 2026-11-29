@@ -45,6 +45,7 @@ use capture_rig::{
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_saturation_counts,
     recording_with_gain_change,
+    verified_range_start_reason_cases,
     window_between,
 };
 
@@ -441,6 +442,7 @@ fn verified_ranges_splits_at_the_frame_gap_and_epoch_and_measures_actual_rate() 
         .lines()
         .map(str::trim)
         .skip_while(|line| !line.starts_with("Длительность подтверждённых участков"))
+        .filter(|line| !line.starts_with("Начало участка · "))
         .take(7)
         .collect::<Vec<_>>();
     assert_eq!(
@@ -470,6 +472,22 @@ fn verified_ranges_splits_at_the_frame_gap_and_epoch_and_measures_actual_rate() 
             ),
         ]
     );
+}
+
+#[test]
+fn verified_range_start_reason_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    for (rec, expected) in verified_range_start_reason_cases() {
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        let rows: Vec<_> = out
+            .lines()
+            .map(str::trim)
+            .filter(|row| row.starts_with("Начало участка · "))
+            .collect();
+        assert_eq!(rows, expected);
+    }
 }
 
 #[test]

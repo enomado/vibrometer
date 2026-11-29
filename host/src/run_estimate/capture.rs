@@ -6,6 +6,7 @@ use std::ops::{
 };
 
 use vibro_protocol::{
+    CaptureEpoch,
     CaptureEvent,
     CaptureFault,
     CaptureJournalGap,
@@ -385,9 +386,12 @@ pub fn samples_in_ticks<'a>(samples: &'a [Sample], ticks: &Range<u64>) -> &'a [S
 }
 
 pub(super) struct CaptureSegment<'a> {
-    pub samples: &'a [Sample],
-    pub pga:     u8,
-    sample_rate: SampleRateHz,
+    pub samples:             &'a [Sample],
+    pub pga:                 u8,
+    sample_rate:             SampleRateHz,
+    epoch:                   Option<CaptureEpoch>,
+    period_start:            u64,
+    starts_after_sample_gap: bool,
 }
 
 impl CaptureSegment<'_> {
@@ -413,10 +417,17 @@ pub(super) fn verified_segments<'a>(
     samples: &'a [Sample],
     capture: &RecordingCapture,
 ) -> Result<Vec<CaptureSegment<'a>>, CaptureIssue> {
+    verified_segments_with_cuts(samples, capture).map(|(segments, _)| segments)
+}
+
+fn verified_segments_with_cuts<'a>(
+    samples: &'a [Sample],
+    capture: &RecordingCapture,
+) -> Result<(Vec<CaptureSegment<'a>>, Vec<CaptureCut>), CaptureIssue> {
     let (Some(first), Some(last), Some(coverage)) =
         (samples.first(), samples.last(), &capture.journal_coverage)
     else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     check_sample_order(samples)?;
     let search_end = if capture.ended_by_disconnect {
@@ -440,23 +451,44 @@ pub(super) fn verified_segments<'a>(
         {
             let from = span.start.max(bounds.start);
             let to = span.end.min(bounds.end);
-            for samples in sample_chunks(samples_in_ticks(samples, &(from..to)), period.sample_rate) {
+            let samples = samples_in_ticks(samples, &(from..to));
+            for (index, samples) in sample_chunks(samples, period.sample_rate).enumerate() {
                 segments.push(CaptureSegment {
                     samples,
                     pga: period.pga,
                     sample_rate: period.sample_rate,
+                    epoch: period.epoch,
+                    period_start: bounds.start,
+                    starts_after_sample_gap: index > 0,
                 });
             }
         }
     }
-    Ok(segments)
+    Ok((segments, cuts))
+}
+
+pub enum VerifiedRangeStart {
+    RecordingStart,
+    UnconfirmedEdge,
+    Boundary(CaptureIssue),
+}
+
+impl fmt::Display for VerifiedRangeStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RecordingStart => f.write_str("начало записи подтверждено"),
+            Self::UnconfirmedEdge => f.write_str("перед участком есть неподтверждённый край записи"),
+            Self::Boundary(issue) => issue.fmt(f),
+        }
+    }
 }
 
 pub struct VerifiedCaptureRange {
-    pub ticks:        RangeInclusive<u64>,
-    pub sample_count: usize,
-    pub sample_rate:  SampleRateHz,
-    pub pga:          u8,
+    pub ticks:         RangeInclusive<u64>,
+    pub sample_count:  usize,
+    pub sample_rate:   SampleRateHz,
+    pub pga:           u8,
+    pub start_reasons: Vec<VerifiedRangeStart>,
 }
 
 impl VerifiedCaptureRange {
@@ -485,15 +517,65 @@ pub fn verified_capture_ranges_with_settings(
     samples: &[Sample],
     capture: &RecordingCapture,
 ) -> Result<Vec<VerifiedCaptureRange>, CaptureIssue> {
-    Ok(verified_segments(samples, capture)?
+    let (segments, mut cuts) = verified_segments_with_cuts(samples, capture)?;
+    // Для начала участка важен конец разрыва. Вложенный разрыв или
+    // несколько событий до первого пригодного сэмпла тоже видны в сводке.
+    cuts.sort_by_key(|cut| (cut.ticks.end, cut.ticks.start));
+    let mut cuts = cuts.into_iter().peekable();
+    let mut previous = None::<CaptureSegment<'_>>;
+    Ok(segments
         .into_iter()
         .map(|segment| {
-            VerifiedCaptureRange {
-                ticks:        segment.ticks(),
-                sample_count: segment.samples.len(),
-                sample_rate:  segment.sample_rate,
-                pga:          segment.pga,
+            let ticks = segment.ticks();
+            let start = *ticks.start();
+            let recording_start = samples[0].tick;
+            let coverage_start = capture.journal_coverage.as_ref().unwrap().start;
+            let mut start_reasons = Vec::new();
+            let mut has_epoch_transition = false;
+            if start == recording_start {
+                start_reasons.push(VerifiedRangeStart::RecordingStart);
+            } else if previous.is_none() && coverage_start > recording_start {
+                start_reasons.push(VerifiedRangeStart::UnconfirmedEdge);
             }
+            while let Some(cut) = cuts.next_if(|cut| cut.ticks.end <= start) {
+                if start > recording_start && cut.ticks.end >= coverage_start {
+                    has_epoch_transition |= matches!(
+                        cut.issue,
+                        CaptureIssue::Transition {
+                            state: CaptureState::Armed { epoch, .. },
+                            ..
+                        } if segment.epoch == Some(epoch)
+                    );
+                    start_reasons.push(VerifiedRangeStart::Boundary(cut.issue));
+                }
+            }
+            if let Some(before) = &previous {
+                let previous_tick = *before.ticks().end();
+                if before.period_start != segment.period_start && !has_epoch_transition {
+                    start_reasons.push(VerifiedRangeStart::Boundary(CaptureIssue::PeriodBoundary {
+                        previous_sample_tick: previous_tick,
+                        next_sample_tick:     segment.period_start,
+                    }));
+                }
+                if segment.starts_after_sample_gap {
+                    start_reasons.push(VerifiedRangeStart::Boundary(CaptureIssue::SampleGap {
+                        previous_tick,
+                        next_tick: start,
+                    }));
+                }
+            }
+            if start_reasons.is_empty() {
+                start_reasons.push(VerifiedRangeStart::UnconfirmedEdge);
+            }
+            let range = VerifiedCaptureRange {
+                ticks,
+                sample_count: segment.samples.len(),
+                sample_rate: segment.sample_rate,
+                pga: segment.pga,
+                start_reasons,
+            };
+            previous = Some(segment);
+            range
         })
         .collect())
 }

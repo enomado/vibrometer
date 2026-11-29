@@ -37,6 +37,12 @@ pub(super) struct History<R, L, T> {
     selected: Option<ControlIndex>,
 }
 
+enum AdjacentLineKind {
+    Info,
+    RpmMismatch,
+    Amplitude { decrease: bool },
+}
+
 impl<R, L, T> Default for History<R, L, T> {
     fn default() -> Self {
         Self {
@@ -156,11 +162,40 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                 });
             });
 
+        self.for_each_adjacent_line(measure, |text, kind| {
+            match kind {
+                AdjacentLineKind::Info => {
+                    ui.label(text);
+                }
+                AdjacentLineKind::RpmMismatch => {
+                    ui.colored_label(ui.visuals().warn_fg_color, text);
+                }
+                AdjacentLineKind::Amplitude { decrease } => show_amplitude_comparison(ui, text, decrease),
+            }
+        });
+    }
+
+    pub(super) fn write_adjacent_comparison(
+        &self,
+        text: &mut String,
+        measure: impl Fn(&T) -> [RunMeasurement; N],
+    ) {
+        self.for_each_adjacent_line(measure, |line, _| writeln!(text, "{line}").unwrap());
+    }
+
+    fn for_each_adjacent_line(
+        &self,
+        measure: impl Fn(&T) -> [RunMeasurement; N],
+        mut line: impl FnMut(String, AdjacentLineKind),
+    ) {
         let Some(ControlIndex(current)) = self.selected else {
             return;
         };
         let Some(previous) = current.checked_sub(1) else {
-            ui.label("Сравнение 1× · у первого контрольного пуска нет предыдущего");
+            line(
+                "Сравнение 1× · у первого контрольного пуска нет предыдущего".into(),
+                AdjacentLineKind::Info,
+            );
             return;
         };
         let previous_runs = measure(&self.entries[previous].1);
@@ -173,22 +208,24 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                 String::new()
             };
             let comparison = AdjacentControlComparison::between(before, after);
-            if let Some(amplitude) = comparison.amplitude() {
-                show_amplitude_comparison(
-                    ui,
+            if let (Some(amplitude), Some(phase)) = (comparison.amplitude(), comparison.phase()) {
+                line(
                     format!("Сравнение 1× · {pair} · {support}{amplitude}"),
-                    amplitude,
+                    AdjacentLineKind::Amplitude {
+                        decrease: amplitude.is_decrease(),
+                    },
                 );
-                if let Some(phase) = comparison.phase() {
-                    ui.label(format!("Сравнение фаз 1× · {pair} · {support}{phase}"));
-                }
+                line(
+                    format!("Сравнение фаз 1× · {pair} · {support}{phase}"),
+                    AdjacentLineKind::Info,
+                );
             } else {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
+                line(
                     format!(
                         "Сравнение 1× · {pair} · {support}пуски несопоставимы · {}",
                         comparison.rpm_report()
                     ),
+                    AdjacentLineKind::RpmMismatch,
                 );
             }
         }
@@ -355,9 +392,9 @@ fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeCompa
     format!("Изменение 1× · {support}{comparison}")
 }
 
-fn show_amplitude_comparison(ui: &mut egui::Ui, text: String, comparison: &AmplitudeComparison) {
+fn show_amplitude_comparison(ui: &mut egui::Ui, text: String, decrease: bool) {
     let mut label = egui::RichText::new(text);
-    if !comparison.is_decrease() {
+    if !decrease {
         label = label.color(ui.visuals().warn_fg_color);
     }
     ui.label(label).on_hover_text(
@@ -476,7 +513,11 @@ pub(super) fn show_residual_comparison(
             .on_hover_text("Интервал прогноза по разбросу IQ калибровочных пусков, интервал измерения по разбросу IQ контрольного пуска.");
     }
     let comparison = AmplitudeComparison::between(initial, control);
-    show_amplitude_comparison(ui, amplitude_comparison_text(support, &comparison), &comparison);
+    show_amplitude_comparison(
+        ui,
+        amplitude_comparison_text(support, &comparison),
+        comparison.is_decrease(),
+    );
 }
 
 pub(super) fn new_session(ui: &mut egui::Ui) -> bool {

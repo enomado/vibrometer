@@ -175,9 +175,16 @@ fn show_verified_ranges(
             egui::ScrollArea::both()
                 .id_salt("verified_capture_range_rows")
                 .max_height(180.0)
-                .show_rows(ui, row_height, rows.len(), |ui, visible| {
+                .show_rows(ui, row_height, rows.len() * 2, |ui, visible| {
                     let mut selection = None;
-                    for entry in &rows[visible] {
+                    for index in visible {
+                        let entry = &rows[index / 2];
+                        if index % 2 == 0 {
+                            ui.add(
+                                egui::Label::new(entry.start_label()).wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                            continue;
+                        }
                         let row = egui::Button::selectable(current == Some(&entry.window), entry.to_string())
                             .wrap_mode(egui::TextWrapMode::Extend);
                         if ui.add(row).on_hover_text("Выделить участок на графике").clicked()

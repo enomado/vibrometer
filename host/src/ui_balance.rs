@@ -13,7 +13,6 @@ use vibro_analysis::balance::influence::{
     TrialWeight,
 };
 use vibro_receiver::balancing::session::{
-    Entry,
     Installed,
     Load,
     Mode,
@@ -1016,7 +1015,7 @@ impl Report {
         })
     }
 
-    fn operator_text(&self, selected: Option<(&Entry<RunRef, Installed<1>>, &ControlResult)>) -> String {
+    fn operator_text(&self, history: &History<RunRef, Installed<1>, ControlResult>) -> String {
         let correction = self.balance.correction;
         let uncertainty = self.balance.uncertainty;
         let mut text = format!(
@@ -1043,7 +1042,8 @@ impl Report {
         );
         let response = TrialResponse::between(&self.initial, &self.with_trial);
         writeln!(text, "{}", trial_response_text("Пробный", &response)).unwrap();
-        let control = selected
+        let control = history
+            .selected()
             .map(|(entry, result)| (&entry.runs, Some(&entry.installed), result))
             .or_else(|| {
                 let (run, draft) = self.setup.control.as_ref().zip(self.control.as_ref())?;
@@ -1059,6 +1059,7 @@ impl Report {
             writeln!(text, "Докоррекция · {}°", result.trim).unwrap();
             writeln!(text, "{}", result.uncertainty).unwrap();
         }
+        history.write_adjacent_comparison(&mut text, |control| [control.run]);
         text
     }
 
@@ -1084,7 +1085,7 @@ impl Report {
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Корректирующий груз · {}°", balance.correction));
             if ui.button(COPY_RESULT_LABEL).clicked() {
-                ui.ctx().copy_text(self.operator_text(selected));
+                ui.ctx().copy_text(self.operator_text(history));
             }
             ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });
@@ -4110,7 +4111,7 @@ mod tests {
     }
 
     #[test]
-    fn compare_adjacent_control_phases_panel() {
+    fn copied_adjacent_control_one_plane() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let mut session = write_phase_history(dir);
@@ -4126,15 +4127,22 @@ mod tests {
         ui.app.balance.open = true;
         let warning = ui.ctx.global_style().visuals.warn_fg_color;
 
-        for (index, expected) in [None, Some(PHASE_ROWS[0]), Some(PHASE_ROWS[1]), Some(PHASE_ROWS[2]), None]
-            .into_iter()
-            .enumerate()
+        for (index, expected) in [
+            None,
+            Some(PHASE_ROWS[0]),
+            Some(PHASE_ROWS[1]),
+            Some(PHASE_ROWS[2]),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
         {
             session.history.selected = Some(ControlIndex(index));
             session_rig::write_session(dir, &session);
             ui.app.balance.load(&file, &ui.app.shared).unwrap();
             ui.frame(Vec::new());
             let output = ui.frame(Vec::new());
+            assert_copied_adjacent_control(&ui.copy_balance_result(), &output);
             let phases: Vec<_> = text_shapes(&output)
                 .map(|shape| shape.galley.text())
                 .filter(|row| row.starts_with("Сравнение фаз 1×"))
@@ -4144,6 +4152,12 @@ mod tests {
                 assert_adjacent_rpm_mismatch(&output, "Сравнение 1× · пуск 4 → 5 · ", warning);
             }
         }
+
+        ui.scroll_down("Рассчитать");
+        ui.click("Контрольный пуск 2", 0);
+        let output = ui.scroll("Контрольный пуск 2", 400.0);
+        assert!(text_shapes(&output).any(|shape| shape.galley.text() == PHASE_ROWS[0]));
+        assert_copied_adjacent_control(&ui.copy_balance_result(), &output);
     }
 
     #[test]
@@ -4181,8 +4195,19 @@ mod tests {
         assert!(lines.next().is_none(), "{prefix}");
     }
 
+    fn assert_copied_adjacent_control(copied: &str, output: &egui::FullOutput) {
+        let is_comparison =
+            |line: &&str| line.starts_with("Сравнение 1× · ") || line.starts_with("Сравнение фаз 1× · ");
+        let shown: Vec<_> = text_shapes(output)
+            .map(|shape| shape.galley.text())
+            .filter(is_comparison)
+            .collect();
+        assert!(!shown.is_empty());
+        assert_eq!(copied.lines().filter(is_comparison).collect::<Vec<_>>(), shown);
+    }
+
     #[test]
-    fn compare_adjacent_control_phases_two_plane_panel() {
+    fn copied_adjacent_control_two_planes() {
         for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path();
@@ -4196,19 +4221,24 @@ mod tests {
                 .collect();
             let shared = Arc::new(Mutex::new(shared));
             let moved = matches!(acquisition, Acquisition::MoveSensor(_));
-            for (index, rows) in TWO_PLANE_PHASE_ROWS.iter().enumerate() {
-                session.history.selected = Some(ControlIndex(index + 1));
+            for (index, rows) in std::iter::once(&[][..])
+                .chain(TWO_PLANE_PHASE_ROWS.iter().map(|rows| rows.as_slice()))
+                .enumerate()
+            {
+                session.history.selected = Some(ControlIndex(index));
                 fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
                 let mut ui = Harness::new(dir, shared.clone());
                 ui.click("Балансировка", 0);
                 ui.click("Две плоскости", 0);
                 ui.open_legacy(LEGACY_TWO_PLANES);
                 let output = ui.scroll_down("Рассчитать");
+                let copied = ui.copy_balance_result();
+                assert_copied_adjacent_control(&copied, &output);
                 let phases: Vec<_> = text_shapes(&output)
                     .map(|shape| shape.galley.text())
                     .filter(|row| row.starts_with("Сравнение фаз 1×"))
                     .collect();
-                if moved && index == 1 {
+                if moved && index == 2 {
                     let warning = ui.ctx.global_style().visuals.warn_fg_color;
                     assert_adjacent_rpm_mismatch(&output, "Сравнение 1× · пуск 2 → 3 · опора 2 · ", warning);
                     assert_eq!(phases, &rows[..1]);

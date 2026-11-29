@@ -259,6 +259,18 @@ pub struct VerifiedRangeRow {
     pub range:  VerifiedCaptureRange,
 }
 
+impl VerifiedRangeRow {
+    pub fn start_label(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut label = String::from("Начало участка");
+        for reason in &self.range.start_reasons {
+            write!(label, " · {reason}").unwrap();
+        }
+        label
+    }
+}
+
 impl fmt::Display for VerifiedRangeRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let range = &self.range;

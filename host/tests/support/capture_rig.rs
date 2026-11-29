@@ -130,6 +130,62 @@ pub(super) fn verified_capture_fraction_cases() -> [(Recording, &'static str); 3
     ]
 }
 
+#[allow(dead_code)] // Общие сценарии сводки для панели и CLI.
+pub(super) fn verified_range_start_reason_cases() -> [(Recording, Vec<String>); 3] {
+    let mut rec = recording_with_capture_pauses();
+    let frame_sample = BASE + 24_000;
+    let late_sample = BOUNDARY + 32_000;
+    rec.samples
+        .retain(|sample| ![frame_sample, late_sample].contains(&sample.tick));
+    let capture = rec.capture.as_mut().unwrap();
+    capture.frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    frame_sample - 8_000,
+        after_tick:     frame_sample + 8_000,
+    }]);
+    capture.events.push(CaptureEvent::Loss(CaptureLoss {
+        kind:       CaptureLossKind::SampleQueue,
+        first_tick: frame_sample,
+        last_tick:  frame_sample,
+        count:      1,
+    }));
+    let with_pause = |coverage_start, first_reason: &str| {
+        let mut rec = rec.clone();
+        rec.capture.as_mut().unwrap().journal_coverage = Some(coverage_start..END + 1);
+        let reasons = [
+            first_reason.into(),
+            format!(
+                "переполнение очереди сэмплов (1) на тиках {frame_sample}–{frame_sample} · пропуск кадров данных (1), тики соседних сэмплов {}–{}",
+                frame_sample - 8_000,
+                frame_sample + 8_000
+            ),
+            format!(
+                "пауза захвата (смена настроек), тик {} · начало эпохи захвата, тик {BOUNDARY}",
+                BOUNDARY - 32_000,
+            ),
+            format!(
+                "разрыв между сэмплами на тиках {}–{}",
+                late_sample - 16_000,
+                late_sample + 16_000
+            ),
+        ];
+        (rec, reasons.map(|reason| format!("Начало участка · {reason}")).into())
+    };
+    [
+        with_pause(BASE, "начало записи подтверждено"),
+        with_pause(BASE + 1, "перед участком есть неподтверждённый край записи"),
+        (
+            recording_with_gain_change(),
+            vec![
+                "Начало участка · начало записи подтверждено".into(),
+                format!(
+                    "Начало участка · смена эпохи или настроек, первый сэмпл нового периода на тике {BOUNDARY}"
+                ),
+            ],
+        ),
+    ]
+}
+
 #[allow(dead_code)] // Сценарий используется в тестах панели и CLI.
 pub(super) fn recording_with_epoch_keyphasor_counts() -> Recording {
     let mut rec = recording_with_capture_pauses();

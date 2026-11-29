@@ -52,6 +52,7 @@ use capture_rig::{
     recording_with_epoch_saturation_counts,
     recording_with_gain_change,
     verified_capture_fraction_cases,
+    verified_range_start_reason_cases,
     window_between,
 };
 
@@ -1045,6 +1046,22 @@ fn verified_capture_fraction_panel() {
             &output,
             &format!("Длительность подтверждённых участков · {expected}"),
         );
+    }
+}
+
+#[test]
+fn verified_range_start_reason_panel() {
+    for (rec, expected) in verified_range_start_reason_cases() {
+        let (_, output) = render(
+            parquet_round_trip(&rec),
+            false,
+            &[SUMMARY_TITLE, VERIFIED_RANGES_TITLE],
+        );
+        let rows: Vec<_> = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|row| row.starts_with("Начало участка · "))
+            .collect();
+        assert_eq!(rows, expected);
     }
 }
 

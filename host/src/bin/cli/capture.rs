@@ -89,6 +89,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             writeln!(out, "  {}", ranges.sample_counts_label())?;
             writeln!(out, "  {VERIFIED_RANGES_TITLE} · {}", ranges.rows.len())?;
             for row in ranges.rows {
+                writeln!(out, "    {}", row.start_label())?;
                 writeln!(out, "    {row} · сэмплов {}", row.range.sample_count)?;
             }
         }
