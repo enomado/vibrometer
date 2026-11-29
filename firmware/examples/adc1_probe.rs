@@ -58,5 +58,42 @@ fn main() -> ! {
                 errors
             );
         }
+
+        // При 2 кСэмпл/с это около шести периодов синуса 100 Гц.
+        // Передача по UART идёт после захвата, чтобы печать не растягивала период.
+        let mut waveform = [(0u64, 0u16); 128];
+        let mut captured = 0;
+        let origin = Instant::now();
+        let period = Duration::from_micros(500);
+        for index in 0..=waveform.len() {
+            let slot = origin + period * index as u32;
+            while Instant::now() < slot {}
+            let deadline = slot + period;
+            let raw = loop {
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                match adc.read_oneshot(&mut input) {
+                    Ok(raw) => break Some(raw),
+                    Err(nb::Error::WouldBlock) => {}
+                    Err(nb::Error::Other(_)) => break None,
+                }
+            };
+            let Some(raw) = raw else { break };
+            // В первом слоте могло завершиться чтение из предыдущего окна скорости.
+            if index > 0 {
+                waveform[captured] = (origin.elapsed().as_micros(), raw);
+                captured += 1;
+            }
+        }
+        println!(
+            "waveform samples={} requested={} target_sps=2000",
+            captured,
+            waveform.len()
+        );
+        println!("time_us,adc_raw");
+        for &(time_us, raw) in &waveform[..captured] {
+            println!("{},{}", time_us, raw);
+        }
     }
 }
