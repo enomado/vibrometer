@@ -175,9 +175,23 @@ fn run_points(samples: &[Sample], ticks: &[u64], start: u64, pga: u8) -> Vec<Ord
     order_track(samples, &pll, start, SYSTIMER_HZ, pga, false, false)
 }
 
+fn selection_tick(start: u64, seconds: f64) -> f64 {
+    let offset = seconds * SYSTIMER_HZ;
+    let rounded = offset.round();
+    // Обратный перевод секунд может сдвинуть ровную границу на долю тика,
+    // например за последний сэмпл периода. Сохраняем дробные границы.
+    let offset = if rounded / SYSTIMER_HZ == seconds {
+        rounded
+    } else {
+        offset
+    };
+    start as f64 + offset
+}
+
 /// Проверка охватывает всё выделение, включая неполные обороты на его краях.
-/// Без выделения поиск идёт по всем непрерывным участкам с подтверждённым
-/// захватом. В записях без журнала используется прежний поиск по всей записи.
+/// PLL инициализируется на непрерывном участке с подтверждённым захватом.
+/// Без выделения поиск идёт по всем таким участкам. В записях без журнала
+/// PLL обрабатывает всю запись.
 pub fn measure_recording<const N: usize>(
     rec: &Recording,
     selection: Option<&Selection>,
@@ -191,8 +205,8 @@ pub fn measure_recording<const N: usize>(
             if !window.t_from.is_finite() || !window.t_to.is_finite() || window.t_from > window.t_to {
                 return Err(RunError::InvalidWindow);
             }
-            let from = (start as f64 + window.t_from * SYSTIMER_HZ).max(start as f64);
-            let to = (start as f64 + window.t_to * SYSTIMER_HZ).min(last as f64);
+            let from = selection_tick(start, window.t_from).max(start as f64);
+            let to = selection_tick(start, window.t_to).min(last as f64);
             if from > to {
                 return Err(RunError::NoFullRevolutionInWindow {
                     window: window.clone(),
@@ -226,7 +240,32 @@ pub fn measure_recording<const N: usize>(
         return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
     }
     check_mark_order(&ticks)?;
-    let points = run_points(&rec.samples, &ticks, start, pga);
+    let points = if let (Some(selection), Some(capture)) = (selection, &rec.capture) {
+        let segments = verified_segments(rec, capture).map_err(|issue| {
+            RunError::Capture {
+                window: capture_window,
+                issue,
+            }
+        })?;
+        // Проверка всего окна уже исключила пересечение разрыва. Край
+        // выделения может лежать между крайним сэмплом участка и разрывом,
+        // поэтому ищем участок по пересечению с его сэмплами.
+        let segment = segments
+            .into_iter()
+            .find(|segment| segment.intersects(from, to))
+            .ok_or_else(|| {
+                RunError::NoFullRevolutionInWindow {
+                    window: selection.clone(),
+                }
+            })?;
+        let ticks = segment.keyphasor_ticks(&ticks);
+        if ticks.len() < 3 {
+            return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
+        }
+        run_points(segment.samples, ticks, start, segment.pga)
+    } else {
+        run_points(&rec.samples, &ticks, start, pga)
+    };
     let window = match selection {
         Some(selection) => RunWindow::select(&points, selection, limits)?,
         None => RunWindow::longest_steady(&points, limits).ok_or_else(|| limits.no_steady_window())?,
@@ -256,25 +295,22 @@ fn measure_longest_verified<const N: usize>(
     let mut best = None;
     let mut search_limits = limits;
     for segment in segments {
-        let first_tick = segment.samples[0].tick;
-        let last_tick = segment.samples.last().unwrap().tick;
-        let from = ticks.partition_point(|&tick| tick < first_tick);
-        let to = ticks.partition_point(|&tick| tick <= last_tick);
+        let ticks = segment.keyphasor_ticks(&ticks);
         // Первая метка инициализирует PLL. Между оставшимися метками должно
         // хватить оборотов, чтобы улучшить уже найденный участок.
-        if segment.pga == 0 || (to - from).saturating_sub(2) < search_limits.min_revs {
+        if segment.pga == 0 || ticks.len().saturating_sub(2) < search_limits.min_revs {
             continue;
         }
         // PLL получает метки только этого участка, поэтому пропущенная
         // метка между участками не растягивает оценку периода следующего.
-        let points = run_points(segment.samples, &ticks[from..to], start, segment.pga);
+        let points = run_points(segment.samples, ticks, start, segment.pga);
         if let Some(window) = RunWindow::longest_steady(&points, search_limits) {
             search_limits.min_revs = window.speed.n + 1;
             let bounds = window.bounds();
             let capture_window = CaptureWindow {
                 recording_start_tick: start,
-                from: start as f64 + bounds.t_from * SYSTIMER_HZ,
-                to: start as f64 + bounds.t_to * SYSTIMER_HZ,
+                from: selection_tick(start, bounds.t_from),
+                to: selection_tick(start, bounds.t_to),
             };
             best = Some((
                 channels.map(|channel| window.measure(channel, CaptureIntegrity::Verified, capture_window)),
@@ -467,6 +503,14 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn selection_round_trip_preserves_sample_tick_and_fractional_edge() {
+        let tick = 4_160_039.0;
+        assert_eq!(selection_tick(0, tick / SYSTIMER_HZ), tick);
+        let seconds = (tick + 0.25) / SYSTIMER_HZ;
+        assert_eq!(selection_tick(0, seconds), seconds * SYSTIMER_HZ);
+    }
 
     #[test]
     fn ramp_rejected_and_jittery_noisy_plateau_measured() {

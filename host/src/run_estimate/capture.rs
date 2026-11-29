@@ -327,6 +327,19 @@ pub(super) struct CaptureSegment<'a> {
     pub pga:     u8,
 }
 
+impl CaptureSegment<'_> {
+    pub(super) fn intersects(&self, from: f64, to: f64) -> bool {
+        intersects(self.samples[0].tick, self.samples.last().unwrap().tick, from, to)
+    }
+
+    /// На входе строго возрастающие тики меток всей записи.
+    pub(super) fn keyphasor_ticks<'a>(&self, ticks: &'a [u64]) -> &'a [u64] {
+        let from = ticks.partition_point(|&tick| tick < self.samples[0].tick);
+        let to = ticks.partition_point(|&tick| tick <= self.samples.last().unwrap().tick);
+        &ticks[from..to]
+    }
+}
+
 /// Области поиска между границами покрытия, периода и всеми известными
 /// разрывами. Обе границы среза — реально полученные сэмплы.
 pub(super) fn verified_segments<'a>(

@@ -313,6 +313,7 @@ mod tests {
         REV,
         legacy_recording,
         recording_with_gain_change,
+        recording_with_gain_change_and_lost_mark,
         window_between,
     };
     use super::rig::{
@@ -408,30 +409,7 @@ mod tests {
 
     #[test]
     fn parquet_auto_selects_longer_plateau_after_gain_change_and_lost_mark() {
-        let mut rec = recording_with_gain_change();
-        let lost_tick = BOUNDARY - REV;
-        rec.kp_ticks.retain(|&tick| tick != lost_tick);
-        rec.capture.as_mut().unwrap().events = vec![
-            CaptureEvent::Loss(CaptureLoss {
-                kind:       CaptureLossKind::KeyphasorQueue,
-                first_tick: lost_tick,
-                last_tick:  lost_tick,
-                count:      1,
-            }),
-            CaptureEvent::Transition {
-                tick:  BOUNDARY - 1,
-                state: CaptureState::Paused(CapturePause::Reconfiguration),
-            },
-            CaptureEvent::Transition {
-                tick:  BOUNDARY,
-                state: CaptureState::Armed {
-                    epoch:       CaptureEpoch(2),
-                    sample_rate: SampleRateHz(1000),
-                    pga:         8,
-                },
-            },
-        ];
-        let rec = through_parquet(&rec);
+        let rec = through_parquet(&recording_with_gain_change_and_lost_mark());
         let (runs, bounds) =
             measure_recording(&rec, None, RunLimits::default(), [Channel::Ch0, Channel::Ch1]).unwrap();
         assert_eq!(bounds, window_between(BOUNDARY + REV, END));
@@ -452,18 +430,44 @@ mod tests {
         rec.kp_ticks.retain(|&tick| tick != lost_tick);
         let capture = rec.capture.as_mut().unwrap();
         capture.journal_coverage = Some(BOUNDARY - 4 * REV..END);
-        capture.events.push(CaptureEvent::Loss(CaptureLoss {
+        let loss = CaptureLoss {
             kind:       CaptureLossKind::KeyphasorQueue,
             first_tick: lost_tick,
             last_tick:  lost_tick,
             count:      1,
-        }));
+        };
+        capture.events.push(CaptureEvent::Loss(loss));
         let rec = through_parquet(&rec);
-        let ([run], bounds) = measure_recording(&rec, None, RunLimits::default(), [Channel::Ch0]).unwrap();
+        let limits = RunLimits::default();
+        let channels = [Channel::Ch0, Channel::Ch1];
+        let (auto, bounds) = measure_recording(&rec, None, limits, channels).unwrap();
         assert_eq!(bounds, window_between(lost_tick + 2 * REV, END - REV));
-        assert_eq!(run.revolutions, 7);
-        assert!((run.vector.phase - 0.6).abs() < 0.001, "{run}");
-        assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01, "{run}");
+        for (run, amplitude) in auto.into_iter().zip([1200.0, 600.0]) {
+            assert_eq!(run.revolutions, 7);
+            assert!((run.vector.amplitude - amplitude).abs() < 0.2, "{run}");
+            assert!((run.vector.phase - 0.6).abs() < 0.001, "{run}");
+            assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01, "{run}");
+        }
+
+        // Левый край расширенного окна лежит после потери, но ещё до
+        // первого сэмпла непрерывного участка.
+        let extended = window_between(lost_tick + 1, END - REV);
+        for selection in [&bounds, &extended] {
+            let (manual, used) = measure_recording(&rec, Some(selection), limits, channels).unwrap();
+            assert_eq!(used, bounds);
+            for (manual, auto) in manual.into_iter().zip(auto) {
+                assert_eq!(manual.revolutions, auto.revolutions);
+                assert_eq!(manual.rpm, auto.rpm);
+                assert_eq!(manual.vector.amplitude, auto.vector.amplitude);
+                assert_eq!(manual.vector.phase, auto.vector.phase);
+            }
+        }
+
+        let crossing = window_between(lost_tick - 1, END - REV);
+        assert_eq!(
+            measure_recording(&rec, Some(&crossing), limits, channels).unwrap_err(),
+            capture_error(CaptureIssue::Loss(loss), lost_tick - 1, END - REV),
+        );
     }
 
     #[test]

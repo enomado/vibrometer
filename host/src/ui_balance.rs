@@ -580,13 +580,19 @@ mod tests {
         load_recording,
         write_parquet,
     };
+    use vibro_receiver::run_estimate::{
+        RunLimits,
+        measure_recording,
+    };
 
     use super::capture_rig::{
         BASE,
         BOUNDARY,
+        END,
         REV,
         legacy_recording,
         recording_with_gain_change,
+        recording_with_gain_change_and_lost_mark,
         window_between,
     };
     use super::rig::{
@@ -680,6 +686,52 @@ mod tests {
             (correction.angle_deg().as_f64() - angle_deg).abs() < 0.5,
             "{correction}"
         );
+    }
+
+    #[test]
+    fn steady_window_search_selects_cli_window_for_balancing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let rec = recording_with_gain_change_and_lost_mark();
+        let mut too_short = rec.clone();
+        too_short.filename = "short.parquet".into();
+        too_short.capture.as_mut().unwrap().journal_coverage = Some(BOUNDARY..BOUNDARY + 4 * REV);
+        let mut shared = Shared::new();
+        for rec in [rec, too_short] {
+            let path = dir.join(&rec.filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let ([auto], bounds) =
+            measure_recording(&shared.recordings[0], None, RunLimits::default(), [Channel::Ch0]).unwrap();
+        assert_eq!(bounds, window_between(BOUNDARY + REV, END));
+        let shared = Arc::new(Mutex::new(shared));
+        let mut ui = Harness::new(dir, shared.clone());
+        ui.view_run(0, Some(window_between(BASE, END)));
+        ui.click("Найти стационарное окно", 0);
+        assert_eq!(ui.app.chart.selection.as_ref(), Some(&bounds));
+
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        let assigned = ui.app.balance.initial.as_ref().unwrap();
+        assert_eq!(assigned.window, bounds);
+        let run = assigned.measure(dir, &shared, Channel::Ch0).unwrap();
+        assert_eq!(run.revolutions, auto.revolutions);
+        assert_eq!(run.rpm, auto.rpm);
+        assert_eq!(run.vector, auto.vector);
+
+        ui.app.balance.open = false;
+        let previous = window_between(BOUNDARY, BOUNDARY + 3 * REV);
+        ui.view_run(1, Some(previous.clone()));
+        ui.click("Найти стационарное окно", 0);
+        assert_eq!(ui.app.chart.selection, Some(previous));
+        assert!(text_shapes(&ui.frame(Vec::new())).any(|shape| {
+            shape
+                .galley
+                .job
+                .text
+                .contains("Поиск окна · нет стационарного участка")
+        }));
     }
 
     #[test]

@@ -44,7 +44,9 @@ use vibro_receiver::recording_file::{
 use vibro_receiver::run_estimate::capture::capture_fault_label;
 use vibro_receiver::run_estimate::{
     RunError,
+    RunLimits,
     RunMeasurement,
+    measure_recording,
 };
 use vibro_types::SampleRateHz;
 
@@ -340,6 +342,7 @@ struct VibroApp {
     /// Заполняется при просмотре записи с выделением.
     rec_mean_1x:         std::collections::HashMap<usize, vibro_analysis::math::complex::VibroVector>,
     run_estimate:        Option<ViewedRunEstimate>,
+    steady_window_error: Option<RunError>,
     /// Длина recordings на предыдущем кадре — для детекции завершения записи.
     prev_rec_count:      usize,
 }
@@ -411,6 +414,7 @@ impl VibroApp {
             rec_list_cached_len: n_loaded + 1, // +1 чтобы первый кадр пересчитал кеш
             rec_mean_1x: std::collections::HashMap::new(),
             run_estimate: None,
+            steady_window_error: None,
             prev_rec_count: n_loaded,
         }
     }
@@ -431,6 +435,7 @@ impl VibroApp {
         self.flush_selection();
 
         self.view_recording = new_idx;
+        self.steady_window_error = None;
         // Восстановить выделение новой записи.
         if let Some(idx) = new_idx {
             let sh = self.shared.lock().unwrap();
@@ -445,6 +450,19 @@ impl VibroApp {
         } else {
             // Полный reset: X + Y.
             self.chart.fit_all();
+        }
+    }
+
+    fn select_steady_window(&mut self, idx: usize) {
+        let rec = self.shared.lock().unwrap().recordings[idx].clone();
+        match measure_recording(&rec, None, RunLimits::default(), [Channel::Ch0]) {
+            Ok((_, window)) => {
+                self.chart.fit_x();
+                self.chart.selection = Some(window);
+                self.run_estimate = None;
+                self.steady_window_error = None;
+            }
+            Err(error) => self.steady_window_error = Some(error),
         }
     }
 
@@ -906,6 +924,15 @@ impl eframe::App for VibroApp {
                         }
                         if ui.button("Clear cursor lock").clicked() {
                             self.chart.locked_cursor_t = None;
+                        }
+                        if let Some(idx) = self.view_recording
+                            && ui.button("Найти стационарное окно").clicked()
+                        {
+                            self.select_steady_window(idx);
+                            ui.ctx().request_repaint();
+                        }
+                        if let Some(error) = &self.steady_window_error {
+                            ui.colored_label(ui.visuals().warn_fg_color, format!("Поиск окна · {error}"));
                         }
                         if let Some(ref sel) = self.chart.selection {
                             ui.label(format!(

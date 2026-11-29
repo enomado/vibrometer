@@ -2,6 +2,11 @@ use std::f64::consts::TAU;
 
 use vibro_protocol::{
     CaptureEpoch,
+    CaptureEvent,
+    CaptureLoss,
+    CaptureLossKind,
+    CapturePause,
+    CaptureState,
     Sample,
 };
 use vibro_types::{
@@ -74,6 +79,33 @@ pub(super) fn window_between(from: u64, to: u64) -> Selection {
         t_from: (from - BASE) as f64 / SYSTIMER_HZ,
         t_to:   (to - BASE) as f64 / SYSTIMER_HZ,
     }
+}
+
+pub(super) fn recording_with_gain_change_and_lost_mark() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let lost_tick = BOUNDARY - REV;
+    rec.kp_ticks.retain(|&tick| tick != lost_tick);
+    rec.capture.as_mut().unwrap().events = vec![
+        CaptureEvent::Loss(CaptureLoss {
+            kind:       CaptureLossKind::KeyphasorQueue,
+            first_tick: lost_tick,
+            last_tick:  lost_tick,
+            count:      1,
+        }),
+        CaptureEvent::Transition {
+            tick:  BOUNDARY - 1,
+            state: CaptureState::Paused(CapturePause::Reconfiguration),
+        },
+        CaptureEvent::Transition {
+            tick:  BOUNDARY,
+            state: CaptureState::Armed {
+                epoch:       CaptureEpoch(2),
+                sample_rate: SampleRateHz(1000),
+                pga:         8,
+            },
+        },
+    ];
+    rec
 }
 
 pub(super) fn legacy_recording(rec: &Recording) -> Recording {
