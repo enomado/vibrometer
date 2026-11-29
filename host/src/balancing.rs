@@ -32,6 +32,7 @@ use vibro_analysis::balance::influence::{
     solve_2planes,
 };
 use vibro_analysis::math::complex::VibroVector;
+use vibro_types::Rpm;
 
 use crate::order_tracking::Channel;
 use crate::recording_file::{
@@ -52,6 +53,12 @@ use self::uncertainty::{
     CorrectionUncertainty,
     propagate,
 };
+
+pub const MAX_BALANCE_RPM_CHANGE: f64 = 0.01;
+
+pub fn relative_rpm_change(reference: Rpm, measured: Rpm) -> f64 {
+    (measured.as_f64() - reference.as_f64()) / reference.as_f64()
+}
 
 /// Окно на всю запись, в секундах от первого до последнего сэмпла.
 ///
@@ -128,7 +135,7 @@ pub fn balance_with_influence(
     let correction = influence.correction(initial.vector)?;
     let uncertainty = one_plane_uncertainty(correction, influence, initial, with_trial, trial, None)?;
     let (trial_ratio, trial_quality) = check_trial_response(initial.vector, with_trial.vector);
-    let rpm_change = (with_trial.rpm.as_f64() - initial.rpm.as_f64()) / initial.rpm.as_f64();
+    let rpm_change = relative_rpm_change(initial.rpm, with_trial.rpm);
     Ok(OnePlaneBalance {
         correction,
         uncertainty,
@@ -262,15 +269,15 @@ impl TwoPlaneMeasurements {
     }
 
     pub fn rpm_warning(&self) -> Option<String> {
-        let reference = self.initial[0].rpm.as_f64();
+        let reference = self.initial[0].rpm;
         let max_change = self
             .initial
             .iter()
             .chain(self.trials.iter().flatten())
             .chain(self.control.iter().flatten())
-            .map(|m| ((m.rpm.as_f64() - reference) / reference).abs())
+            .map(|m| relative_rpm_change(reference, m.rpm).abs())
             .fold(0.0, f64::max);
-        (max_change > 0.01).then(|| format!(
+        (max_change > MAX_BALANCE_RPM_CHANGE).then(|| format!(
             "Обороты отличаются от начального замера на опоре 1 до {:.1} %. Проверьте применимость матрицы.",
             max_change * 100.0
         ))

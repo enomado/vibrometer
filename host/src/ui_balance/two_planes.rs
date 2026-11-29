@@ -57,9 +57,21 @@ impl RunSlots {
         acquisition: Acquisition,
         current: Option<&RunRef>,
         source: &RunSource<'_>,
+        initial: Option<&RunSlot>,
     ) -> bool {
+        let initial_rpm = initial.and_then(RunSlot::rpm);
         match acquisition {
-            Acquisition::Together => run_row(ui, role, &mut self.first, current, RunChannels::Pair, source),
+            Acquisition::Together => {
+                run_row(
+                    ui,
+                    role,
+                    &mut self.first,
+                    current,
+                    RunChannels::Pair,
+                    source,
+                    initial_rpm,
+                )
+            }
             Acquisition::MoveSensor(channel) => {
                 let channels = RunChannels::Single(channel);
                 let first = run_row(
@@ -69,7 +81,10 @@ impl RunSlots {
                     current,
                     channels,
                     source,
+                    initial_rpm,
                 );
+                // В начальном пуске опора 1 задаёт эталон и для опоры 2.
+                let reference_rpm = initial.unwrap_or(&self.first).rpm();
                 let second = run_row(
                     ui,
                     &format!("{role} · опора 2"),
@@ -77,6 +92,7 @@ impl RunSlots {
                     current,
                     channels,
                     source,
+                    reference_rpm,
                 );
                 first || second
             }
@@ -171,8 +187,7 @@ struct Session {
 }
 
 struct Report {
-    measurements: TwoPlaneMeasurements,
-    balance:      TwoPlaneBalance,
+    balance: TwoPlaneBalance,
 }
 
 impl Setup {
@@ -222,10 +237,7 @@ impl Setup {
                 .transpose()?,
         };
         let balance = measurements.balance(weights, saved)?;
-        Ok(Report {
-            measurements,
-            balance,
-        })
+        Ok(Report { balance })
     }
 }
 
@@ -335,12 +347,16 @@ impl Panel {
         }
         let mut calibration_changed = self.acquisition != old_acquisition;
         let source = RunSource { dir, shared };
-        for (role, slot) in CALIBRATION_LABELS.into_iter().zip(&mut self.calibration) {
-            calibration_changed |= slot.ui(ui, role, self.acquisition, current, &source);
+        let [initial, trials @ ..] = &mut self.calibration;
+        let [initial_role, trial_roles @ ..] = CALIBRATION_LABELS;
+        calibration_changed |= initial.ui(ui, initial_role, self.acquisition, current, &source, None);
+        let reference = Some(&initial.first);
+        for (role, slot) in trial_roles.into_iter().zip(trials) {
+            calibration_changed |= slot.ui(ui, role, self.acquisition, current, &source, reference);
         }
         if self
             .control
-            .ui(ui, "Контрольный", self.acquisition, current, &source)
+            .ui(ui, "Контрольный", self.acquisition, current, &source, reference)
         {
             self.report = None;
             self.status = None;
@@ -393,9 +409,6 @@ impl Report {
             diag.condition_number, diag.quality
         ));
         if let Some(warning) = diag.matrix_warning() {
-            ui.colored_label(ui.visuals().warn_fg_color, warning);
-        }
-        if let Some(warning) = self.measurements.rpm_warning() {
             ui.colored_label(ui.visuals().warn_fg_color, warning);
         }
         for (i, correction) in self.balance.correction.into_iter().enumerate() {

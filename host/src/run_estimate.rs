@@ -141,6 +141,16 @@ impl RunMeasurement {
     pub fn capture_report(&self) -> String {
         format!("{} · {}", self.capture_integrity, self.capture_window)
     }
+
+    /// Если область разброса достигает нуля, направление среднего вектора ненадёжно.
+    pub fn iq_warning(&self) -> Option<String> {
+        (self.iq_std >= self.vector.amplitude).then(|| {
+            format!(
+                "Фаза 1× ненадёжна · радиус разброса IQ {:.2} LSB ≥ амплитуды среднего вектора {:.2} LSB",
+                self.iq_std, self.vector.amplitude
+            )
+        })
+    }
 }
 
 impl std::fmt::Display for RunMeasurement {
@@ -510,6 +520,53 @@ mod tests {
         assert_eq!(selection_tick(0, tick / SYSTIMER_HZ), tick);
         let seconds = (tick + 0.25) / SYSTIMER_HZ;
         assert_eq!(selection_tick(0, seconds), seconds * SYSTIMER_HZ);
+    }
+
+    #[test]
+    fn iq_spread_warns_when_opposite_phases_cancel_at_constant_speed() {
+        const REV_TICKS: u64 = 320_000;
+        let samples = (0..=13 * REV_TICKS)
+            .step_by(8_000)
+            .map(|tick| {
+                let angle = TAU * (tick % REV_TICKS) as f64 / REV_TICKS as f64;
+                let signal = (1200.0 * (angle - 0.6).cos()).round() as i32;
+                let opposite = (tick / REV_TICKS) % 2 == 1;
+                Sample {
+                    tick,
+                    flags: 0,
+                    ch0: AdcCount(signal),
+                    ch1: AdcCount(if opposite { -signal } else { signal }),
+                }
+            })
+            .collect();
+        let rec = Recording {
+            samples,
+            kp_ticks: (0..=13 * REV_TICKS).step_by(REV_TICKS as usize).collect(),
+            pga: 1,
+            sample_rate: SampleRateHz(2000),
+            capture: None,
+            filename: String::new(),
+            selection: None,
+        };
+        let ([steady, alternating], _) =
+            measure_recording(&rec, None, RunLimits::default(), [Channel::Ch0, Channel::Ch1]).unwrap();
+        assert_eq!(steady.revolutions, 12);
+        assert_eq!(steady.rpm, alternating.rpm);
+        assert!((steady.rpm.as_f64() - 3000.0).abs() < 0.01);
+        assert!(alternating.rpm_cv < 1e-10);
+        assert!((steady.vector.amplitude - 1200.0).abs() < 0.2);
+        assert!((steady.vector.phase - 0.6).abs() < 0.001);
+        assert!(steady.iq_std < 0.01);
+        assert!(steady.iq_warning().is_none());
+        assert!(alternating.vector.amplitude < 0.01);
+        assert!((alternating.iq_std - 1200.0 * (12.0_f64 / 11.0).sqrt()).abs() < 0.2);
+        assert!(alternating.iq_warning().is_some());
+
+        let on_threshold = RunMeasurement {
+            iq_std: steady.vector.amplitude,
+            ..steady
+        };
+        assert!(on_threshold.iq_warning().is_some());
     }
 
     #[test]

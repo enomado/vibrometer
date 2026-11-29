@@ -947,6 +947,9 @@ impl eframe::App for VibroApp {
                             match &estimate.result {
                                 Ok(run) => {
                                     ui.label(run.to_string()).on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+                                    if let Some(warning) = run.iq_warning() {
+                                        ui.colored_label(ui.visuals().warn_fg_color, warning);
+                                    }
                                     ui.label(run.capture_report());
                                 }
                                 Err(err) => {

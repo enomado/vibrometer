@@ -118,8 +118,13 @@ fn main() {
                 measured = true;
                 println!(
                     "{num:>3}  {comment:<16}  {run} · полные обороты {:.3}–{:.3} с · {}",
-                    bounds.t_from, bounds.t_to, run.capture_report()
-                )
+                    bounds.t_from,
+                    bounds.t_to,
+                    run.capture_report()
+                );
+                if let Some(warning) = run.iq_warning() {
+                    println!("{num:>3}  {warning}");
+                }
             }
             Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),
         }

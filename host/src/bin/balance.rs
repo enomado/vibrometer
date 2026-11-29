@@ -18,6 +18,7 @@ use clap::{
 };
 use vibro_analysis::balance::influence::TrialWeight;
 use vibro_receiver::balancing::{
+    MAX_BALANCE_RPM_CHANGE,
     TwoPlaneMeasurements,
     balance_1plane,
     measure_run,
@@ -196,6 +197,9 @@ fn print_run(label: fmt::Arguments<'_>, window: &Selection, run: RunMeasurement)
         window.t_to,
         run.capture_report()
     );
+    if let Some(warning) = run.iq_warning() {
+        println!("{label} · {warning}");
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -232,7 +236,7 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         result.trial_ratio * 100.0,
         result.trial_quality
     );
-    if result.rpm_change.abs() > 0.01 {
+    if result.rpm_change.abs() > MAX_BALANCE_RPM_CHANGE {
         println!(
             "ВНИМАНИЕ: обороты пусков различаются на {:.1} %, коэффициент влияния неточен",
             result.rpm_change * 100.0
