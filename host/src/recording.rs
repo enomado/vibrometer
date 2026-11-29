@@ -4,35 +4,24 @@ use std::path::{
     Path,
     PathBuf,
 };
-use std::sync::Arc;
 use std::time::{
     Duration,
     Instant,
 };
 
-use arrow::array::{
-    Int32Array,
-    RecordBatchReader as _,
-    UInt8Array,
-    UInt64Array,
-};
-use arrow::datatypes::{
-    DataType,
-    Field,
-    Schema,
-};
-use arrow::record_batch::RecordBatch;
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::file::properties::WriterProperties;
 use vibro_analysis::math::complex::VibroVector;
 use vibro_analysis::signal::goertzel::vibro_goertzel_hanning;
 use vibro_protocol::{
     Command,
     Sample,
 };
+use vibro_receiver::recording_file::{
+    Recording,
+    SYSTIMER_HZ,
+    load_recording,
+    write_parquet,
+};
 use vibro_types::{
-    AdcCount,
     Hertz,
     PacketSeq,
     Rpm,
@@ -59,36 +48,6 @@ pub(crate) struct RevMeasurement {
 /// Максимальное число оборотов в live-тренде.
 pub(crate) const REV_TREND_SIZE: usize = 200;
 
-/// Частота SystemTimer на ESP32-C3 (16 МГц).
-pub(crate) const SYSTIMER_HZ: f64 = 16_000_000.0;
-
-/// Запись одного оборота (между двумя keyphasor-фронтами) или непрерывный буфер.
-/// start_tick/end_tick вычисляются из samples[0].tick / samples.last().tick.
-pub(crate) struct Recording {
-    pub(crate) samples:     Vec<Sample>,
-    pub(crate) sample_rate: SampleRateHz,
-    /// PGA при записи (для нормализации: raw / pga → LSB при PGA=1).
-    pub(crate) pga:         u8,
-    /// Keyphasor-тики, попавшие в эту запись.
-    pub(crate) kp_ticks:    Vec<u64>,
-    /// Имя файла (без пути), например "019.parquet".
-    pub(crate) filename:    String,
-    /// Пользовательское выделение диапазона (секунды), персистится в parquet metadata.
-    pub(crate) selection:   Option<crate::strip::Selection>,
-}
-
-impl Recording {
-    /// SystemTimer tick первого сэмпла (0 если пусто).
-    pub(crate) fn start_tick(&self) -> u64 {
-        self.samples.first().map_or(0, |s| s.tick)
-    }
-
-    /// SystemTimer tick последнего сэмпла (0 если пусто).
-    pub(crate) fn end_tick(&self) -> u64 {
-        self.samples.last().map_or(0, |s| s.tick)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Parquet persistence
 // ---------------------------------------------------------------------------
@@ -96,16 +55,6 @@ impl Recording {
 /// Директория для хранения записей (рядом с бинарником).
 fn recordings_dir() -> PathBuf {
     PathBuf::from("recordings")
-}
-
-/// Схема parquet-файла: ch0 (i32), ch1 (i32), flags (u8), tick (u64).
-fn parquet_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("ch0", DataType::Int32, false),
-        Field::new("ch1", DataType::Int32, false),
-        Field::new("flags", DataType::UInt8, false),
-        Field::new("tick", DataType::UInt64, false),
-    ]))
 }
 
 /// Следующий свободный номер файла в recordings/.
@@ -154,152 +103,6 @@ pub(crate) fn resave_recording(rec: &Recording) {
     write_parquet(&path, rec);
 }
 
-/// Общая запись Recording в parquet по указанному пути.
-fn write_parquet(path: &Path, rec: &Recording) {
-    let schema = parquet_schema();
-
-    let ch0: Int32Array = rec.samples.iter().map(|s| s.ch0.as_i32()).collect();
-    let ch1: Int32Array = rec.samples.iter().map(|s| s.ch1.as_i32()).collect();
-    let flags: UInt8Array = rec.samples.iter().map(|s| s.flags).collect();
-    let ticks: UInt64Array = rec.samples.iter().map(|s| s.tick).collect();
-
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(ch0), Arc::new(ch1), Arc::new(flags), Arc::new(ticks)],
-    )
-    .unwrap();
-
-    let kp_ticks_json = format!(
-        "[{}]",
-        rec.kp_ticks
-            .iter()
-            .map(|t| t.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let mut meta = vec![
-        parquet::file::metadata::KeyValue {
-            key:   "sample_rate".to_string(),
-            value: Some(rec.sample_rate.0.to_string()),
-        },
-        parquet::file::metadata::KeyValue {
-            key:   "pga".to_string(),
-            value: Some(rec.pga.to_string()),
-        },
-        parquet::file::metadata::KeyValue {
-            key:   "kp_ticks".to_string(),
-            value: Some(kp_ticks_json),
-        },
-    ];
-    if let Some(ref sel) = rec.selection {
-        meta.push(parquet::file::metadata::KeyValue {
-            key:   "selection".to_string(),
-            value: Some(serde_json::to_string(sel).unwrap()),
-        });
-    }
-    let props = WriterProperties::builder()
-        .set_key_value_metadata(Some(meta))
-        .build();
-
-    let file = fs::File::create(path).unwrap();
-    let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-}
-
-/// Достать строковое значение из file-level metadata по ключу.
-fn parquet_meta_str<'a>(
-    kv: Option<&'a Vec<parquet::file::metadata::KeyValue>>,
-    key: &str,
-) -> Option<&'a str> {
-    kv?.iter().find(|e| e.key == key)?.value.as_deref()
-}
-
-/// Загрузить одну запись из parquet-файла.
-fn load_recording(path: &Path) -> Recording {
-    let file = fs::File::open(path).unwrap();
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
-
-    let kv = builder.metadata().file_metadata().key_value_metadata();
-
-    let sample_rate = parquet_meta_str(kv, "sample_rate")
-        .and_then(|v| v.parse::<u16>().ok())
-        .map(SampleRateHz)
-        .unwrap();
-
-    // kp_ticks хранится как JSON array "[123,456,...]".
-    let kp_ticks: Vec<u64> = parquet_meta_str(kv, "kp_ticks")
-        .map(|s| {
-            s.trim_matches(|c| c == '[' || c == ']')
-                .split(',')
-                .filter(|t| !t.is_empty())
-                .map(|t| t.trim().parse::<u64>().unwrap())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Обратная совместимость: start_tick из metadata (старые записи без колонки tick).
-    let legacy_start_tick = parquet_meta_str(kv, "start_tick")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    // PGA из metadata (старые записи без PGA → default 1).
-    let pga = parquet_meta_str(kv, "pga")
-        .and_then(|v| v.parse::<u8>().ok())
-        .unwrap_or(1);
-
-    // Selection из metadata (JSON, опционально).
-    let selection: Option<crate::strip::Selection> =
-        parquet_meta_str(kv, "selection").and_then(|s| serde_json::from_str(s).ok());
-
-    let reader = builder.build().unwrap();
-
-    // Проверяем наличие колонки tick (новый формат).
-    let has_tick_column = reader.schema().column_with_name("tick").is_some();
-
-    let mut samples = Vec::new();
-    for batch in reader {
-        let batch = batch.unwrap();
-        let ch0 = batch.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-        let ch1 = batch.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
-        let flags = batch.column(2).as_any().downcast_ref::<UInt8Array>().unwrap();
-
-        if has_tick_column {
-            let ticks = batch.column(3).as_any().downcast_ref::<UInt64Array>().unwrap();
-            for i in 0..batch.num_rows() {
-                samples.push(Sample {
-                    ch0:   AdcCount(ch0.value(i)),
-                    ch1:   AdcCount(ch1.value(i)),
-                    flags: flags.value(i),
-                    tick:  ticks.value(i),
-                });
-            }
-        } else {
-            // Старый формат без tick: восстанавливаем из start_tick + sample_rate.
-            let tps = (SYSTIMER_HZ / sample_rate.as_f64()) as u64;
-            let base = legacy_start_tick + samples.len() as u64 * tps;
-            for i in 0..batch.num_rows() {
-                samples.push(Sample {
-                    ch0:   AdcCount(ch0.value(i)),
-                    ch1:   AdcCount(ch1.value(i)),
-                    flags: flags.value(i),
-                    tick:  base + i as u64 * tps,
-                });
-            }
-        }
-    }
-
-    let filename = path.file_name().unwrap().to_string_lossy().into_owned();
-    Recording {
-        samples,
-        sample_rate,
-        pga,
-        kp_ticks,
-        filename,
-        selection,
-    }
-}
-
 /// Загрузить все записи из recordings/ (сортировка по имени файла).
 pub(crate) fn load_all_recordings() -> Vec<Recording> {
     let dir = recordings_dir();
@@ -317,7 +120,7 @@ pub(crate) fn load_all_recordings() -> Vec<Recording> {
 
     let mut recordings = Vec::with_capacity(paths.len());
     for path in &paths {
-        let rec = load_recording(path);
+        let rec = load_recording(path, None);
         eprintln!(
             "loaded: {} ({} samples, {}Hz)",
             path.display(),
@@ -663,6 +466,132 @@ mod tests {
     use super::Shared;
 
     #[test]
+    fn synthetic_parquet_order_tracking() {
+        use std::f64::consts::TAU;
+
+        use vibro_analysis::signal::pll::{
+            PllParams,
+            run_pll,
+        };
+        use vibro_analysis::signal::spline::{
+            smoothing_spline,
+            spline_to_pll,
+        };
+        use vibro_protocol::Sample;
+        use vibro_receiver::recording_file::{
+            Recording,
+            SYSTIMER_HZ,
+            Selection,
+            load_recording,
+            write_parquet,
+        };
+        use vibro_types::AdcCount;
+
+        use crate::analysis::{
+            mean_1x_in_range,
+            order_track,
+            smooth_order_points,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001.parquet");
+        let base = u64::from(u32::MAX) + 42;
+        let sample_rate = SampleRateHz(2000);
+        let step = 8_000;
+        let pga = 8;
+        let revs = 16;
+        let offset = 7;
+        let marker_offset = (offset as f64 + 0.5) / sample_rate.as_f64();
+        let amplitudes = [1200.0, 300.0, 730.0, 245.0];
+        let phases: [f64; 4] = [0.62, -1.03, -2.4, 2.95];
+
+        for samples_per_rev in [100, 40, 20] {
+            let period = (step * samples_per_rev) as f64 / SYSTIMER_HZ;
+            // Двоичные дроби позволяют сравнить восстановленные границы без округления JSON.
+            let selection_bound = |revs: f64| ((marker_offset + revs * period) * 1024.0).round() / 1024.0;
+            let rec = Recording {
+                samples: (0..=offset + revs * samples_per_rev + 1)
+                    .map(|i| {
+                        let theta = TAU * (i as f64 - offset as f64 - 0.5) / samples_per_rev as f64;
+                        let value = |j: usize| {
+                            let x = amplitudes[j] * (theta - phases[j]).cos()
+                                + amplitudes[j + 1] * (2.0 * theta - phases[j + 1]).cos();
+                            AdcCount((x * f64::from(pga)).round() as i32)
+                        };
+                        let flags = if i > offset && (i - offset - 1) % samples_per_rev == 0 {
+                            Sample::KEYPHASOR_FLAG | Sample::KEYPHASOR_LEVEL_FLAG
+                        } else {
+                            0
+                        };
+                        Sample {
+                            ch0: value(0),
+                            ch1: value(2),
+                            flags,
+                            tick: base + i * step,
+                        }
+                    })
+                    .collect(),
+                sample_rate,
+                pga,
+                kp_ticks: (0..=revs)
+                    .map(|r| base + (offset + r * samples_per_rev) * step + step / 2)
+                    .collect(),
+                filename: "001.parquet".into(),
+                selection: Some(Selection {
+                    t_from: selection_bound(1.25),
+                    t_to:   selection_bound(1.75),
+                }),
+            };
+            write_parquet(&path, &rec);
+            let loaded = load_recording(&path, None);
+            assert_eq!(loaded.filename, rec.filename);
+            assert_eq!(loaded.sample_rate, rec.sample_rate);
+            assert_eq!(loaded.pga, rec.pga);
+            assert_eq!(loaded.kp_ticks, rec.kp_ticks);
+            assert_eq!(loaded.selection, rec.selection);
+            assert_eq!(loaded.samples.len(), rec.samples.len());
+            for (a, b) in loaded.samples.iter().zip(&rec.samples) {
+                assert_eq!((a.ch0, a.ch1, a.flags, a.tick), (b.ch0, b.ch1, b.flags, b.tick));
+            }
+
+            let pll = run_pll(&loaded.kp_ticks, &PllParams::default_16mhz());
+            let spline = spline_to_pll(&smoothing_spline(&loaded.kp_ticks, 100.0));
+            for points in [&pll, &spline] {
+                let orders = order_track(
+                    &loaded.samples,
+                    points,
+                    base,
+                    SYSTIMER_HZ,
+                    loaded.pga,
+                    false,
+                    false,
+                );
+                assert_eq!(orders.len(), (revs - 1) as usize);
+                let orders = smooth_order_points(orders, 3);
+                for (i, point) in orders.iter().enumerate() {
+                    let middle = marker_offset + (i as f64 + 1.5) * period;
+                    assert!(
+                        (point.t_mid - middle).abs() < 1e-8,
+                        "t_mid={}, expected {middle}",
+                        point.t_mid
+                    );
+                    assert!((point.rpm - 60.0 / period).abs() < 0.01);
+                    let vectors = [point.vv_ch0_1x, point.vv_ch0_2x, point.vv_ch1_1x, point.vv_ch1_2x];
+                    for (j, vector) in vectors.iter().enumerate() {
+                        assert!((vector.amplitude - amplitudes[j]).abs() < 0.1, "{vector}");
+                        let error = vector.phase - phases[j];
+                        assert!(error.sin().atan2(error.cos()).abs() < 0.001, "{vector}");
+                    }
+                }
+                let selection = loaded.selection.as_ref().unwrap();
+                let mean = mean_1x_in_range(&orders, selection.t_from, selection.t_to).unwrap();
+                assert!((mean.amplitude - amplitudes[0]).abs() < 0.1);
+                assert!((mean.phase - phases[0]).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
     fn enqueue_command_replaces_pending_pga() {
         let mut shared = Shared::new();
         shared.enqueue_command(Command::SetPga(1));
@@ -730,11 +659,9 @@ mod tests {
             run_pll,
         };
         use vibro_analysis::signal::spline::smoothing_spline;
+        use vibro_receiver::recording_file::SYSTIMER_HZ;
 
-        use super::{
-            SYSTIMER_HZ,
-            load_all_recordings,
-        };
+        use super::load_all_recordings;
 
         let recordings = load_all_recordings();
         if recordings.is_empty() {
@@ -823,10 +750,8 @@ mod tests {
                     }
                 }
 
-                if cv < 0.05 {
-                    if best_plateau.is_none() || cv < best_plateau.unwrap().1 {
-                        best_plateau = Some((start, cv));
-                    }
+                if cv < 0.05 && best_plateau.is_none_or(|(_, best_cv)| cv < best_cv) {
+                    best_plateau = Some((start, cv));
                 }
             }
 

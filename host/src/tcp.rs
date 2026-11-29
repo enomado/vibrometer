@@ -21,6 +21,7 @@ use vibro_protocol::{
     PACKED_CH0_SAMPLE_SIZE,
     Sample,
 };
+use vibro_receiver::recording_file::SYSTIMER_HZ;
 use vibro_types::{
     AdcCount,
     SampleRateHz,
@@ -30,7 +31,6 @@ use crate::recording::{
     AUTO_REC_IDLE_TIMEOUT,
     ConnStatus,
     LIVE_BUF_SIZE,
-    SYSTIMER_HZ,
     Shared,
     finish_recording,
     process_keyphasor,

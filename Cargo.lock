@@ -4595,6 +4595,7 @@ dependencies = [
  "rodio",
  "serde",
  "serde_json",
+ "tempfile",
  "vibro-analysis",
  "vibro-protocol",
  "vibro-types",

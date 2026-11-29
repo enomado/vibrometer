@@ -12,22 +12,19 @@ use std::path::{
     PathBuf,
 };
 
-use arrow::array::{
-    Int32Array,
-    RecordBatchReader as _,
-    UInt8Array,
-    UInt64Array,
-};
 use clap::Parser;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use vibro_analysis::signal::pll::{
     PllParams,
     PllPoint,
     interpolate_phase,
     run_pll,
 };
-
-const SYSTIMER_HZ: f64 = 16_000_000.0;
+use vibro_protocol::Sample;
+use vibro_receiver::recording_file::{
+    SYSTIMER_HZ,
+    load_recording,
+};
+use vibro_types::SampleRateHz;
 
 // --------------------------------------------------------------------------- //
 // CLI
@@ -55,83 +52,6 @@ struct Cli {
 }
 
 // --------------------------------------------------------------------------- //
-// Типы
-
-struct Sample {
-    ch0:   f64,
-    tick:  u64,
-    /// Флаги keyphasor (bit1 = KEYPHASOR_LEVEL_FLAG)
-    flags: u8,
-}
-
-struct RecordingData {
-    samples:  Vec<Sample>,
-    /// kp_ticks из metadata (пустой → определяем по rising edge в flags)
-    kp_ticks: Vec<u64>,
-}
-
-// --------------------------------------------------------------------------- //
-// Загрузка parquet
-
-fn load_parquet(path: &Path) -> RecordingData {
-    let file = std::fs::File::open(path).unwrap();
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
-
-    let kv = builder.metadata().file_metadata().key_value_metadata();
-    let meta_str = |key: &str| -> Option<String> {
-        kv?.iter()
-            .find(|kv| kv.key == key)
-            .and_then(|kv| kv.value.clone())
-    };
-
-    let pga: f64 = meta_str("pga").and_then(|v| v.parse::<u8>().ok()).unwrap_or(1) as f64;
-
-    // kp_ticks хранятся как JSON-массив "[123,456,...]"
-    let kp_ticks: Vec<u64> = meta_str("kp_ticks")
-        .map(|s| {
-            s.trim_matches(|c| c == '[' || c == ']')
-                .split(',')
-                .filter(|t| !t.is_empty())
-                .map(|t| t.trim().parse::<u64>().unwrap())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let reader = builder.build().unwrap();
-    let has_tick = reader.schema().column_with_name("tick").is_some();
-
-    let mut samples = Vec::new();
-    for batch in reader {
-        let batch = batch.unwrap();
-        let ch0_arr = batch.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-        let flags_arr = batch.column(2).as_any().downcast_ref::<UInt8Array>().unwrap();
-
-        if has_tick {
-            let tick_arr = batch.column(3).as_any().downcast_ref::<UInt64Array>().unwrap();
-            for i in 0..batch.num_rows() {
-                samples.push(Sample {
-                    ch0:   ch0_arr.value(i) as f64 / pga,
-                    tick:  tick_arr.value(i),
-                    flags: flags_arr.value(i),
-                });
-            }
-        } else {
-            // Старый формат без tick: номер сэмпла × ticks-per-sample
-            let tps = (SYSTIMER_HZ / 7500.0) as u64; // fallback
-            for i in 0..batch.num_rows() {
-                samples.push(Sample {
-                    ch0:   ch0_arr.value(i) as f64 / pga,
-                    tick:  samples.len() as u64 * tps,
-                    flags: flags_arr.value(i),
-                });
-            }
-        }
-    }
-
-    RecordingData { samples, kp_ticks }
-}
-
-// --------------------------------------------------------------------------- //
 // Keyphasor: rising edges из flags
 
 /// Rising edge (0→2) по флагам keyphasor (bit1 = KEYPHASOR_LEVEL_FLAG = 0x02).
@@ -140,7 +60,7 @@ fn detect_kp_ticks_from_flags(samples: &[Sample]) -> Vec<u64> {
     let mut ticks = Vec::new();
     let mut prev_level = false;
     for s in samples {
-        let level = s.flags & 0x02 != 0;
+        let level = s.keyphasor_level();
         if level && !prev_level {
             ticks.push(s.tick);
         }
@@ -194,7 +114,7 @@ fn find_steady_segment(pll: &[PllPoint], cv_threshold: f64, min_revs: usize) -> 
 ///
 /// phase=0 → пик вибрации совпадает с keyphasor mark.
 /// amplitude × 2 т.к. ‹cos²θ› = 0.5
-fn iq_1x_rev(samples: &[Sample], pll: &[PllPoint], rev_k: usize) -> (f64, f64) {
+fn iq_1x_rev(samples: &[Sample], pll: &[PllPoint], rev_k: usize, pga: f64) -> (f64, f64) {
     let tick_from = pll[rev_k].aligned_tick;
     let tick_to = pll[rev_k + 1].aligned_tick;
 
@@ -209,8 +129,9 @@ fn iq_1x_rev(samples: &[Sample], pll: &[PllPoint], rev_k: usize) -> (f64, f64) {
         }
         let theta = interpolate_phase(pll, s.tick, SYSTIMER_HZ).1;
         let (sin_t, cos_t) = theta.sin_cos();
-        i_sum += s.ch0 * cos_t;
-        q_sum += s.ch0 * sin_t;
+        let ch0 = s.ch0.as_f64() / pga;
+        i_sum += ch0 * cos_t;
+        q_sum += ch0 * sin_t;
         n += 1;
     }
 
@@ -261,14 +182,14 @@ struct AnalysisResult {
 }
 
 fn analyze(path: &Path, num: u32, cv: f64, min_revs: usize) -> Result<AnalysisResult, String> {
-    let rec = load_parquet(path);
+    let rec = load_recording(path, Some(SampleRateHz(7500)));
     if rec.samples.is_empty() {
         return Err("пустой файл".into());
     }
 
     // Keyphasor ticks: из metadata или детектируем из flags
     let kp_ticks = if !rec.kp_ticks.is_empty() {
-        rec.kp_ticks.clone()
+        rec.kp_ticks
     } else {
         detect_kp_ticks_from_flags(&rec.samples)
     };
@@ -299,10 +220,11 @@ fn analyze(path: &Path, num: u32, cv: f64, min_revs: usize) -> Result<AnalysisRe
 
     // IQ по каждому обороту участка
     let start_tick = rec.samples[0].tick;
+    let pga = f64::from(rec.pga);
     let mut amps = Vec::with_capacity(revs);
     let mut phases = Vec::with_capacity(revs);
     for k in seg_start..seg_end {
-        let (amp, phase) = iq_1x_rev(&rec.samples, &pll, k);
+        let (amp, phase) = iq_1x_rev(&rec.samples, &pll, k, pga);
         amps.push(amp);
         phases.push(phase);
     }
@@ -380,8 +302,8 @@ fn main() {
     }
 
     println!(
-        "{:>3}  {:<16}  {:>6}  {:>5}  {:>12}  {:>7}  {:>5}  {}",
-        "#", "Комментарий", "RPM", "Обор", "Амп (LSB)", "Фаза°", "±σ°", "Участок, с"
+        "{:>3}  {:<16}  {:>6}  {:>5}  {:>12}  {:>7}  {:>5}  Участок, с",
+        "#", "Комментарий", "RPM", "Обор", "Амп (LSB)", "Фаза°", "±σ°"
     );
     println!("{}", "-".repeat(80));
 
@@ -397,6 +319,107 @@ fn main() {
                 )
             }
             Err(e) => println!("{:>3}  {:<16}  ОШИБКА: {}", num, comment, e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::TAU;
+    use std::sync::Arc;
+
+    use arrow::array::{
+        Int32Array,
+        UInt8Array,
+    };
+    use arrow::datatypes::{
+        DataType,
+        Field,
+        Schema,
+    };
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use vibro_protocol::Sample;
+
+    use super::analyze;
+
+    #[test]
+    fn synthetic_legacy_parquet_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ch0", DataType::Int32, false),
+            Field::new("ch1", DataType::Int32, false),
+            Field::new("flags", DataType::UInt8, false),
+        ]));
+        let start_tick = u64::from(u32::MAX) + 42;
+        let step = 8_000;
+        let samples_per_rev = 40;
+        let n = 16 * samples_per_rev + 1;
+        let values: Int32Array = (0..n)
+            .map(|i| {
+                let theta = TAU * i as f64 / samples_per_rev as f64;
+                (4.0 * 1200.0 * (theta - 35_f64.to_radians()).cos()).round() as i32
+            })
+            .collect();
+        let flags: UInt8Array = (0..n)
+            .map(|i| {
+                if i % samples_per_rev < 2 {
+                    Sample::KEYPHASOR_LEVEL_FLAG
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(values),
+                Arc::new(Int32Array::from(vec![0; n as usize])),
+                Arc::new(flags),
+            ],
+        )
+        .unwrap();
+
+        for with_kp_metadata in [true, false] {
+            let mut metadata = vec![
+                KeyValue::new("sample_rate".into(), "2000".to_string()),
+                KeyValue::new("start_tick".into(), start_tick.to_string()),
+                KeyValue::new("pga".into(), "4".to_string()),
+            ];
+            if with_kp_metadata {
+                let ticks: Vec<_> = (0..n)
+                    .step_by(samples_per_rev as usize)
+                    .map(|i| start_tick + i * step)
+                    .collect();
+                metadata.push(KeyValue::new(
+                    "kp_ticks".into(),
+                    serde_json::to_string(&ticks).unwrap(),
+                ));
+            }
+            let props = WriterProperties::builder()
+                .set_key_value_metadata(Some(metadata))
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema.clone(), Some(props))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let result = analyze(&path, 1, 0.01, 10).unwrap();
+            assert_eq!(result.revs, 15);
+            assert!((result.rpm - 3000.0).abs() < 0.01, "rpm={}", result.rpm);
+            assert!((result.amp - 1200.0).abs() < 0.1, "amp={}", result.amp);
+            assert!(
+                (result.phase_deg - 35.0).abs() < 0.05,
+                "phase={}",
+                result.phase_deg
+            );
+            assert!(result.phase_std < 0.05, "phase std={}", result.phase_std);
+            assert!((result.t_start_s - 0.02).abs() < 1e-8);
+            assert!((result.t_end_s - 0.32).abs() < 1e-8);
         }
     }
 }

@@ -283,7 +283,7 @@ pub(crate) fn order_track(
         }
 
         results.push(OrderPoint {
-            t_mid: (tick_from - start_tick as f64) / systimer_hz,
+            t_mid: (tick_from.midpoint(tick_to) - start_tick as f64) / systimer_hz,
             rpm: w[0].rpm(systimer_hz),
             vv_ch0_1x,
             vv_ch1_1x,

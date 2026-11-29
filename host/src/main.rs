@@ -26,6 +26,7 @@ use vibro_protocol::{
     Command,
     Sample,
 };
+use vibro_receiver::recording_file::SYSTIMER_HZ;
 use vibro_types::SampleRateHz;
 
 use crate::analysis::{
@@ -69,8 +70,6 @@ const DATA_RATE_OPTIONS: &[SampleRateHz] = &[
     SampleRateHz(10),
     SampleRateHz(5),
 ];
-
-use crate::recording::SYSTIMER_HZ;
 
 // ---------------------------------------------------------------------------
 // Tacho data: RPM ступеньки из keyphasor-импульсов
@@ -537,14 +536,11 @@ impl eframe::App for VibroApp {
 
         // Обновить кеш средних 1x для текущей записи (по selection области).
         if let Some(idx) = self.view_recording {
-            if let Some(ref sel) = self.chart.selection {
-                if !order_points.is_empty() {
-                    if let Some(vv) = crate::analysis::mean_1x_in_range(&order_points, sel.t_from, sel.t_to) {
-                        self.rec_mean_1x.insert(idx, vv);
-                    }
-                }
+            if let Some(vv) = self.chart.selection.as_ref().and_then(|sel| {
+                crate::analysis::mean_1x_in_range(&order_points, sel.t_from, sel.t_to)
+            }) {
+                self.rec_mean_1x.insert(idx, vv);
             } else {
-                // Нет selection → убрать из кеша.
                 self.rec_mean_1x.remove(&idx);
             }
         }

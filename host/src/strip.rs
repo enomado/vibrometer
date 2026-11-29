@@ -19,6 +19,7 @@ use egui::{
     Stroke,
     Vec2,
 };
+use vibro_receiver::recording_file::Selection;
 
 use crate::format::format_compact_value;
 
@@ -123,17 +124,6 @@ impl Transform {
     fn to_world(&self, pos: Pos2) -> (f64, f64) {
         (self.x.to_world(pos.x), self.y.to_world(pos.y))
     }
-}
-
-// ---------------------------------------------------------------------------
-// Selection
-// ---------------------------------------------------------------------------
-
-/// Выделенный пользователем диапазон (секунды).
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Selection {
-    pub(crate) t_from: f64,
-    pub(crate) t_to:   f64,
 }
 
 // ---------------------------------------------------------------------------
