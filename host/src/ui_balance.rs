@@ -891,9 +891,10 @@ fn write_run_iq_intervals(
     let intervals = RunIqIntervals::from_measurement(run);
     writeln!(
         text,
-        "{label} · {}\n  {}\n  {intervals}",
+        "{label} · {}\n  {}\n  Обороты · {}\n  {intervals}",
         source.source_label(channel),
         run.capture_report(),
+        run.speed_report(),
     )
     .unwrap();
 }
@@ -1563,6 +1564,11 @@ mod tests {
             format!("  {}", measured.capture_report()),
             "{source}"
         );
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("  Обороты · {}", measured.speed_report()),
+            "{source}"
+        );
         assert_eq!(lines.next().unwrap(), format!("  {intervals}"), "{source}");
     }
 
@@ -1648,6 +1654,155 @@ mod tests {
                 .map(|(source, report)| (source.as_str(), report.as_str()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn run_speed_recordings<'a>(
+        dir: &Path,
+        runs: impl IntoIterator<Item = &'a RunRef>,
+    ) -> Arc<Mutex<Shared>> {
+        let mut shared = Shared::new();
+        for (i, run) in runs.into_iter().enumerate() {
+            let path = dir.join(&run.filename);
+            let mut rec = load_recording(&path, None);
+            let base = rec.samples[0].tick;
+            // Плавное замедление даёт ненулевой CV. Каждый пуск имеет свою среднюю скорость.
+            // Сэмплы и метки растягиваются вместе, поэтому сохраняется сигнал 1×.
+            let stretch = |tick| {
+                let dt = tick - base;
+                tick + dt * i as u64 / 1000 + dt * dt / 3_200_000_000
+            };
+            for sample in &mut rec.samples {
+                sample.tick = stretch(sample.tick);
+            }
+            for tick in &mut rec.kp_ticks {
+                *tick = stretch(*tick);
+            }
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        Arc::new(Mutex::new(shared))
+    }
+
+    fn assert_copied_run_speed<'a>(
+        ui: &mut Harness,
+        rows: impl IntoIterator<Item = (String, &'a RunRef, Channel)>,
+    ) {
+        let expected: Vec<_> = {
+            let shared = ui.app.shared.lock().unwrap();
+            rows.into_iter()
+                .map(|(role, run, channel)| {
+                    let rec = shared
+                        .recordings
+                        .iter()
+                        .find(|rec| rec.filename == run.filename)
+                        .unwrap();
+                    let (_, bounds, revolutions) = measure_recording_with_revolutions(
+                        rec,
+                        Some(&run.window),
+                        RunLimits::default(),
+                        channel,
+                    )
+                    .unwrap();
+                    assert!(run.window.t_from < bounds.t_from && bounds.t_to < run.window.t_to);
+                    let full_revolutions = rec.kp_ticks.windows(2).filter(|marks| {
+                        let time = |tick| (tick - rec.samples[0].tick) as f64 / SYSTIMER_HZ;
+                        run.window.t_from < time(marks[0]) && time(marks[1]) < run.window.t_to
+                    });
+                    assert_eq!(revolutions.len(), full_revolutions.count());
+                    let speed = steady_rig::speed_report_from_revolutions(
+                        revolutions.iter().map(|rev| rev.rpm.as_f64()),
+                    );
+                    assert!(!speed.ends_with("CV 0.00 %"));
+                    (format!("{role} · {}", run.source_label(channel)), speed)
+                })
+                .collect()
+        };
+        let panel = ui.frame(Vec::new());
+        let shown = text_shapes(&panel)
+            .map(|shape| shape.galley.text())
+            .filter(|line| line.starts_with("Готов · 1× "))
+            .collect::<Vec<_>>();
+        assert_eq!(shown.len(), expected.len(), "{shown:?}");
+        for (line, (source, speed)) in shown.into_iter().zip(&expected) {
+            assert!(line.ends_with(speed), "{source} · ожидалось {speed:?} в {line:?}");
+        }
+
+        ui.click("Рассчитать", 0);
+        if !text_shapes(&ui.frame(Vec::new())).any(|shape| shape.galley.text() == COPY_RESULT_LABEL) {
+            ui.scroll("Рассчитать", -200.0);
+        }
+        let copied = ui.copy_balance_result();
+        let lines: Vec<_> = copied.lines().collect();
+        let actual: Vec<_> = lines
+            .windows(3)
+            .filter_map(|block| {
+                block[2]
+                    .strip_prefix("  Обороты · ")
+                    .map(|speed| (block[0], speed))
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|(source, speed)| (source.as_str(), speed.as_str()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn copied_run_speed_one_plane_matches_panel() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = session_rig::write_fixture(dir);
+        let history = std::mem::take(&mut session.history);
+        session.setup.control = Some(history.entries.into_iter().next().unwrap().runs);
+        let shared = run_speed_recordings(dir, session.setup.runs());
+        let calibration = session
+            .setup
+            .calibrate(None, |run| run.measure_parquet(dir, session.setup.channel))
+            .unwrap();
+        session.influence = calibration.balance.influence.components();
+        session_rig::write_session(dir, &session);
+        let mut ui = Harness::new(dir, shared);
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        assert!(matches!(&ui.app.balance.status, Some(Ok(_))), "{:?}", ui.app.balance.status);
+        let roles = ["Начальный пуск", "Пробный пуск", "Контрольный пуск"];
+        let rows = roles
+            .into_iter()
+            .zip(session.setup.runs())
+            .map(|(role, run)| (role.into(), run, session.setup.channel));
+        assert_copied_run_speed(&mut ui, rows);
+    }
+
+    #[test]
+    fn copied_run_speed_with_moved_sensor_matches_both_supports() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let acquisition = Acquisition::MoveSensor(Channel::Ch0);
+        let mut session = two_plane_rig::session_fixture(dir, acquisition);
+        let history = std::mem::take(&mut session.history);
+        session.setup.control = Some(history.entries.into_iter().next().unwrap().runs);
+        let shared = run_speed_recordings(dir, session.setup.references());
+        let calibration = session.setup.calibrate(None, |run| run.recording_parquet(dir)).unwrap();
+        session.influence = calibration.balance.influence.components();
+        fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+        let mut ui = Harness::new(dir, shared);
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_legacy(LEGACY_TWO_PLANES);
+        let status = &ui.app.balance.two_planes.status;
+        assert!(matches!(status, Some(Ok(_))), "{status:?}");
+        let roles = ["Начальный", "Пробный 1", "Пробный 2", "Контрольный пуск"];
+        let runs = session.setup.calibration.iter().chain(&session.setup.control);
+        let rows = roles.into_iter().zip(runs).flat_map(|(role, refs)| {
+            refs.sources(acquisition)
+                .into_iter()
+                .enumerate()
+                .map(move |(i, (run, channel))| (format!("{role} · опора {}", i + 1), run, channel))
+        });
+        assert_copied_run_speed(&mut ui, rows);
     }
 
     fn assert_copied_comparisons<'a>(

@@ -180,6 +180,11 @@ impl<'a> CaptureSummary<'a> {
             .iter()
             .map(|range| range.ticks.end() - range.ticks.start())
             .sum();
+        let recording_duration_ticks = self
+            .samples
+            .first()
+            .zip(self.samples.last())
+            .map_or(0, |(first, last)| last.tick.saturating_sub(first.tick));
         let inside = ranges.iter().map(|range| range.sample_count).sum();
         let rows = ranges
             .into_iter()
@@ -196,6 +201,7 @@ impl<'a> CaptureSummary<'a> {
         Ok(VerifiedRanges {
             rows,
             duration_ticks,
+            recording_duration_ticks,
             inside,
             outside: self.samples.len() - inside,
         })
@@ -219,16 +225,23 @@ impl EpochKeyphasorCounts {
 }
 
 pub struct VerifiedRanges {
-    pub rows:       Vec<VerifiedRangeRow>,
+    pub rows: Vec<VerifiedRangeRow>,
     duration_ticks: u64,
-    inside:         usize,
-    outside:        usize,
+    recording_duration_ticks: u64,
+    inside: usize,
+    outside: usize,
 }
 
 impl VerifiedRanges {
     pub fn duration_label(&self) -> String {
+        let fraction = if self.recording_duration_ticks == 0 {
+            "доля времени записи неопределённа".into()
+        } else {
+            let percent = 100.0 * self.duration_ticks as f64 / self.recording_duration_ticks as f64;
+            format!("{percent:.2} % времени записи")
+        };
         format!(
-            "{VERIFIED_DURATION} · {:.6} с",
+            "{VERIFIED_DURATION} · {:.6} с · {fraction}",
             self.duration_ticks as f64 / SYSTIMER_HZ
         )
     }

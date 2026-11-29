@@ -274,6 +274,18 @@ fn read_capture_summary(dir: &Path) -> String {
 }
 
 #[test]
+fn verified_capture_fraction_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    for (rec, expected) in capture_rig::verified_capture_fraction_cases() {
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        let expected = format!("Длительность подтверждённых участков · {expected}");
+        assert!(out.lines().any(|line| line.trim() == expected), "{out}");
+    }
+}
+
+#[test]
 fn capture_epoch_interval_stats_uses_measured_steps_within_each_epoch() {
     let dir = tempfile::tempdir().unwrap();
     write_parquet(
@@ -434,7 +446,7 @@ fn verified_ranges_splits_at_the_frame_gap_and_epoch_and_measures_actual_rate() 
     assert_eq!(
         rows,
         [
-            "Длительность подтверждённых участков · 0.004998 с".to_string(),
+            "Длительность подтверждённых участков · 0.004998 с · 41.66 % времени записи".to_string(),
             "Сэмплы в подтверждённых участках · 11 · вне участков · 2".to_string(),
             "Непрерывные подтверждённые участки · 4".to_string(),
             format!(

@@ -51,6 +51,7 @@ use capture_rig::{
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_saturation_counts,
     recording_with_gain_change,
+    verified_capture_fraction_cases,
     window_between,
 };
 
@@ -579,7 +580,10 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         &[SUMMARY_TITLE, VERIFIED_RANGES_TITLE, &middle_label],
     );
     assert_shown(&output, "Целостность всей записи · неполное покрытие журнала");
-    assert_shown(&output, "Длительность подтверждённых участков · 0.476500 с");
+    assert_shown(
+        &output,
+        "Длительность подтверждённых участков · 0.476500 с · 99.27 % времени записи",
+    );
     assert_shown(
         &output,
         "Сэмплы в подтверждённых участках · 717 · вне участков · 2",
@@ -1031,6 +1035,17 @@ fn capture_epoch_keyphasor_counts_panel() {
     let (_, output) = render(parquet_round_trip(&legacy_recording(&rec)), false, &[]);
     assert_shown(&output, "Число меток оборота по эпохам и между ними неизвестно");
     assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with("Эпоха ")));
+}
+
+#[test]
+fn verified_capture_fraction_panel() {
+    for (rec, expected) in verified_capture_fraction_cases() {
+        let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+        assert_shown(
+            &output,
+            &format!("Длительность подтверждённых участков · {expected}"),
+        );
+    }
 }
 
 #[test]

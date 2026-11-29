@@ -106,6 +106,30 @@ pub(super) fn recording_with_capture_pauses() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Общие сценарии сводки для панели и CLI.
+pub(super) fn verified_capture_fraction_cases() -> [(Recording, &'static str); 3] {
+    let continuous = |count| {
+        let mut rec = recording_with_gain_change();
+        rec.samples.truncate(count);
+        rec.kp_ticks.clear();
+        let last = rec.samples.last().unwrap().tick;
+        let capture = rec.capture.as_mut().unwrap();
+        capture.periods.truncate(1);
+        capture.periods[0].ticks = BASE..=last;
+        capture.journal_coverage = Some(BASE..last + 1);
+        rec
+    };
+    [
+        (continuous(9), "0.004000 с · 100.00 % времени записи"),
+        // Между краями записи 0,480 с. Подтверждено 0,2375 с до паузы и 0,239 с после.
+        (
+            recording_with_capture_pauses(),
+            "0.476500 с · 99.27 % времени записи",
+        ),
+        (continuous(1), "0.000000 с · доля времени записи неопределённа"),
+    ]
+}
+
 #[allow(dead_code)] // Сценарий используется в тестах панели и CLI.
 pub(super) fn recording_with_epoch_keyphasor_counts() -> Recording {
     let mut rec = recording_with_capture_pauses();
