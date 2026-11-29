@@ -74,6 +74,12 @@ pub(super) fn recording_with_matching_plateaus() -> Recording {
         if sample.tick >= third && ((sample.tick - third) / FAST_REV) % 2 == 0 {
             sample.ch0.0 *= 2;
         }
+        // Обе границы короткого окна входят в счётчик насыщения только ch1.
+        sample.ch1 = match sample.tick {
+            tick if tick == third + FAST_REV => AdcCount(8_388_607),
+            tick if tick == third + 7 * FAST_REV => AdcCount(-8_388_608),
+            _ => sample.ch0,
+        };
     }
     rec.filename = "three-plateaus.parquet".into();
     rec

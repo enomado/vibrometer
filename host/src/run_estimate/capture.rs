@@ -1,6 +1,8 @@
 use std::fmt;
-use std::ops::Range;
-use std::time::Duration;
+use std::ops::{
+    Range,
+    RangeInclusive,
+};
 
 use vibro_protocol::{
     CaptureEvent,
@@ -412,16 +414,15 @@ pub(super) fn verified_segments<'a>(
     Ok(segments)
 }
 
-/// Сумма интервалов между первым и последним сэмплами каждого подтверждённого участка.
-pub fn verified_capture_duration(
+/// Тики первого и последнего сэмплов каждого участка поиска стационарных окон.
+pub fn verified_capture_ranges(
     samples: &[Sample],
     capture: &RecordingCapture,
-) -> Result<Duration, CaptureIssue> {
-    let duration_ticks: u64 = verified_segments(samples, capture)?
-        .iter()
-        .map(|segment| segment.samples.last().unwrap().tick - segment.samples[0].tick)
-        .sum();
-    Ok(Duration::from_secs_f64(duration_ticks as f64 / SYSTIMER_HZ))
+) -> Result<Vec<RangeInclusive<u64>>, CaptureIssue> {
+    Ok(verified_segments(samples, capture)?
+        .into_iter()
+        .map(|segment| segment.samples[0].tick..=segment.samples.last().unwrap().tick)
+        .collect())
 }
 
 /// Непрерывные диапазоны полученных периодов без пересечений.

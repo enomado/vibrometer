@@ -702,6 +702,7 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
     initial.selection = Some(fast);
     for sample in &mut initial.samples {
         sample.ch0.0 /= 2;
+        sample.ch1 = sample.ch0;
     }
     write_parquet(&dir.join("010.parquet"), &initial);
     let mut trial = steady_rig::recording_with_matching_plateaus();
@@ -740,6 +741,36 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
         .filter(|line| !windows.contains(line) && !measures.contains(line))
         .collect::<Vec<_>>();
     assert_eq!(without_list, plain.lines().collect::<Vec<_>>());
+    assert!(!stdout.contains("Насыщение ADS1256"), "{stdout}");
+
+    let stdout = assert_success(one_plane_cli(
+        dir,
+        "11",
+        &["--match-rpm", "--list-windows", "--channel", "ch1"],
+    ));
+    let windows = stdout
+        .lines()
+        .filter(|line| line.contains(" · подходящее окно "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        windows,
+        [
+            "011 · подходящее окно 0.020–0.220 с · использовано",
+            "011 · подходящее окно 0.560–0.680 с",
+        ],
+        "{stdout}"
+    );
+    let (before_short, from_short) = stdout.split_once(windows[1]).unwrap();
+    assert!(!before_short.contains("Насыщение ADS1256"), "{stdout}");
+    let mut lines = from_short.lines().skip(1);
+    let measurement = lines.next().unwrap();
+    assert!(measurement.starts_with("  ch1 · 1× "), "{stdout}");
+    assert!(
+        measurement.ends_with(" · Насыщение ADS1256 · число предельных отсчётов 2"),
+        "{stdout}"
+    );
+    assert!(lines.all(|line| !line.contains("Насыщение ADS1256")), "{stdout}");
+    assert!(stdout.contains("011 · окно 0.02–0.22 с"), "{stdout}");
 
     trial.selection = Some(slow);
     write_parquet(&trial_path, &trial);

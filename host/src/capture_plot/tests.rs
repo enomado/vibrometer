@@ -50,6 +50,7 @@ const RPM_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 200, 50);
 const PLL_COLOR: egui::Color32 = egui::Color32::from_rgb(50, 255, 150);
 const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(244, 178, 94);
 const SUMMARY_TITLE: &str = "Целостность всей записи";
+const VERIFIED_RANGES_TITLE: &str = "Непрерывные подтверждённые участки";
 const TIMELINE_TITLE: &str = "Хронология журнала захвата";
 
 fn render(rec: Recording, use_spline: bool, sections: &[&str]) -> (VibroApp, egui::FullOutput) {
@@ -387,6 +388,7 @@ fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
         &output,
         "Целостность всей записи · покрытие журнала неизвестно · число потерь неизвестно · Длительность подтверждённых участков неизвестна",
     );
+    assert!(!text_shapes(&output).any(|shape| shape.galley.text().starts_with(VERIFIED_RANGES_TITLE)));
     let view = app.view_data().unwrap();
     let plot = CapturePlot::new(&view, true);
     assert!(plot.marks.is_empty());
@@ -523,9 +525,12 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         armed(BOUNDARY - 1000, 3, 1000, 8),
     ];
 
-    let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+    let (_, output) = render(
+        parquet_round_trip(&rec),
+        false,
+        &[SUMMARY_TITLE, VERIFIED_RANGES_TITLE],
+    );
     assert_shown(&output, "Целостность всей записи · неполное покрытие журнала");
-    // Участки: 0,0005–0,0195 с, 0,021–0,2395 с и 0,240–0,479 с.
     assert_shown(&output, "Длительность подтверждённых участков · 0.476500 с");
     assert_shown(&output, &format!("[{}, {})", BASE + 1, END - 1));
     let epochs: Vec<_> = text_shapes(&output)
@@ -550,6 +555,15 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
             ),
         ]
     );
+
+    assert_shown(&output, "Непрерывные подтверждённые участки · 3");
+    for (bounds, first, last) in [
+        ("0.000500–0.019500", BASE + 8000, first_missing - 8000),
+        ("0.021000–0.239500", first_missing + 16000, BOUNDARY - 8000),
+        ("0.240000–0.479000", BOUNDARY, END - 16000),
+    ] {
+        assert_shown(&output, &format!("{bounds} с · тики сэмплов {first}–{last}"));
+    }
 }
 
 #[test]

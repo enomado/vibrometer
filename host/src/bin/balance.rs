@@ -257,7 +257,11 @@ fn print_matched_windows(num: u32, windows: &[SteadyWindow], used: &SteadyWindow
                 Channel::Ch1 => "ch1",
             };
             let run = window.measurement(channel);
-            println!("  {label} · {run} · разброс IQ {:.2} LSB при PGA 1", run.iq_std);
+            print!("  {label} · {run} · разброс IQ {:.2} LSB при PGA 1", run.iq_std);
+            if let Some(warning) = run.saturation_warning() {
+                print!(" · {warning}");
+            }
+            println!();
         }
     }
 }

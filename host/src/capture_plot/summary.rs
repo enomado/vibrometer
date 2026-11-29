@@ -21,13 +21,14 @@ use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
     journal_cuts,
     journal_spans,
-    verified_capture_duration,
+    verified_capture_ranges,
 };
 use vibro_types::SampleRateHz;
 
 use super::{
     cut_intersects_recording,
     journal_bounds,
+    seconds,
 };
 use crate::ViewData;
 
@@ -242,6 +243,28 @@ fn show_frame_gaps(ui: &mut egui::Ui, gaps: Option<&[ReceivedFrameGap]>) {
         });
 }
 
+fn show_verified_ranges(ui: &mut egui::Ui, ranges: &[RangeInclusive<u64>], start_tick: u64) {
+    egui::CollapsingHeader::new(format!("Непрерывные подтверждённые участки · {}", ranges.len()))
+        .id_salt("verified_capture_ranges")
+        .show(ui, |ui| {
+            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::both()
+                .id_salt("verified_capture_range_rows")
+                .max_height(180.0)
+                .show_rows(ui, row_height, ranges.len(), |ui, rows| {
+                    for range in &ranges[rows] {
+                        let (first, last) = (*range.start(), *range.end());
+                        let label = format!(
+                            "{:.6}–{:.6} с · тики сэмплов {first}–{last}",
+                            seconds(first, start_tick),
+                            seconds(last, start_tick),
+                        );
+                        ui.add(egui::Label::new(label).wrap_mode(egui::TextWrapMode::Extend));
+                    }
+                });
+        });
+}
+
 pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
     const TITLE: &str = "Целостность всей записи";
     const DURATION: &str = "Длительность подтверждённых участков";
@@ -266,15 +289,21 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData) {
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
-            match verified_capture_duration(&view.samples, capture) {
-                Ok(duration) => ui.label(format!("{DURATION} · {:.6} с", duration.as_secs_f64())),
+            match verified_capture_ranges(&view.samples, capture) {
+                Ok(ranges) => {
+                    let duration_ticks = ranges.iter().map(|range| range.end() - range.start()).sum();
+                    ui.label(format!("{DURATION} · {:.6} с", seconds(duration_ticks, 0)));
+                    if !ranges.is_empty() {
+                        show_verified_ranges(ui, &ranges, ticks.start);
+                    }
+                }
                 Err(issue) => {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
                         format!("{DURATION} неизвестна · {issue}"),
-                    )
+                    );
                 }
-            };
+            }
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                 if !confirmed.is_empty() {
                     ui.label("Подтверждённые тики журнала (верхняя граница исключена)");

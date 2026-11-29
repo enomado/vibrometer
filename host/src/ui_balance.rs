@@ -872,6 +872,9 @@ impl RpmMatches {
                     run.iq_std
                 )
                 .unwrap();
+                if let Some(warning) = run.saturation_warning() {
+                    write!(label, " · {warning}").unwrap();
+                }
             }
             if ui
                 .selectable_label(selected == Some(&window.bounds), label)
@@ -1905,6 +1908,7 @@ mod tests {
 
     #[test]
     fn balance_panel_assigns_shorter_matching_plateau() {
+        const WARNING: &str = "Насыщение ADS1256 · число предельных отсчётов 2";
         let dir = tempfile::tempdir().unwrap();
         let initial = super::steady_rig::recording_with_two_plateaus();
         let trial = super::steady_rig::recording_with_matching_plateaus();
@@ -1928,6 +1932,14 @@ mod tests {
                 bounds.t_from, bounds.t_to, run.iq_std
             )
         });
+        let [long_ch1_label, short_ch1_label] = [&long, &short].map(|bounds| {
+            let run = measure_run(&shared.recordings[1], bounds, Channel::Ch1).unwrap();
+            format!(
+                "{:.3}–{:.3} с\nch1 · {run} · разброс IQ {:.2} LSB",
+                bounds.t_from, bounds.t_to, run.iq_std
+            )
+        });
+        let short_ch1_label = format!("{short_ch1_label} · {WARNING}");
         assert_eq!(long_run.revolutions, 10);
         assert_eq!(short_run.revolutions, 6);
         assert!((short_run.rpm.as_f64() - 3000.0).abs() < 0.01);
@@ -1948,12 +1960,34 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(visible.contains(&long_label.as_str()), "{visible:?}");
         assert!(visible.contains(&short_label.as_str()), "{visible:?}");
+        assert!(visible.iter().all(|label| !label.contains("Насыщение ADS1256")));
         let off_speed_label = format!("{:.3}–{:.3} с", off_speed.t_from, off_speed.t_to);
         assert!(
             !visible.iter().any(|label| label.starts_with(&off_speed_label)),
             "{visible:?}"
         );
 
+        let warnings = |output: &egui::FullOutput| {
+            text_shapes(output)
+                .map(|shape| &shape.galley.job.text)
+                .filter(|text| text.contains("Насыщение ADS1256"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        ui.click("ch1", 0);
+        assert_eq!(ui.app.balance.with_trial.assigned.as_ref().unwrap().window, long);
+        assert_eq!(warnings(&ui.frame(Vec::new())), [short_ch1_label.clone()]);
+        ui.click(&short_ch1_label, 0);
+        assert_eq!(ui.app.balance.with_trial.assigned.as_ref().unwrap().window, short);
+        let output = ui.frame(Vec::new());
+        assert!(
+            warnings(&output).contains(&format!("Пробный · {filename} · 0.560–0.680 с · ch1 · {WARNING}"))
+        );
+        ui.click(&long_ch1_label, 0);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&long));
+        assert_eq!(warnings(&ui.frame(Vec::new())), [short_ch1_label]);
+
+        ui.click("ch0", 0);
         ui.click(&short_label, 0);
         ui.frame(Vec::new());
         let slot = &ui.app.balance.with_trial;
