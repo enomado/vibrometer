@@ -520,6 +520,37 @@ mod tests {
     }
 
     #[test]
+    fn rejected_window_speed_report_in_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_selected_acceleration();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path).unwrap();
+        let (_, _, revolutions) = measure_recording_with_revolutions(
+            &rec,
+            rec.selection.as_ref(),
+            RunLimits::new(0.5, 5).unwrap(),
+            Channel::Ch0,
+        )
+        .unwrap();
+        let speed = steady_rig::speed_report_from_revolutions(revolutions.iter().map(|rev| rev.rpm.as_f64()));
+        let expected = format!("ОШИБКА: нестационарное окно · {speed} при пределе 1.00 %");
+
+        for flags in [&[][..], &["--list-revolutions"][..]] {
+            let cli = Cli::try_parse_from(
+                ["analyze-phase", "1", "--dir", dir.path().to_str().unwrap()]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let mut output = Vec::new();
+            assert_eq!(run(cli, &mut output).unwrap(), ExitCode::FAILURE);
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.lines().any(|line| line.ends_with(&expected)), "{output}");
+        }
+    }
+
+    #[test]
     fn lists_both_verified_windows_and_marks_the_automatic_choice() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("001.parquet");

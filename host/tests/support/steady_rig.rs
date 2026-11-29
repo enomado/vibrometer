@@ -115,6 +115,17 @@ pub(super) fn recording_with_rpm_range() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий скоростного допуска панели балансировки.
+pub(super) fn recording_with_speed_excursion() -> Recording {
+    // 3000 об/мин и короткий спад до ≈2927 об/мин. Средняя скорость
+    // и CV всего окна остаются в пределах 1 %.
+    continuous_plateaus(&[
+        (55, FAST_REV, 1200.0, 0.6),
+        (8, 328_000, 1200.0, 0.6),
+        (55, FAST_REV, 1200.0, 0.6),
+    ])
+}
+
 #[allow(dead_code)] // Сценарий для теста общего оценщика.
 pub(super) fn recording_with_repeated_fast_plateaus() -> Recording {
     continuous_plateaus(&[
@@ -134,6 +145,31 @@ pub(super) fn recording_with_acceleration() -> Recording {
         (1, 384_000, 1200.0, 0.6),
         (150, FAST_REV, 1200.0, 0.6),
     ])
+}
+
+#[allow(dead_code)] // Сценарий отказа по CV на графике, в панели и CLI.
+pub(super) fn recording_with_selected_acceleration() -> Recording {
+    let mut rec = recording_with_acceleration();
+    rec.filename = "001.parquet".into();
+    // Оба края лежат внутри оборотов. Между ними есть участки до и после разгона.
+    rec.selection = Some(Selection {
+        t_from: (rec.kp_ticks[80] - BASE + 8000) as f64 / SYSTIMER_HZ,
+        t_to:   (rec.kp_ticks[104] - BASE + 8000) as f64 / SYSTIMER_HZ,
+    });
+    rec
+}
+
+#[allow(dead_code)] // Численный оракул для сообщений приёмника и CLI.
+pub(super) fn speed_report_from_revolutions(rpm: impl Iterator<Item = f64> + Clone) -> String {
+    let min = rpm.clone().min_by(f64::total_cmp).unwrap();
+    let max = rpm.clone().max_by(f64::total_cmp).unwrap();
+    let count = rpm.clone().count();
+    let mean = rpm.clone().sum::<f64>() / count as f64;
+    let cv = (rpm.map(|rpm| (rpm - mean).powi(2)).sum::<f64>() / count as f64).sqrt() / mean;
+    format!(
+        "{mean:.1} ({min:.1}–{max:.1}) об/мин · {count} обор. · CV {:.2} %",
+        100.0 * cv
+    )
 }
 
 #[allow(dead_code)] // Сценарий диагностики CLI и графика.

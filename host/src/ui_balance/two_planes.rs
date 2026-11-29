@@ -96,9 +96,9 @@ impl RunSlots {
         role: &str,
         acquisition: Acquisition,
         rows: &mut RunRows<'_>,
-        initial: Option<&RunSlot>,
+        initial: Option<&Self>,
     ) -> bool {
-        let initial_rpm = initial.and_then(RunSlot::rpm);
+        let initial_rpm = initial.and_then(|slots| slots.first.rpm());
         match acquisition {
             Acquisition::Together => run_row(ui, role, &mut self.first, RunChannels::Pair, rows, initial_rpm),
             Acquisition::MoveSensor(channel) => {
@@ -111,8 +111,9 @@ impl RunSlots {
                     rows,
                     initial_rpm,
                 );
-                // В начальном пуске опора 1 задаёт эталон и для опоры 2.
-                let reference_rpm = initial.unwrap_or(&self.first).rpm();
+                // Сопоставляем пробные и контрольные окна с начальным окном той же опоры.
+                // В самом начальном пуске сверяем скорость двух записей между собой.
+                let reference_rpm = initial.map_or(&self.first, |slots| &slots.second).rpm();
                 let second = run_row(
                     ui,
                     &format!("{role} · опора 2"),
@@ -365,7 +366,7 @@ impl Panel {
         let [initial, trials @ ..] = &mut self.calibration;
         let [initial_role, trial_roles @ ..] = CALIBRATION_LABELS;
         calibration_changed |= initial.ui(ui, initial_role, self.acquisition, &mut rows, None);
-        let reference = Some(&initial.first);
+        let reference = Some(&*initial);
         let initial_measurements = initial.measurements(self.acquisition);
         for (role, slot) in trial_roles.into_iter().zip(trials) {
             calibration_changed |= slot.ui(ui, role, self.acquisition, &mut rows, reference);
@@ -447,7 +448,6 @@ impl Panel {
         if let Some(report) = &self.report {
             let acquisition = report.setup.acquisition;
             report.show(ui, &self.history, &mut self.preview);
-            let initial_rpm = Some(report.measurements.initial[0].rpm);
             self.history.show(
                 ui,
                 |ui, runs, control| {
@@ -477,7 +477,7 @@ impl Panel {
                         let label = format!("Опора {}", support + 1);
                         show_saturation_warning(ui, &label, source, channel, run);
                         show_iq_warning(ui, &label, run);
-                        show_rpm_warning(ui, &label, initial_rpm, run.rpm);
+                        show_rpm_warning(ui, &label, Some(report.measurements.initial[support].rpm), run);
                     }
                 },
                 |ui, control| control.show_trim(ui),

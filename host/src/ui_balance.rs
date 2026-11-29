@@ -257,7 +257,7 @@ impl RunSlot {
                 };
                 show_saturation_warning(ui, role, assigned, channel, run);
                 show_iq_warning(ui, role, run);
-                show_rpm_warning(ui, role, reference_rpm, run.rpm);
+                show_rpm_warning(ui, role, reference_rpm, run);
             }
             Ok(RunVectors::Pair([first, second])) => {
                 let first_label = "Опора 1 · ch0";
@@ -272,7 +272,7 @@ impl RunSlot {
                 show_saturation_warning(ui, "Опора 2", assigned, Channel::Ch1, second);
                 show_iq_warning(ui, second_label, second);
                 // Оба канала одной записи используют один набор оборотов PLL.
-                show_rpm_warning(ui, &format!("{role} · опоры 1 и 2"), reference_rpm, first.rpm);
+                show_rpm_warning(ui, &format!("{role} · опоры 1 и 2"), reference_rpm, first);
             }
             Err(error) => {
                 let message = egui::RichText::new(format!("Пуск отклонён · {error:#}"))
@@ -679,7 +679,7 @@ impl BalancePanel {
                     control.show_residual(ui, &report.initial);
                     show_saturation_warning(ui, "Контрольный пуск", run, channel, &control.run);
                     show_iq_warning(ui, "Контрольный пуск", &control.run);
-                    show_rpm_warning(ui, "Контрольный пуск", Some(report.initial.rpm), control.run.rpm);
+                    show_rpm_warning(ui, "Контрольный пуск", Some(report.initial.rpm), &control.run);
                 },
                 |ui, control| control.show_trim(ui),
             );
@@ -944,20 +944,31 @@ fn trial_response_text(role: &str, response: &TrialResponse) -> String {
     )
 }
 
-fn show_rpm_warning(ui: &mut egui::Ui, role: &str, reference: Option<Rpm>, rpm: Rpm) {
+fn show_rpm_warning(ui: &mut egui::Ui, role: &str, reference: Option<Rpm>, run: &RunMeasurement) {
     let Some(reference) = reference else { return };
-    let change = relative_rpm_change(reference, rpm);
-    if change.abs() > MAX_BALANCE_RPM_CHANGE {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            format!(
-                "{role} · обороты отличаются от начальных на {:+.1} % ({:.1} и {:.1} об/мин)",
-                change * 100.0,
-                rpm.as_f64(),
-                reference.as_f64()
-            ),
-        );
-    }
+    let change = relative_rpm_change(reference, run.rpm);
+    let warning = if change.abs() > MAX_BALANCE_RPM_CHANGE {
+        format!(
+            "{role} · обороты отличаются от начальных на {:+.1} % ({:.1} и {:.1} об/мин)",
+            change * 100.0,
+            run.rpm.as_f64(),
+            reference.as_f64()
+        )
+    } else if [run.rpm_min, run.rpm_max]
+        .into_iter()
+        .any(|rpm| relative_rpm_change(reference, rpm).abs() > MAX_BALANCE_RPM_CHANGE)
+    {
+        format!(
+            "{role} · часть оборотов вне допуска ±{:.1} % от {:.1} об/мин · диапазон {:.1}–{:.1} об/мин",
+            MAX_BALANCE_RPM_CHANGE * 100.0,
+            reference.as_f64(),
+            run.rpm_min.as_f64(),
+            run.rpm_max.as_f64()
+        )
+    } else {
+        return;
+    };
+    ui.colored_label(ui.visuals().warn_fg_color, warning);
 }
 
 impl Report {
@@ -2096,6 +2107,40 @@ mod tests {
     }
 
     #[test]
+    fn rejected_window_speed_report_on_chart_and_balance_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_selected_acceleration();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let window = rec.selection.clone().unwrap();
+        let (_, bounds, revolutions) = measure_recording_with_revolutions(
+            &rec,
+            Some(&window),
+            RunLimits::new(0.5, 5).unwrap(),
+            Channel::Ch0,
+        )
+        .unwrap();
+        assert!(bounds.t_from > window.t_from && bounds.t_to < window.t_to);
+        let speed = steady_rig::speed_report_from_revolutions(revolutions.iter().map(|rev| rev.rpm.as_f64()));
+        let expected = format!("нестационарное окно · {speed} при пределе 1.00 %");
+
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(window));
+        let chart = ui.frame(Vec::new());
+        let chart_label = format!("Оценка 1× · {expected}");
+        assert!(text_shapes(&chart).any(|shape| shape.galley.text() == chart_label));
+
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        let panel = ui.frame(Vec::new());
+        let panel_label = format!("Пуск отклонён · запись 001.parquet: {expected}");
+        assert!(text_shapes(&panel).any(|shape| shape.galley.text() == panel_label));
+    }
+
+    #[test]
     fn chart_jumps_to_run_revolution_without_changing_the_estimate() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = recording_with_saturated_plateau();
@@ -2857,9 +2902,9 @@ mod tests {
     #[test]
     fn balance_warns_about_rpm_mismatch_before_entering_trial_mass() {
         let dir = tempfile::tempdir().unwrap();
-        let names = ["010.parquet", "011.parquet", "012.parquet"];
+        let names = ["010.parquet", "011.parquet", "012.parquet", "013.parquet"];
         let mut shared = Shared::new();
-        for (name, sample_rate) in names.into_iter().zip([2000, 2040, 2000]) {
+        for (name, sample_rate) in names.into_iter().zip([2000, 2040, 2000, 2000]) {
             let mut rec = super::rig::recording(1, name, 5, |psi| {
                 [1200.0 * (psi - 0.6).cos(), 600.0 * (psi - 0.9).cos()]
             });
@@ -2907,7 +2952,7 @@ mod tests {
 
         ui.click("Две плоскости", 0);
         ui.click("Перестановка датчика", 0);
-        for (recording, slot) in [(0, 0), (2, 2), (1, 3)] {
+        for (recording, slot) in [(0, 0), (3, 1), (2, 2), (1, 3)] {
             ui.view_run(recording, None);
             ui.click("Назначить", slot);
         }
@@ -2926,6 +2971,89 @@ mod tests {
             warnings,
             ["Пробный 1 · опора 2 · обороты отличаются от начальных на +2.0 % (3060.0 и 3000.0 об/мин)"]
         );
+    }
+
+    #[test]
+    fn run_speed_range_warning_before_entering_trial_mass() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::new();
+        let mut runs = Vec::new();
+        let mut steady = steady_rig::recording_with_continuous_plateaus();
+        let [window, _] = steady_rig::plateau_windows();
+        steady.selection = Some(window);
+        for (i, mut rec) in [
+            steady.clone(),
+            steady_rig::recording_with_rpm_range(),
+            steady,
+            steady_rig::recording_with_speed_excursion(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rec.filename = format!("{i:03}.parquet");
+            if rec.selection.is_none() {
+                rec.selection = Some(whole_recording(&rec));
+            }
+            let path = dir.path().join(&rec.filename);
+            write_parquet(&path, &rec);
+            let rec = load_recording(&path, None);
+            let ([run], _) =
+                measure_recording(&rec, rec.selection.as_ref(), RunLimits::default(), [Channel::Ch0])
+                    .unwrap();
+            runs.push(run);
+            shared.recordings.push(rec);
+        }
+        let [initial, second_initial, clean, excursion] = <[_; 4]>::try_from(runs).unwrap();
+        assert_ne!(initial.rpm, second_initial.rpm);
+        for reference in [initial.rpm, second_initial.rpm] {
+            assert!(relative_rpm_change(reference, excursion.rpm).abs() < MAX_BALANCE_RPM_CHANGE);
+            assert!(relative_rpm_change(reference, excursion.rpm_min) < -MAX_BALANCE_RPM_CHANGE);
+        }
+        assert!(relative_rpm_change(initial.rpm, clean.rpm_min).abs() < MAX_BALANCE_RPM_CHANGE);
+        assert!(relative_rpm_change(initial.rpm, clean.rpm_max).abs() < MAX_BALANCE_RPM_CHANGE);
+
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        let assign = |ui: &mut Harness, recording: usize, slot| {
+            let window = ui.app.shared.lock().unwrap().recordings[recording]
+                .selection
+                .clone();
+            ui.view_run(recording, window);
+            ui.click("Назначить", slot);
+        };
+        let assert_warnings = |ui: &mut Harness, roles: &[&str], reference: Rpm| {
+            let output = ui.frame(Vec::new());
+            let warnings = text_shapes(&output)
+                .map(|shape| shape.galley.text())
+                .filter(|text| text.contains("часть оборотов вне допуска"))
+                .collect::<Vec<_>>();
+            let expected = roles
+                .iter()
+                .map(|role| {
+                    format!(
+                        "{role} · часть оборотов вне допуска ±1.0 % от {:.1} об/мин · диапазон {:.1}–{:.1} об/мин",
+                        reference.as_f64(), excursion.rpm_min.as_f64(), excursion.rpm_max.as_f64(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(warnings, expected);
+            assert!(
+                text_shapes(&output).all(|shape| !shape.galley.text().starts_with("Корректирующий груз"))
+            );
+        };
+        assign(&mut ui, 0, 0);
+        assign(&mut ui, 3, 1);
+        assert_warnings(&mut ui, &["Пробный"], initial.rpm);
+        assign(&mut ui, 2, 1);
+        assign(&mut ui, 3, 2);
+        assert_warnings(&mut ui, &["Контрольный"], initial.rpm);
+
+        ui.click("Две плоскости", 0);
+        ui.click("Перестановка датчика", 0);
+        for (recording, slot) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+            assign(&mut ui, recording, slot);
+        }
+        assert_warnings(&mut ui, &["Пробный 1 · опора 2"], second_initial.rpm);
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub enum RunError {
     },
     DiscontinuousWindow,
     UnsteadySpeed {
-        cv:    f64,
+        speed: RunSpeed,
         limit: f64,
     },
     NoSteadyWindow {
@@ -122,11 +122,10 @@ impl std::fmt::Display for RunError {
                 write!(f, "в окне {found} полных оборотов, нужно {required}")
             }
             Self::DiscontinuousWindow => write!(f, "в окне пропущены обороты"),
-            Self::UnsteadySpeed { cv, limit } => {
+            Self::UnsteadySpeed { speed, limit } => {
                 write!(
                     f,
-                    "нестационарное окно: CV оборотов {:.2} % при пределе {:.2} %",
-                    100.0 * cv,
+                    "нестационарное окно · {speed} при пределе {:.2} %",
                     100.0 * limit
                 )
             }
@@ -171,6 +170,30 @@ impl std::fmt::Display for RunError {
 }
 
 impl std::error::Error for RunError {
+}
+
+/// Скорость по полным оборотам окна, включая окна, отклонённые по CV.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunSpeed {
+    pub rpm:         Rpm,
+    pub rpm_min:     Rpm,
+    pub rpm_max:     Rpm,
+    pub revolutions: usize,
+    pub rpm_cv:      f64,
+}
+
+impl std::fmt::Display for RunSpeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:.1} ({:.1}–{:.1}) об/мин · {} обор. · CV {:.2} %",
+            self.rpm.as_f64(),
+            self.rpm_min.as_f64(),
+            self.rpm_max.as_f64(),
+            self.revolutions,
+            self.rpm_cv * 100.0,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,14 +255,14 @@ impl std::fmt::Display for RunRevolution {
 
 impl RunMeasurement {
     pub fn speed_report(&self) -> String {
-        format!(
-            "{:.1} ({:.1}–{:.1}) об/мин · {} обор. · CV {:.2} %",
-            self.rpm.as_f64(),
-            self.rpm_min.as_f64(),
-            self.rpm_max.as_f64(),
-            self.revolutions,
-            self.rpm_cv * 100.0,
-        )
+        RunSpeed {
+            rpm:         self.rpm,
+            rpm_min:     self.rpm_min,
+            rpm_max:     self.rpm_max,
+            revolutions: self.revolutions,
+            rpm_cv:      self.rpm_cv,
+        }
+        .to_string()
     }
 
     pub fn capture_report(&self) -> String {
@@ -750,10 +773,10 @@ impl<'a> RunWindow<'a> {
         for p in points {
             speed.push(p.rpm);
         }
-        let cv = speed.cv();
-        if cv > limits.max_cv {
+        let selected = Self { points, speed };
+        if speed.cv() > limits.max_cv {
             return Err(RunError::UnsteadySpeed {
-                cv,
+                speed: selected.speed_summary(),
                 limit: limits.max_cv,
             });
         }
@@ -763,7 +786,7 @@ impl<'a> RunWindow<'a> {
         {
             return Err(RunError::SpeedOutsideBalanceRange { measured, reference });
         }
-        Ok(Self { points, speed })
+        Ok(selected)
     }
 
     /// Самое длинное непрерывное окно с допустимыми CV и средней скоростью.
@@ -834,6 +857,20 @@ impl<'a> RunWindow<'a> {
         }
     }
 
+    fn speed_summary(&self) -> RunSpeed {
+        let first = self.points[0].rpm;
+        let (min, max) = self.points[1..].iter().fold((first, first), |(min, max), point| {
+            (min.min(point.rpm), max.max(point.rpm))
+        });
+        RunSpeed {
+            rpm:         Rpm::new(self.speed.mean),
+            rpm_min:     Rpm::new(min),
+            rpm_max:     Rpm::new(max),
+            revolutions: self.speed.n,
+            rpm_cv:      self.speed.cv(),
+        }
+    }
+
     fn measure_verified<const N: usize>(
         &self,
         samples: &[Sample],
@@ -864,6 +901,7 @@ impl<'a> RunWindow<'a> {
             }
             CaptureIntegrity::Unknown => samples,
         };
+        let speed = self.speed_summary();
         channels.map(|channel| {
             let saturated_samples = samples
                 .iter()
@@ -881,6 +919,7 @@ impl<'a> RunWindow<'a> {
                 capture_integrity,
                 capture_window,
                 SampleCount(saturated_samples),
+                speed,
             )
         })
     }
@@ -891,19 +930,16 @@ impl<'a> RunWindow<'a> {
         capture_integrity: CaptureIntegrity,
         capture_window: CaptureWindow,
         saturated_samples: SampleCount,
+        speed: RunSpeed,
     ) -> RunMeasurement {
-        let n = self.points.len();
+        let n = speed.revolutions;
         let vectors = || self.points.iter().map(|p| p.vv_1x(channel));
         let mean = vectors().map(|v| v.to_complex()).reduce(|a, b| a + b).unwrap() / n as f64;
         let mut amps = Moments::default();
         let mut unit_sum = VibroVector::ZERO.to_complex();
         let mut iq_m2 = 0.0;
         let mut phase_count = 0;
-        let mut rpm_min = self.points[0].rpm;
-        let mut rpm_max = rpm_min;
         for point in self.points {
-            rpm_min = rpm_min.min(point.rpm);
-            rpm_max = rpm_max.max(point.rpm);
             let v = point.vv_1x(channel);
             amps.push(v.amplitude);
             iq_m2 += (v.to_complex() - mean).norm_sqr();
@@ -930,10 +966,10 @@ impl<'a> RunWindow<'a> {
             capture_window,
             saturated_samples,
             revolutions: n,
-            rpm: Rpm::new(self.speed.mean),
-            rpm_min: Rpm::new(rpm_min),
-            rpm_max: Rpm::new(rpm_max),
-            rpm_cv: self.speed.cv(),
+            rpm: speed.rpm,
+            rpm_min: speed.rpm_min,
+            rpm_max: speed.rpm_max,
+            rpm_cv: speed.rpm_cv,
             amplitude_std: (amps.m2.max(0.0) / dof).sqrt(),
             phase_std,
             iq_std: (iq_m2 / dof).sqrt(),
