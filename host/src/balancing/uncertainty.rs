@@ -111,6 +111,33 @@ impl fmt::Display for AmplitudeComparison {
     }
 }
 
+/// Расхождение контрольного 1× и прогнозного 1× в LSB при PGA 1.
+pub struct ResidualComparison {
+    pub difference: f64,
+    pub spread:     f64,
+}
+
+impl ResidualComparison {
+    pub fn between(measured: VibroVector, expected: VibroVector, spread: f64) -> Self {
+        Self {
+            difference: (measured - expected).amplitude,
+            spread,
+        }
+    }
+
+    pub fn exceeds_spread(&self) -> bool {
+        self.difference > self.spread
+    }
+
+    pub fn verdict(&self) -> &'static str {
+        if self.exceeds_spread() {
+            "выше разброса"
+        } else {
+            "в пределах разброса"
+        }
+    }
+}
+
 /// Радиус разброса разности «измерение − прогноз» в LSB при PGA 1.
 pub fn control_residual_spread(
     initial: &RunMeasurement,

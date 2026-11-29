@@ -16,9 +16,12 @@ use clap::{
     Subcommand,
 };
 use vibro_analysis::balance::influence::TrialWeight;
+use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
+    ResidualComparison,
     TrialResponse,
+    control_residual_spread,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
@@ -81,6 +84,11 @@ struct OnePlaneArgs {
     /// Номер записи контрольного пуска с установленной коррекцией.
     #[arg(long)]
     control: Option<u32>,
+
+    /// Масса в граммах и угол в градусах груза в контрольном пуске.
+    /// Для нескольких грузов повторите параметр. Радиус установки тот же, что у пробного груза.
+    #[arg(long, value_name = "МАССА,УГОЛ", value_parser = installed_weight, requires = "control")]
+    installed: Vec<TrialWeight>,
 
     /// Масса пробного груза, г.
     #[arg(long, required = true)]
@@ -308,12 +316,46 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn trial_weight(mass: f64, angle: f64) -> anyhow::Result<TrialWeight> {
+    weight(mass, angle, "пробного груза")
+}
+
+fn installed_weight(arg: &str) -> anyhow::Result<TrialWeight> {
+    let (mass, angle) = arg
+        .split_once(',')
+        .context("ожидается груз в формате МАССА,УГОЛ")?;
+    weight(
+        mass.parse()
+            .context("масса установленного груза должна быть числом")?,
+        angle
+            .parse()
+            .context("угол установленного груза должен быть числом")?,
+        "установленного груза",
+    )
+}
+
+fn weight(mass: f64, angle: f64, role: &str) -> anyhow::Result<TrialWeight> {
     anyhow::ensure!(
         mass.is_finite() && mass > 0.0,
-        "масса пробного груза должна быть конечной и больше нуля"
+        "масса {role} должна быть конечной и больше нуля"
     );
-    anyhow::ensure!(angle.is_finite(), "угол пробного груза должен быть конечным");
+    anyhow::ensure!(angle.is_finite(), "угол {role} должен быть конечным");
     Ok(TrialWeight::new(mass, AngleDeg::new(angle).to_radians()))
+}
+
+fn print_control_prediction(expected: VibroVector, measured: VibroVector, spread: f64) {
+    let phase = if expected.amplitude > 1e-10 {
+        format!("фаза {:.1}°", expected.phase_deg().rem_euclid(360.0))
+    } else {
+        "фаза неопределённа".into()
+    };
+    println!("Ожидаемый 1× · {:.2} LSB при PGA 1 · {phase}", expected.amplitude);
+    let comparison = ResidualComparison::between(measured, expected, spread);
+    println!(
+        "Расхождение 1× · {:.2} LSB при PGA 1 · разброс IQ {:.2} LSB при PGA 1 · {}",
+        comparison.difference,
+        comparison.spread,
+        comparison.verdict(),
+    );
 }
 
 fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
@@ -372,6 +414,14 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
             "начальная амплитуда ≈ 0".into()
         };
         println!("Измеренный остаток 1× · {amplitude:.2} LSB при PGA 1 · {ratio}");
+        if !args.installed.is_empty() {
+            let expected = result
+                .influence
+                .predict_residual(initial.vector, args.installed.iter().copied())
+                .context("Прогноз контрольного пуска")?;
+            let spread = control_residual_spread(&initial, &with_trial, &control, trial, &args.installed);
+            print_control_prediction(expected, control.vector, spread);
+        }
         let comparison = AmplitudeComparison::between(&initial, &control);
         println!("Изменение 1× · {comparison}");
         let (trim, uncertainty) = result.trim(&initial, &with_trial, &control, trial)?;

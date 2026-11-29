@@ -574,6 +574,132 @@ fn balance_cli_reports_one_plane_residual_trim_and_uncertainty() {
 }
 
 #[test]
+fn one_plane_control_prediction() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig {
+        gain:       150.0,
+        sensor_deg: 70.0,
+        lag_deg:    35.0,
+    };
+    let unbalance = Mass {
+        grams:     4.0,
+        angle_deg: 200.0,
+    };
+    let trial = Mass {
+        grams:     3.0,
+        angle_deg: 60.0,
+    };
+    let first = Mass {
+        grams:     2.0,
+        angle_deg: -10.0,
+    };
+    let second = Mass {
+        grams:     2.0,
+        angle_deg: 50.0,
+    };
+    for (name, masses, scatter) in [
+        ("010.parquet", &[unbalance][..], 24.0),
+        ("011.parquet", &[unbalance, trial][..], 36.0),
+        ("012.parquet", &[unbalance, first, second][..], 60.0),
+    ] {
+        let mut rec = recording(8, name, 5, |psi| {
+            [rig.displacement(masses, psi) + iq_perturbation(psi, scatter), 0.0]
+        });
+        rec.selection = Some(Selection {
+            t_from: 0.30,
+            t_to:   0.56,
+        });
+        write_parquet(&dir.path().join(name), &rec);
+    }
+
+    let legacy = assert_success(one_plane_cli(dir.path(), "11", &["--control", "12"]));
+    assert!(legacy.contains("Измеренный остаток 1×"));
+    assert!(legacy.contains("Докоррекция · 0.54 г @ 20.0°"));
+    // Два груза симметричны относительно 20°, поэтому оставляют 4 − 4·cos(30°) грамма на 200°.
+    let residual = rig.gain * (4.0 - 4.0 * 30.0_f64.to_radians().cos());
+    for (mass_arg, extra_grams, verdict) in [
+        ("2,-10", 0.0, "в пределах разброса"),
+        ("2.2,-10", 0.2, "в пределах разброса"),
+        ("3,-10", 1.0, "выше разброса"),
+    ] {
+        let stdout = assert_success(one_plane_cli(
+            dir.path(),
+            "11",
+            &["--control", "12", "--installed", mass_arg, "--installed", "2,50"],
+        ));
+        let expected = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Ожидаемый 1× · "))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        let (amplitude, phase) = expected.split_once(" LSB при PGA 1 · фаза ").unwrap();
+        // В системе координат остатка лишний груз повёрнут на 150°.
+        let extra = rig.gain * extra_grams;
+        let (sin, cos) = 150.0_f64.to_radians().sin_cos();
+        let x = residual + extra * cos;
+        let y = extra * sin;
+        assert!(
+            (amplitude.parse::<f64>().unwrap() - x.hypot(y)).abs() < 0.1,
+            "{stdout}"
+        );
+        let phase = phase.trim_end_matches('°').parse::<f64>().unwrap();
+        // Нуль сигнала стенда отстаёт от метки на один из 40 сэмплов оборота.
+        let residual_phase = unbalance.angle_deg + rig.sensor_deg + rig.lag_deg + 360.0 / 40.0;
+        let expected_phase = (residual_phase + y.atan2(x).to_degrees()).rem_euclid(360.0);
+        assert!((phase - expected_phase).abs() < 0.1, "{stdout}");
+
+        let comparison = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Расхождение 1× · "))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        let (difference, rest) = comparison.split_once(" LSB при PGA 1 · разброс IQ ").unwrap();
+        let (spread, shown_verdict) = rest.split_once(" LSB при PGA 1 · ").unwrap();
+        assert!(
+            (difference.parse::<f64>().unwrap() - extra).abs() < 0.1,
+            "{stdout}"
+        );
+        let (sin1, cos1) = (-70.0_f64).to_radians().sin_cos();
+        let (sin2, cos2) = (-10.0_f64).to_radians().sin_cos();
+        let re = ((2.0 + extra_grams) * cos1 + 2.0 * cos2) / trial.grams;
+        let im = ((2.0 + extra_grams) * sin1 + 2.0 * sin2) / trial.grams;
+        let radius = (24.0 * (1.0 - re).hypot(im) + 36.0 * re.hypot(im) + 60.0) * (2.0_f64 / 11.0).sqrt();
+        assert!((spread.parse::<f64>().unwrap() - radius).abs() < 0.3, "{stdout}");
+        assert_eq!(shown_verdict, verdict, "{stdout}");
+
+        let previous_lines: Vec<_> = stdout
+            .lines()
+            .filter(|line| !line.starts_with("Ожидаемый 1×") && !line.starts_with("Расхождение 1×"))
+            .collect();
+        assert_eq!(previous_lines, legacy.lines().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn one_plane_control_prediction_validates_installed_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = one_plane_cli(dir.path(), "11", &["--installed", "2,-10"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--control"));
+
+    for (arg, message) in [
+        ("2", "МАССА,УГОЛ"),
+        (
+            "0,20",
+            "масса установленного груза должна быть конечной и больше нуля",
+        ),
+        (
+            "NaN,20",
+            "масса установленного груза должна быть конечной и больше нуля",
+        ),
+        ("2,inf", "угол установленного груза должен быть конечным"),
+    ] {
+        let output = one_plane_cli(dir.path(), "11", &["--control", "12", "--installed", arg]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+#[test]
 fn balance_cli_applies_window_rules_to_one_plane_control() {
     let dir = tempfile::tempdir().unwrap();
     let mut initial = steady_rig::recording_with_two_plateaus();

@@ -12,6 +12,7 @@ use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::uncertainty::{
     AmplitudeComparison,
     AmplitudeInterval,
+    ResidualComparison,
     disk_phase_half_width,
 };
 use vibro_receiver::run_estimate::RunMeasurement;
@@ -404,22 +405,19 @@ pub(super) fn show_residual_comparison(
             "Ожидаемый 1× · {support_label}{}",
             vector_text(expected.vector)
         ));
-        let difference = (measured - expected.vector).amplitude;
-        let spread = expected.spread;
-        let exceeds = difference > spread;
-        let verdict = if exceeds {
-            "выше разброса"
-        } else {
-            "в пределах разброса"
-        };
-        let mut comparison = egui::RichText::new(format!(
-            "Расхождение 1× · {support_label}{} · разброс по оборотам {spread:.2} LSB при PGA 1 · {verdict}",
-            text(difference)
+        let comparison = ResidualComparison::between(measured, expected.vector, expected.spread);
+        let label = egui::RichText::new(format!(
+            "Расхождение 1× · {support_label}{} · разброс по оборотам {:.2} LSB при PGA 1 · {}",
+            text(comparison.difference),
+            comparison.spread,
+            comparison.verdict(),
         ));
-        if exceeds {
-            comparison = comparison.color(ui.visuals().warn_fg_color);
-        }
-        ui.label(comparison)
+        let label = if comparison.exceeds_spread() {
+            label.color(ui.visuals().warn_fg_color)
+        } else {
+            label
+        };
+        ui.label(label)
             .on_hover_text("Модуль разности векторов 1× и оценка её разброса по IQ отдельных оборотов.");
     }
     let comparison = AmplitudeComparison::between(initial, control);
