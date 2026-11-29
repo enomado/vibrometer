@@ -17,6 +17,7 @@ use clap::{
     ValueEnum,
 };
 use vibro_analysis::balance::influence::TrialWeight;
+use vibro_receiver::balancing::uncertainty::TrialResponse;
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
     TwoPlaneMeasurements,
@@ -202,6 +203,19 @@ fn print_run(label: fmt::Arguments<'_>, window: &Selection, run: RunMeasurement)
     }
 }
 
+fn print_trial_response(label: fmt::Arguments<'_>, initial: &RunMeasurement, trial: &RunMeasurement) {
+    let response = TrialResponse::between(initial, trial);
+    let verdict = if response.is_distinguishable() {
+        "различим"
+    } else {
+        "ВНИМАНИЕ: отклик неразличим на фоне разброса IQ"
+    };
+    println!(
+        "{label} · отклик 1× {:.2} LSB · сумма радиусов IQ {:.2} LSB (при PGA 1) · {verdict}",
+        response.magnitude, response.spread,
+    );
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -229,6 +243,7 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
     let channel = args.channel.into();
     let initial = measure(dir, initial, channel, format_args!("{initial:03}"))?;
     let with_trial = measure(dir, with_trial, channel, format_args!("{with_trial:03}"))?;
+    print_trial_response(format_args!("Пробный пуск · опора 1"), &initial, &with_trial);
     let result = balance_1plane(&initial, &with_trial, trial)?;
 
     println!(
@@ -276,12 +291,23 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
         trial_weight(args.trial2_mass, args.trial2_angle)?,
     ];
     let channel = args.channel.unwrap_or(ChannelArg::Ch0).into();
+    let initial = args.initial.measure(dir, channel)?;
+    let trials = [
+        args.trial1.measure(dir, channel)?,
+        args.trial2.measure(dir, channel)?,
+    ];
+    for (plane, trial) in trials.iter().enumerate() {
+        for (support, (initial, trial)) in initial.iter().zip(trial).enumerate() {
+            print_trial_response(
+                format_args!("Пробный пуск {} · опора {}", plane + 1, support + 1),
+                initial,
+                trial,
+            );
+        }
+    }
     let runs = TwoPlaneMeasurements {
-        initial: args.initial.measure(dir, channel)?,
-        trials:  [
-            args.trial1.measure(dir, channel)?,
-            args.trial2.measure(dir, channel)?,
-        ],
+        initial,
+        trials,
         control: args.control.map(|run| run.measure(dir, channel)).transpose()?,
     };
     if let Some(warning) = runs.rpm_warning() {

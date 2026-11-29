@@ -70,6 +70,7 @@ use self::sessions::{
 };
 use crate::recording::Shared;
 use crate::strip::RunPreview;
+use crate::ui_polar::draw_balance_polar;
 
 mod controls;
 mod sessions;
@@ -690,7 +691,7 @@ impl BalancePanel {
         }
         show_status(ui, &self.status);
         if let Some(report) = &self.report {
-            report.show(ui);
+            report.show(ui, &self.history);
             self.history.show(
                 ui,
                 |ui, run, control| {
@@ -918,7 +919,7 @@ impl Report {
         })
     }
 
-    fn show(&self, ui: &mut egui::Ui) {
+    fn show(&self, ui: &mut egui::Ui, history: &History<RunRef, Installed<1>, ControlResult>) {
         ui.separator();
         let balance = self.balance;
         let ratio = if balance.trial_ratio.is_finite() {
@@ -938,6 +939,21 @@ impl Report {
             control.show_residual(ui, self.initial.vector.amplitude);
             control.show_trim(ui);
         }
+        ui.collapsing("Векторы пусков 1×", |ui| {
+            let initial = self.initial.vector;
+            let trial = self.with_trial.vector;
+            // Масштаб учитывает всю историю. Выбор пуска меняет только контрольный вектор.
+            let max_amp = history
+                .results()
+                .chain(self.control.as_ref())
+                .map(|control| control.run.vector.amplitude)
+                .fold(initial.amplitude.max(trial.amplitude).max(1.0), f64::max);
+            let control = history
+                .selected_result()
+                .or(self.control.as_ref())
+                .map(|control| control.run.vector);
+            draw_balance_polar(ui, initial, trial, control, max_amp);
+        });
     }
 }
 
@@ -2005,6 +2021,102 @@ mod tests {
         assert!(
             matches!(&ui.app.balance.status, Some(Err(error)) if error.contains("012.parquet") && error.contains("недоступна"))
         );
+    }
+
+    #[test]
+    fn balance_polar_keeps_scale_when_selecting_control_from_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let window = Selection {
+            t_from: 0.30,
+            t_to:   0.56,
+        };
+        let mut shared = Shared::new();
+        let [initial, with_trial, first, second] = [
+            ("010.parquet", 600.0, 0.5),
+            ("011.parquet", 700.0, 1.4),
+            ("012.parquet", 120.0, -0.8),
+            ("013.parquet", 1100.0, 2.2),
+        ]
+        .map(|(name, amplitude, phase)| {
+            let rec = super::rig::recording(8, name, 5, |psi| [amplitude * (psi - phase).cos(), 0.0]);
+            let path = dir.join(name);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+            RunRef::capture(&rec, Some(&window)).unwrap()
+        });
+        let shared = Arc::new(Mutex::new(shared));
+        let [initial_vector, trial_vector, first_vector, second_vector] =
+            [&initial, &with_trial, &first, &second]
+                .map(|run| run.measure(dir, &shared, Channel::Ch0).unwrap().vector);
+        let mut ui = Harness::new(dir, shared);
+        let session = serde_json::json!({
+            "setup": {
+                "initial": initial,
+                "with_trial": with_trial,
+                "channel": Channel::Ch0,
+                "trial": { "mass_g": 3.0, "angle_deg": 60.0 },
+            },
+            "influence": [150.0, 0.0],
+            "history": {
+                "entries": [
+                    { "runs": first, "installed": [[]] },
+                    { "runs": second, "installed": [[]] },
+                ],
+                "selected": 1,
+            },
+        });
+        fs::write(dir.join(LEGACY_ONE_PLANE), serde_json::to_vec(&session).unwrap()).unwrap();
+        ui.click("Балансировка", 0);
+        ui.open_legacy(LEGACY_ONE_PLANE);
+        ui.click("Векторы пусков 1×", 0);
+
+        let scale = format!("Шкала до {:.2} LSB при PGA 1", second_vector.amplitude);
+        let read_rays = |output: &egui::FullOutput, control| {
+            assert!(text_shapes(output).any(|shape| shape.galley.job.text == scale));
+            [
+                ("Начальный", initial_vector),
+                ("Пробный", trial_vector),
+                ("Контрольный", control),
+            ]
+            .map(|(role, vector)| {
+                let phase = vector.phase.to_degrees().rem_euclid(360.0);
+                let label = format!("{role} · {:.2} LSB · фаза {phase:.1}°", vector.amplitude);
+                let color = text_shapes(output)
+                    .find(|shape| shape.galley.job.text == label)
+                    .unwrap_or_else(|| panic!("нет подписи {label}"))
+                    .galley
+                    .job
+                    .sections[0]
+                    .format
+                    .color;
+                let ray = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| {
+                        match &shape.shape {
+                            egui::Shape::LineSegment { points, stroke }
+                                if stroke.color == color && stroke.width == 3.0 =>
+                            {
+                                Some(points[1] - points[0])
+                            }
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_else(|| panic!("нет луча {label}"));
+                let direction = egui::vec2(vector.phase.sin() as f32, -vector.phase.cos() as f32);
+                assert!((ray.normalized() - direction).length() < 0.001, "{label}");
+                ray
+            })
+        };
+        let large = read_rays(&ui.frame(Vec::new()), second_vector);
+        ui.click("Контрольный пуск 1", 0);
+        let small = read_rays(&ui.frame(Vec::new()), first_vector);
+        for (large, small) in large[..2].iter().zip(&small[..2]) {
+            assert!((*large - *small).length() < 0.01);
+        }
+        let length_ratio = small[2].length() / large[2].length();
+        assert!((f64::from(length_ratio) - first_vector.amplitude / second_vector.amplitude).abs() < 0.001);
     }
 
     const TWO_PLANE_SCATTER: [[f64; 2]; 4] = [[12.0, 36.0], [18.0, 50.0], [30.0, 65.0], [24.0, 50.0]];

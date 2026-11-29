@@ -49,45 +49,8 @@ pub(crate) fn draw_polar_view(
     ui.vertical(|ui| {
         // Квадрат: занимаем всю доступную ширину, а числовые подписи выводим ниже.
         let side = ui.available_width().min(240.0);
-        let desired_size = egui::vec2(side, side);
-        let (rect, _) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-
-        let center = rect.center();
-        let radius = rect.width().min(rect.height()) * 0.34;
-        let ring_color = egui::Color32::from_gray(90);
-        let axis_color = egui::Color32::from_gray(70);
-        let text_color = egui::Color32::from_gray(180);
         let rotation_rad = rotation_deg.to_radians();
-
-        painter.circle_stroke(center, radius, egui::Stroke::new(1.5, ring_color));
-        painter.circle_stroke(center, radius * 0.66, egui::Stroke::new(1.0, axis_color));
-
-        // Draw four cardinal axes and their labels, all rotated by rotation_rad.
-        // label_angle_deg: logical rotor angle the label represents.
-        let axis_labels = [
-            (0.0_f32, "0° KP", egui::Color32::from_rgb(255, 210, 80)),
-            (90.0, "90°", text_color),
-            (180.0, "180°", text_color),
-            (270.0, "270°", text_color),
-        ];
-        for (label_deg, label, color) in axis_labels {
-            // Effective label angle: logical angle after mirror + rotation.
-            // Mirror flips CW→CCW, so mirror negates the logical angle before adding rotation.
-            let effective_rad = if mirror {
-                (-label_deg.to_radians()) + rotation_rad
-            } else {
-                label_deg.to_radians() + rotation_rad
-            };
-            let dir = egui::vec2(effective_rad.sin(), -effective_rad.cos());
-            painter.line_segment(
-                [center, center + dir * radius],
-                egui::Stroke::new(1.0, axis_color),
-            );
-            let label_pos = center + dir * (radius + 8.0);
-            let align = dir_to_align(dir);
-            painter.text(label_pos, align, label, egui::FontId::proportional(12.0), color);
-        }
+        let (painter, center, radius) = draw_polar_axes(ui, side, rotation_rad, mirror);
 
         let max_amp = max_amp_override.unwrap_or_else(|| {
             trail
@@ -126,8 +89,7 @@ pub(crate) fn draw_polar_view(
             }
             let vec_radius = radius * (vectors[channel].amplitude / max_amp) as f32;
             let end = vector_endpoint(center, vec_radius, vectors[channel], rotation_rad, mirror);
-            painter.line_segment([center, end], egui::Stroke::new(3.0, colors[channel]));
-            painter.circle_filled(end, 4.5, colors[channel]);
+            draw_ray(&painter, center, end, colors[channel]);
         }
 
         // Маркер позиции курсора внутри оборота: тонкая линия от центра до края кольца.
@@ -166,6 +128,88 @@ pub(crate) fn draw_polar_view(
             ui.colored_label(colors[channel], line);
         }
     });
+}
+
+pub(crate) fn draw_balance_polar(
+    ui: &mut egui::Ui,
+    initial: VibroVector,
+    trial: VibroVector,
+    control: Option<VibroVector>,
+    max_amp: f64,
+) {
+    let vectors = [
+        ("Начальный", Some(initial), egui::Color32::from_rgb(100, 200, 100)),
+        ("Пробный", Some(trial), egui::Color32::from_rgb(100, 150, 255)),
+        ("Контрольный", control, egui::Color32::from_rgb(255, 174, 105)),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        let side = ui.available_width().min(220.0);
+        let (painter, center, radius) = draw_polar_axes(ui, side, 0.0, false);
+        ui.vertical(|ui| {
+            ui.small(format!("Шкала до {max_amp:.2} LSB при PGA 1"));
+            for (label, vector, color) in vectors {
+                let Some(vector) = vector else { continue };
+                let amplitude = vector.amplitude;
+                let phase = if amplitude > 0.0 {
+                    let end =
+                        vector_endpoint(center, radius * (amplitude / max_amp) as f32, vector, 0.0, false);
+                    draw_ray(&painter, center, end, color);
+                    format!("фаза {:.1}°", vector.phase.to_degrees().rem_euclid(360.0))
+                } else {
+                    "фаза неопределённа".into()
+                };
+                ui.colored_label(color, format!("{label} · {amplitude:.2} LSB · {phase}"));
+            }
+        });
+    });
+}
+
+fn draw_ray(painter: &egui::Painter, center: egui::Pos2, end: egui::Pos2, color: egui::Color32) {
+    painter.line_segment([center, end], egui::Stroke::new(3.0, color));
+    painter.circle_filled(end, 4.5, color);
+}
+
+fn draw_polar_axes(
+    ui: &mut egui::Ui,
+    side: f32,
+    rotation_rad: f32,
+    mirror: bool,
+) -> (egui::Painter, egui::Pos2, f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let radius = rect.width().min(rect.height()) * 0.34;
+    let ring_color = egui::Color32::from_gray(90);
+    let axis_color = egui::Color32::from_gray(70);
+    let text_color = egui::Color32::from_gray(180);
+
+    painter.circle_stroke(center, radius, egui::Stroke::new(1.5, ring_color));
+    painter.circle_stroke(center, radius * 0.66, egui::Stroke::new(1.0, axis_color));
+
+    let axis_labels = [
+        (0.0_f32, "0° KP", egui::Color32::from_rgb(255, 210, 80)),
+        (90.0, "90°", text_color),
+        (180.0, "180°", text_color),
+        (270.0, "270°", text_color),
+    ];
+    for (label_deg, label, color) in axis_labels {
+        // При зеркальном отображении знак угла оси меняется до поворота шкалы.
+        let effective_rad = if mirror {
+            (-label_deg.to_radians()) + rotation_rad
+        } else {
+            label_deg.to_radians() + rotation_rad
+        };
+        let dir = egui::vec2(effective_rad.sin(), -effective_rad.cos());
+        painter.line_segment(
+            [center, center + dir * radius],
+            egui::Stroke::new(1.0, axis_color),
+        );
+        let label_pos = center + dir * (radius + 8.0);
+        let align = dir_to_align(dir);
+        painter.text(label_pos, align, label, egui::FontId::proportional(12.0), color);
+    }
+
+    (painter, center, radius)
 }
 
 /// Choose egui text alignment based on which direction a label extends from center.

@@ -78,6 +78,14 @@ impl<R, L, T> History<R, L, T> {
         self.entries.iter().map(|(entry, _)| &entry.runs)
     }
 
+    pub(super) fn results(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|(_, result)| result)
+    }
+
+    pub(super) fn selected_result(&self) -> Option<&T> {
+        self.selected.map(|index| &self.entries[index.0].1)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -142,6 +150,7 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                 .clicked()
             {
                 self.selected = Some(ControlIndex(index));
+                ui.ctx().request_repaint();
             }
             show_run(ui, &entry.runs, result);
             for (plane, loads) in entry.installed.iter().enumerate() {
