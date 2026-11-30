@@ -498,6 +498,24 @@ impl std::fmt::Display for RunHalfWindowIq {
     }
 }
 
+pub struct RunHalfWindowSpeed {
+    halves: [Moments; 2],
+}
+
+impl std::fmt::Display for RunHalfWindowSpeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Сглаженная скорость по половинам окна · по {} полных оборотов",
+            self.halves[0].n
+        )?;
+        for (label, speed) in ["первая", "вторая"].into_iter().zip(self.halves) {
+            write!(f, " · {label} {:.3} об/мин, CV {:.2} %", speed.mean, 100.0 * speed.cv())?;
+        }
+        Ok(())
+    }
+}
+
 impl RunRevolution {
     /// Список оценки содержит смежные полные обороты в порядке времени.
     pub fn longest_saturated_sequence(revolutions: &[Self]) -> Option<RunSaturatedRevolutionSequence> {
@@ -540,27 +558,39 @@ impl RunRevolution {
 
     /// Сравниваем равные половины хронологического списка. Средний оборот
     /// нечётного окна остаётся в общей оценке, но не входит в сравнение.
-    pub fn half_window_iq(revolutions: &[Self]) -> Option<RunHalfWindowIq> {
+    fn window_halves(revolutions: &[Self]) -> Option<[&[Self]; 2]> {
         let half = revolutions.len() / 2;
-        if half == 0 {
-            return None;
-        }
-        let mean = |half_window: &[Self]| {
+        (half != 0).then(|| [&revolutions[..half], &revolutions[revolutions.len() - half..]])
+    }
+
+    pub fn half_window_iq(revolutions: &[Self]) -> Option<RunHalfWindowIq> {
+        let halves = Self::window_halves(revolutions)?;
+        let half = halves[0].len();
+        let [first, second] = halves.map(|half_window| {
             half_window
                 .iter()
                 .map(|revolution| revolution.vector.to_complex())
                 .reduce(|a, b| a + b)
                 .unwrap()
                 / half as f64
-        };
-        let first = mean(&revolutions[..half]);
-        let second = mean(&revolutions[revolutions.len() - half..]);
+        });
         Some(RunHalfWindowIq {
             revolutions_per_half: half,
             first:                VibroVector::from_complex(first),
             second:               VibroVector::from_complex(second),
             distance:             IqDistance((second - first).norm()),
         })
+    }
+
+    pub fn half_window_speed(revolutions: &[Self]) -> Option<RunHalfWindowSpeed> {
+        let halves = Self::window_halves(revolutions)?.map(|half_window| {
+            let mut speed = Moments::default();
+            for revolution in half_window {
+                speed.push(revolution.rpm.as_f64());
+            }
+            speed
+        });
+        Some(RunHalfWindowSpeed { halves })
     }
 
     /// Полные обороты оценки передаются в порядке времени.

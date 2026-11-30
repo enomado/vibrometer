@@ -14,6 +14,7 @@ use vibro_receiver::capture_summary::{
     SAMPLE_GAPS_TITLE,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
+    UNKNOWN_OMITTED_JOURNAL_TRANSITIONS,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
@@ -223,7 +224,10 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         ui.label(format!(
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {VERIFIED_DURATION} неизвестна"
         ));
-        ui.label(unconfirmed_journal_duration_label(&view.samples, &[]));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(unconfirmed_journal_duration_label(&view.samples, &[]));
+            ui.label(UNKNOWN_OMITTED_JOURNAL_TRANSITIONS);
+        });
         ui.label(longest_unconfirmed_journal_range_label(&view.samples, &[]));
         ui.label(UNKNOWN_VERIFIED_COUNTS);
         ui.label(UNKNOWN_EPOCH_KEYPHASOR_COUNTS);
@@ -236,10 +240,13 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
-            ui.label(unconfirmed_journal_duration_label(
-                &view.samples,
-                &summary.confirmed_journal,
-            ));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(unconfirmed_journal_duration_label(
+                    &view.samples,
+                    &summary.confirmed_journal,
+                ));
+                ui.label(summary.omitted_journal_transitions_label());
+            });
             ui.label(longest_unconfirmed_journal_range_label(
                 &view.samples,
                 &summary.confirmed_journal,

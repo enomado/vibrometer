@@ -85,8 +85,8 @@ struct Cli {
     list_windows: bool,
 
     /// Показать 1× каждого полного оборота, расстояние до среднего IQ,
-    /// долю амплитуды после усреднения, сравнение половин окна, число оборотов вне допуска скорости
-    /// и самую длинную последовательность оборотов с насыщением.
+    /// долю амплитуды после усреднения, сравнение IQ, скорости и CV по половинам окна,
+    /// число оборотов вне допуска скорости и самую длинную последовательность оборотов с насыщением.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
 
@@ -408,6 +408,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                     writeln!(out, "{num:>3}  {step}")?;
                 }
                 if let Some(halves) = RunRevolution::half_window_iq(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {halves}")?;
+                }
+                if let Some(halves) = RunRevolution::half_window_speed(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {halves}")?;
                 }
                 let farthest = RunRevolution::farthest_from_mean(&analysis.revolutions);
@@ -1321,6 +1324,45 @@ mod tests {
         assert_eq!(step.bounds.t_from, revolutions[0].bounds.t_from);
         assert_eq!(step.bounds.t_to, revolutions[1].bounds.t_to);
         assert_eq!(step.change.as_f64(), -1.0);
+    }
+
+    #[test]
+    fn run_half_window_speed_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        for odd in [false, true] {
+            let rec = steady_rig::recording_with_half_window_speed(odd);
+            write_parquet(&dir.path().join(&rec.filename), &rec);
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--list-revolutions",
+            ])
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            let rpm: Vec<f64> = out
+                .lines()
+                .filter_map(|row| row.strip_prefix("  1  оборот "))
+                .map(|row| {
+                    row.split(" · ")
+                        .nth(1)
+                        .unwrap()
+                        .strip_suffix(" об/мин")
+                        .unwrap()
+                        .parse()
+                        .unwrap()
+                })
+                .collect();
+            let mut rows = out
+                .lines()
+                .filter_map(|row| row.strip_prefix("  1  "))
+                .filter(|row| row.starts_with("Сглаженная скорость по половинам окна"));
+            steady_rig::assert_half_window_speed_row(rows.next().expect(&out), &rpm, odd);
+            assert_eq!(rows.next(), None, "{out}");
+        }
     }
 
     #[test]

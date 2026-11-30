@@ -237,6 +237,52 @@ pub(super) fn recording_with_half_window_iq(odd: bool) -> Recording {
 }
 
 #[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_half_window_speed(odd: bool) -> Recording {
+    let mut rec = continuous_plateaus(&[(12, FAST_REV, 1200.0, 0.6), (12, 324_000, 1200.0, 0.6)]);
+    rec.filename = "001.parquet".into();
+    // По восемь полных оборотов на половину, с дополнительным центральным
+    // оборотом в нечётном случае и неполным оборотом на каждом краю.
+    let mid = |i: usize| {
+        let offset = (rec.kp_ticks[i] - BASE) + (rec.kp_ticks[i + 1] - BASE);
+        offset as f64 / (2.0 * SYSTIMER_HZ)
+    };
+    rec.selection = Some(Selection {
+        t_from: mid(3),
+        t_to:   mid(20 + usize::from(odd)),
+    });
+    rec
+}
+
+#[allow(dead_code)] // Двухпроходный численный оракул по полным оборотам для панели и CLI.
+pub(super) fn assert_half_window_speed_row(row: &str, rpm: &[f64], odd: bool) {
+    assert_eq!(rpm.len(), if odd { 17 } else { 16 });
+    let mut parts = row.split(" · ");
+    assert_eq!(parts.next(), Some("Сглаженная скорость по половинам окна"));
+    assert_eq!(parts.next(), Some("по 8 полных оборотов"));
+    let halves = [("первая ", &rpm[..8]), ("вторая ", &rpm[rpm.len() - 8..])];
+    let [first, second] = halves.map(|(prefix, speeds)| {
+        let (reported_mean, reported_cv) = parts
+            .next()
+            .unwrap()
+            .strip_prefix(prefix)
+            .unwrap()
+            .split_once(" об/мин, CV ")
+            .unwrap();
+        let reported_mean = reported_mean.parse::<f64>().unwrap();
+        let reported_cv = reported_cv.strip_suffix(" %").unwrap().parse::<f64>().unwrap();
+        let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
+        let variance = speeds.iter().map(|rpm| (rpm - mean).powi(2)).sum::<f64>() / speeds.len() as f64;
+        let cv_percent = 100.0 * variance.sqrt() / mean;
+        // CLI печатает исходные скорости с точностью 0,001 об/мин.
+        assert!((reported_mean - mean).abs() <= 0.001, "{row}, средняя {mean}");
+        assert!((reported_cv - cv_percent).abs() <= 0.0051, "{row}, CV {cv_percent}");
+        reported_mean
+    });
+    assert!(first > second, "{row}");
+    assert_eq!(parts.next(), None);
+}
+
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
 pub(super) fn recording_with_iq_mean_amplitude_ratio(ch1_scales: [i32; 2]) -> Recording {
     let mut rec = recording_with_partial_window_edges();
     rec.selection = Some(PARTIAL_WINDOW_CASES[0].0.clone());

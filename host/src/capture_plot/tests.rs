@@ -1156,6 +1156,14 @@ fn capture_longest_unconfirmed_journal_range_panel() {
 }
 
 #[test]
+fn capture_omitted_journal_transitions_panel() {
+    for (rec, expected) in capture_rig::capture_omitted_journal_transitions_cases() {
+        let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+        assert_shown(&output, &format!("Пропущено переходов журнала · {expected}"));
+    }
+}
+
+#[test]
 fn capture_plot_epoch_interval_stats_matches_cli_rows() {
     let rec = parquet_round_trip(&recording_with_epoch_interval_stats());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
@@ -1557,6 +1565,39 @@ fn run_rpm_out_of_band_counts_panel() {
         counts,
         ["Полные обороты вне допуска ±1 % от средней скорости окна · ниже 5 · выше 3"]
     );
+}
+
+#[test]
+fn run_half_window_speed_panel() {
+    for odd in [false, true] {
+        let rec = parquet_round_trip(&steady_rig::recording_with_half_window_speed(odd));
+        let window = rec.selection.clone().unwrap();
+        let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+        let (app, output) = render_with_chart(rec, false, &["Обороты в оценке 1×"], |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window,
+                    channel: Channel::Ch0,
+                },
+                duration,
+            );
+        });
+        let estimate = app.run_estimate.as_ref().unwrap();
+        let (_, revolutions) = estimate.result.as_ref().unwrap();
+        let rpm: Vec<_> = revolutions
+            .iter()
+            .map(|revolution| revolution.rpm.as_f64())
+            .collect();
+        let mut rows = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|row| row.starts_with("Сглаженная скорость по половинам окна"));
+        steady_rig::assert_half_window_speed_row(
+            rows.next().expect("сравнение скорости по половинам"),
+            &rpm,
+            odd,
+        );
+        assert_eq!(rows.next(), None);
+    }
 }
 
 #[test]

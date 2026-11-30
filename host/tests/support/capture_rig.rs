@@ -872,6 +872,49 @@ pub(super) fn capture_longest_unconfirmed_journal_range_cases() -> [(Recording, 
     ]
 }
 
+#[allow(dead_code)] // Общие сценарии для сводок в панели и CLI.
+pub(super) fn capture_omitted_journal_transitions_cases() -> [(Recording, &'static str); 4] {
+    let clean = recording_with_gain_change();
+    let omitted_gap = |first_tick, last_tick, omitted_transitions| {
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick,
+            last_tick,
+            omitted_transitions,
+            losses: CaptureLosses::default(),
+        })
+    };
+    let internal = omitted_gap(BOUNDARY, BOUNDARY + 4000, 3);
+    let mut leading = clean.clone();
+    leading.capture.as_mut().unwrap().events = vec![
+        omitted_gap(BASE - 16_000, BASE - 8000, 11),
+        omitted_gap(BASE - 4000, BASE, 7),
+        internal,
+        omitted_gap(END - 4000, END, 2),
+    ];
+    let mut trailing = clean.clone();
+    trailing.capture.as_mut().unwrap().events = vec![
+        omitted_gap(BASE, BASE + 4000, 2),
+        internal,
+        omitted_gap(END, END + 4000, 13),
+        omitted_gap(END + 8000, END + 16_000, 17),
+    ];
+    [
+        (
+            leading,
+            "учтено в записи 5 · полные счётчики диапазонов через края записи 7",
+        ),
+        (
+            trailing,
+            "учтено в записи 5 · полные счётчики диапазонов через края записи 13",
+        ),
+        (
+            clean.clone(),
+            "учтено в записи 0 · полные счётчики диапазонов через края записи 0",
+        ),
+        (legacy_recording(&clean), "число неизвестно"),
+    ]
+}
+
 #[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.
 pub(super) fn assert_capture_pause_end<'a>(rows: impl Iterator<Item = &'a str>, omitted_transitions: u64) {
     let pause = BOUNDARY - 32_000;

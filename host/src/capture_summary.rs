@@ -162,6 +162,29 @@ impl<'a> CaptureSummary<'a> {
         (!self.samples.is_empty()).then(|| count_losses(&self.capture.events, &self.recording_ticks))
     }
 
+    pub fn omitted_journal_transitions_label(&self) -> String {
+        if self.samples.is_empty() {
+            return UNKNOWN_OMITTED_JOURNAL_TRANSITIONS.into();
+        }
+        let ticks = &self.recording_ticks;
+        let mut total = 0u128;
+        let mut crossing_bounds = 0u128;
+        for event in &self.capture.events {
+            if let CaptureEvent::JournalGap(gap) = event {
+                let span = gap.first_tick..=gap.last_tick;
+                if contains_event(ticks, &span) {
+                    total += u128::from(gap.omitted_transitions);
+                } else if overlaps_event(ticks, &span) {
+                    // Тики отдельных переходов потеряны. Вся сумма относится к исходному диапазону.
+                    crossing_bounds += u128::from(gap.omitted_transitions);
+                }
+            }
+        }
+        format!(
+            "Пропущено переходов журнала · учтено в записи {total} · полные счётчики диапазонов через края записи {crossing_bounds}"
+        )
+    }
+
     pub fn losses_by_epoch(&self) -> Option<EpochLosses> {
         if self.samples.is_empty() {
             return None;
@@ -170,12 +193,12 @@ impl<'a> CaptureSummary<'a> {
         let mut within = HashMap::new();
         let mut outside = empty_loss_counts();
         for (event, losses) in loss_events(&self.capture.events, &self.recording_ticks) {
-            let in_recording = contains_loss(&self.recording_ticks, &event);
+            let in_recording = contains_event(&self.recording_ticks, &event);
             // Диапазоны сэмплов упорядочены и непересекаются. Свёрнутый счётчик
             // принадлежит эпохе, только если обе границы попадают в один диапазон.
             let i = spans.partition_point(|(_, span)| span.end <= *event.start());
             let counts = match spans.get(i) {
-                Some((period, span)) if in_recording && contains_loss(span, &event) => {
+                Some((period, span)) if in_recording && contains_event(span, &event) => {
                     within
                         .entry(std::ptr::from_ref(&period.ticks))
                         .or_insert_with(empty_loss_counts)
@@ -1120,6 +1143,7 @@ fn confirmed_journal(capture: &RecordingCapture, ticks: &Range<u64>) -> Vec<Rang
 
 pub const LOSS_BOUNDARY_NOTE: &str =
     "В скобках указаны счётчики интервалов, пересекающих границы записи. Их вклад неизвестен.";
+pub const UNKNOWN_OMITTED_JOURNAL_TRANSITIONS: &str = "Пропущено переходов журнала · число неизвестно";
 
 pub struct EpochLosses {
     within:      HashMap<*const RangeInclusive<u64>, [LossCount; 5]>,
@@ -1193,10 +1217,14 @@ fn loss_events<'a>(
                 CaptureEvent::Transition { .. } => None,
             }
         })
-        .filter(|(span, _)| *span.end() >= ticks.start && *span.start() < ticks.end)
+        .filter(|(span, _)| overlaps_event(ticks, span))
 }
 
-fn contains_loss(span: &Range<u64>, event: &RangeInclusive<u64>) -> bool {
+fn overlaps_event(span: &Range<u64>, event: &RangeInclusive<u64>) -> bool {
+    *event.end() >= span.start && *event.start() < span.end
+}
+
+fn contains_event(span: &Range<u64>, event: &RangeInclusive<u64>) -> bool {
     span.contains(event.start()) && span.contains(event.end())
 }
 
@@ -1220,7 +1248,7 @@ fn add_losses(counts: &mut [LossCount; 5], losses: CaptureLosses, within_bounds:
 fn count_losses(events: &[CaptureEvent], ticks: &Range<u64>) -> [LossCount; 5] {
     let mut counts = empty_loss_counts();
     for (event, losses) in loss_events(events, ticks) {
-        add_losses(&mut counts, losses, contains_loss(ticks, &event));
+        add_losses(&mut counts, losses, contains_event(ticks, &event));
     }
     counts
 }

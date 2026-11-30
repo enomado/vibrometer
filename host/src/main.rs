@@ -426,6 +426,9 @@ impl ViewedRunEstimate {
             if let Some(halves) = RunRevolution::half_window_iq(revolutions) {
                 ui.label(halves.to_string());
             }
+            if let Some(halves) = RunRevolution::half_window_speed(revolutions) {
+                ui.label(halves.to_string());
+            }
             ui.label(RunRevolution::iq_mean_amplitude_ratio(revolutions, run.vector).to_string());
             ui.small("Амплитуда в LSB при PGA 1");
             let row_height = ui.text_style_height(&egui::TextStyle::Body);

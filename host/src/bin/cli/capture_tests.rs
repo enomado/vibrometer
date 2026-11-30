@@ -242,6 +242,8 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
             BASE + REV,
             BASE + REV + 8001
         ),
+        "Пропущено переходов журнала · учтено в записи 1 · полные счётчики диапазонов через края записи 0"
+            .to_string(),
         "Подтверждённые тики журнала (верхняя граница исключена)".to_string(),
         format!("[{BASE}, {})", BASE + REV),
         format!("[{}, {})", BASE + REV + 8001, END + 1),
@@ -250,6 +252,11 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
             BOUNDARY - 8000
         ),
         "Подтверждённое покрытие журнала · 99.79 % времени эпохи".to_string(),
+        format!(
+            "Самый длинный интервал без подтверждённого покрытия журнала в эпохе · тики {}–{} · 8001 тиков (0.000500062 с)",
+            BASE + REV,
+            BASE + REV + 8001
+        ),
         "Пар соседних меток оборота в эпохе нет".to_string(),
         format!(
             "Минимальный интервал между сэмплами · тики {BASE}–{} · 8000 тиков (0.000500000 с)",
@@ -265,11 +272,15 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
             BOUNDARY - 4000
         ),
         "Подтверждённое покрытие журнала · доля времени эпохи неопределённа".to_string(),
+        "Самый длинный интервал без подтверждённого покрытия журнала в эпохе · нет принятых сэмплов"
+            .to_string(),
         "Пар соседних меток оборота в эпохе нет".to_string(),
         format!(
             "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · до первого сэмпла 0 тиков (0.000000000 с) · принято сэмплов 241 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.239000 с · 99.58 % времени эпохи · Сэмплы в подтверждённых участках · 240 · вне участков · 1 · фактическая частота по подтверждённым участкам 1000.000 Гц · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)"
         ),
         "Подтверждённое покрытие журнала · 100.00 % времени эпохи".to_string(),
+        "Самый длинный интервал без подтверждённого покрытия журнала в эпохе · 0 тиков (0.000000000 с)"
+            .to_string(),
         "Пар соседних меток оборота в эпохе нет".to_string(),
         format!(
             "Минимальный интервал между сэмплами · тики {BOUNDARY}–{} · 16000 тиков (0.001000000 с)",
@@ -650,11 +661,18 @@ fn capture_epoch_verified_sample_counts_legacy_cli() {
     write_parquet(&dir.path().join("001.parquet"), &rec);
     let out = read_capture_summary(dir.path());
     let lines: Vec<_> = out.lines().skip(1).map(str::trim).collect();
+    let longest = format!(
+        "Самый длинный интервал без подтверждённого покрытия журнала · тики {BASE}–{} · 3832000 тиков (0.239500000 с)",
+        BOUNDARY - 8000
+    );
     assert_eq!(
         lines,
         [
             "Принято сэмплов · 480",
             "Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно",
+            "Время без подтверждённого покрытия журнала · 3832000 тиков (0.239500000 с)",
+            &longest,
+            "Пропущено переходов журнала · число неизвестно",
             "Число пропущенных кадров данных неизвестно",
             "Число меток оборота по эпохам и между ними неизвестно",
             "Длительность подтверждённых участков неизвестна · в записи нет журнала захвата",
@@ -976,6 +994,21 @@ fn capture_longest_unconfirmed_journal_range_cli() {
             .filter_map(|line| {
                 line.strip_prefix("  Самый длинный интервал без подтверждённого покрытия журнала · ")
             })
+            .collect();
+        assert_eq!(rows, [expected], "{out}");
+    }
+}
+
+#[test]
+fn capture_omitted_journal_transitions_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    for (rec, expected) in capture_rig::capture_omitted_journal_transitions_cases() {
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        let rows: Vec<_> = out
+            .lines()
+            .filter_map(|row| row.strip_prefix("  Пропущено переходов журнала · "))
             .collect();
         assert_eq!(rows, [expected], "{out}");
     }
