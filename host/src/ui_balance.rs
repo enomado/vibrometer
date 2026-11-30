@@ -1208,7 +1208,8 @@ impl Report {
             "Привязать подстановку к позициям установки",
             "Привязать подстановку к шагу массы",
         );
-        if let Some(recommended) = recommended_load(balance.correction) {
+        let recommended = recommended_load(balance.correction);
+        if let Some(recommended) = recommended {
             match preview.mounting.place(recommended) {
                 Ok(recommended) => {
                     if ui.button(PREFILL_PREVIEW_LABEL).clicked() {
@@ -1241,10 +1242,12 @@ impl Report {
         let predicted = load.and_then(|load| {
             let weight = load.map(Load::weight).transpose()?;
             let prediction = balance.predict_control(initial, with_trial, *trial, weight.as_slice())?;
-            Ok((load, prediction))
+            let ideal_weight = recommended.map(Load::weight).transpose()?;
+            let ideal = balance.predict_control(initial, with_trial, *trial, ideal_weight.as_slice())?;
+            Ok((load, prediction, ideal.residual.vector))
         });
         match predicted {
-            Ok((load, prediction)) => {
+            Ok((load, prediction, ideal)) => {
                 let vector = initial.vector;
                 ui.label(format!(
                     "Начальный 1× · {}",
@@ -1253,10 +1256,22 @@ impl Report {
                 show_prediction_preview(prediction.residual, ui, None, vector.amplitude);
                 ui.label(one_plane_prediction_spread_line(prediction));
                 show_predicted_relative_reduction(ui, None, initial, prediction.residual);
-                ui.button(TRANSFER_PREVIEW_LABEL)
-                    .on_hover_text("Заменить грузы черновика по прогнозу")
-                    .clicked()
-                    .then(|| ([load.into_iter().collect()], prediction))
+                let transfer = ui
+                    .horizontal_wrapped(|ui| {
+                        let transfer = ui
+                            .button(TRANSFER_PREVIEW_LABEL)
+                            .on_hover_text("Заменить грузы черновика по прогнозу")
+                            .clicked();
+                        let difference = (prediction.residual.vector - ideal).amplitude;
+                        let ideal = residual_vector_text(ideal, vector.amplitude);
+                        ui.label(format!(
+                            "Прогноз 1× для расчётного груза · {ideal} · |ΔIQ| {difference:.2} LSB при PGA 1"
+                        ))
+                        .on_hover_text("Модуль разности прогнозов для введённого и расчётного грузов.");
+                        transfer
+                    })
+                    .inner;
+                transfer.then(|| ([load.into_iter().collect()], prediction))
             }
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
@@ -5389,6 +5404,53 @@ mod tests {
             .fill(&[vec![Load::parse("3.5", "25").unwrap()]]);
         ui.click("Рассчитать", 0);
         ui
+    }
+
+    #[test]
+    fn correction_preview_vs_ideal_one_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = one_plane_preview_panel(dir.path(), 24.0);
+        let calibration = &ui.app.balance.report.as_ref().unwrap().calibration;
+        let initial = calibration.initial.vector.to_complex();
+        let alpha = (calibration.with_trial.vector.to_complex() - initial) / calibration.trial.to_complex();
+        let correction = calibration.balance.correction;
+        let ideal_weight = VibroVector::new(correction.mass_g.as_f64(), correction.angle_rad.as_f64());
+        let ideal_residual = initial + alpha * ideal_weight.to_complex();
+        assert!(ideal_residual.norm() < 0.005);
+
+        let compare = |output: &egui::FullOutput, trial: VibroVector| {
+            let weight = trial.to_complex();
+            let residual = initial + alpha * weight;
+            assert_shown_amplitudes(output, "Прогноз 1× · ", &[residual.norm()]);
+            const IDEAL: &str = "Прогноз 1× для расчётного груза · ";
+            assert_shown_amplitudes(output, IDEAL, &[ideal_residual.norm()]);
+            let difference = text_shapes(output)
+                .find_map(|shape| shape.galley.text().strip_prefix(IDEAL))
+                .and_then(|text| text.split_once(" · |ΔIQ| "))
+                .and_then(|(_, value)| value.strip_suffix(" LSB при PGA 1"))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            let expected = (alpha * (weight - ideal_weight.to_complex())).norm();
+            assert!(
+                (difference - expected).abs() <= 0.005,
+                "{difference} против {expected}"
+            );
+            difference
+        };
+        ui.click("Прогноз остатка 1×", 0);
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_eq!(compare(&output, ideal_weight), 0.0);
+
+        ui.click("Привязать подстановку к позициям установки", 0);
+        ui.fill("Число", "4");
+        ui.fill("Первый угол", "-10,5");
+        ui.click("Привязать подстановку к шагу массы", 0);
+        ui.fill("Шаг массы", "1,5");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_preview_fields(&output, &[(4.5, 349.5)]);
+        let prepared_weight = VibroVector::new(4.5, 349.5_f64.to_radians());
+        assert!((compare(&output, prepared_weight) - 343.08).abs() < 0.1);
     }
 
     #[test]

@@ -3,20 +3,24 @@ use std::io::{
     self,
     Write,
 };
-use std::ops::Range;
+use std::ops::RangeInclusive;
 
 use vibro_receiver::capture_summary::{
     CaptureSummary,
     JOURNAL_TIMELINE_TITLE,
     JournalEntry,
     LOSS_BOUNDARY_NOTE,
+    LossCount,
     NO_KEYPHASOR_INTERVAL,
     SAMPLE_GAPS_TITLE,
+    SELECTED_LOSS_BOUNDARY_NOTE,
+    SELECTED_LOSSES_TITLE,
     SelectedJournalGapSummary,
     SelectedJournalSamples,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_OMITTED_JOURNAL_TRANSITIONS,
+    UNKNOWN_SELECTED_LOSSES,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
@@ -34,7 +38,7 @@ use vibro_receiver::run_estimate::capture::CaptureIssue;
 pub(super) fn write_summary(
     out: &mut impl Write,
     rec: &Recording,
-    window: Option<Range<u64>>,
+    window: Option<RangeInclusive<u64>>,
 ) -> io::Result<()> {
     writeln!(out, "  Принято сэмплов · {}", rec.samples.len())?;
     let summary = rec
@@ -43,12 +47,13 @@ pub(super) fn write_summary(
         .map(|capture| (capture, CaptureSummary::new(capture, &rec.samples)));
     let selected_ticks = window
         .as_ref()
-        .map(|window| (window.start, 0.0..(window.end - window.start) as f64));
+        .map(|window| (*window.start(), 0.0..(window.end() - window.start()) as f64));
     let confirmed = summary
         .as_ref()
         .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
-    let selected_samples =
-        window.map(|ticks| SelectedJournalSamples::new(&rec.samples, ticks.start..=ticks.end, confirmed));
+    let selected_samples = window
+        .as_ref()
+        .map(|ticks| SelectedJournalSamples::new(&rec.samples, ticks.clone(), confirmed));
     if let Some((origin, ticks)) = &selected_ticks {
         let label = selected_journal_coverage_label(*origin, ticks.clone(), confirmed);
         writeln!(out, "  {label}")?;
@@ -58,6 +63,15 @@ pub(super) fn write_summary(
     if let Some(samples) = &selected_samples {
         writeln!(out, "  {}", samples.label())?;
         writeln!(out, "  {}", samples.keyphasor_label(&rec.kp_ticks))?;
+    }
+    if let Some(window) = &window {
+        match summary
+            .as_ref()
+            .and_then(|(_, summary)| summary.selected_losses(window))
+        {
+            Some(losses) => write_losses(out, &losses, SELECTED_LOSSES_TITLE, SELECTED_LOSS_BOUNDARY_NOTE)?,
+            None => writeln!(out, "  {UNKNOWN_SELECTED_LOSSES}")?,
+        }
     }
     let Some((capture, summary)) = &summary else {
         writeln!(
@@ -153,13 +167,12 @@ pub(super) fn write_summary(
     }
     writeln!(out, "  {}", marks.between_label())?;
     if let Some(losses) = summary.losses() {
-        writeln!(out, "  Потери, учтённые журналом в границах записи")?;
-        if losses.iter().any(|loss| loss.crossing_bounds != 0) {
-            writeln!(out, "  {LOSS_BOUNDARY_NOTE}")?;
-        }
-        for loss in losses {
-            writeln!(out, "    {loss}")?;
-        }
+        write_losses(
+            out,
+            &losses,
+            "Потери, учтённые журналом в границах записи",
+            LOSS_BOUNDARY_NOTE,
+        )?;
     } else {
         writeln!(out, "  Число потерь неизвестно")?;
     }
@@ -233,6 +246,22 @@ pub(super) fn write_summary(
     }
     for entry in timeline {
         writeln!(out, "    {entry}")?;
+    }
+    Ok(())
+}
+
+fn write_losses(
+    out: &mut impl Write,
+    losses: &[LossCount],
+    title: &str,
+    boundary_note: &str,
+) -> io::Result<()> {
+    writeln!(out, "  {title}")?;
+    if losses.iter().any(|loss| loss.crossing_bounds != 0) {
+        writeln!(out, "  {boundary_note}")?;
+    }
+    for loss in losses {
+        writeln!(out, "    {loss}")?;
     }
     Ok(())
 }

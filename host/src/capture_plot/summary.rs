@@ -12,11 +12,14 @@ use vibro_receiver::capture_summary::{
     LOSS_BOUNDARY_NOTE,
     LossCount,
     SAMPLE_GAPS_TITLE,
+    SELECTED_LOSS_BOUNDARY_NOTE,
+    SELECTED_LOSSES_TITLE,
     SelectedJournalGapSummary,
     SelectedJournalSamples,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_OMITTED_JOURNAL_TRANSITIONS,
+    UNKNOWN_SELECTED_LOSSES,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
@@ -44,15 +47,15 @@ pub(crate) enum Action {
     ShowCaptureInterval(CaptureMark),
 }
 
-fn show_losses(ui: &mut egui::Ui, losses: &[LossCount], outside: Option<String>) {
-    const TOTAL: &str = "Потери, учтённые журналом в границах записи";
-    if let Some(details) = outside {
-        ui.label(format!("{TOTAL}  │  Потери без привязки к эпохе · {details}"));
-    } else {
-        ui.label(TOTAL);
-    }
+fn show_losses(
+    ui: &mut egui::Ui,
+    losses: &[LossCount],
+    title: impl Into<egui::WidgetText>,
+    boundary_note: &str,
+) {
+    ui.label(title);
     if losses.iter().any(|loss| loss.crossing_bounds != 0) {
-        ui.label(LOSS_BOUNDARY_NOTE);
+        ui.label(boundary_note);
     }
     ui.horizontal_wrapped(|ui| {
         for loss in losses {
@@ -262,6 +265,16 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     if let Some(samples) = &selected_samples {
         ui.label(samples.label());
         ui.label(samples.keyphasor_label(&view.kp_ticks));
+    }
+    if let Some(window) = current {
+        let losses = summary
+            .as_ref()
+            .and_then(|(_, summary)| summary.selected_losses_from_selection(view.start_tick(), window));
+        if let Some(losses) = losses {
+            show_losses(ui, &losses, SELECTED_LOSSES_TITLE, SELECTED_LOSS_BOUNDARY_NOTE);
+        } else {
+            ui.label(UNKNOWN_SELECTED_LOSSES);
+        }
     }
     let Some((capture, summary)) = &summary else {
         ui.label(format!(
@@ -501,10 +514,15 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     }
                     if let Some(losses) = summary.losses() {
                         ui.separator();
-                        let outside = epoch_losses
+                        const TOTAL: &str = "Потери, учтённые журналом в границах записи";
+                        let title = match epoch_losses
                             .as_ref()
-                            .and_then(|losses| loss_details(&losses.outside));
-                        show_losses(ui, &losses, outside);
+                            .and_then(|losses| loss_details(&losses.outside))
+                        {
+                            Some(details) => format!("{TOTAL}  │  Потери без привязки к эпохе · {details}"),
+                            None => TOTAL.into(),
+                        };
+                        show_losses(ui, &losses, title, LOSS_BOUNDARY_NOTE);
                     }
                     interval
                 })

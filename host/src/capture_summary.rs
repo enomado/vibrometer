@@ -159,7 +159,43 @@ impl<'a> CaptureSummary<'a> {
 
     /// У пустой записи нет границ, в которых можно считать потери.
     pub fn losses(&self) -> Option<[LossCount; 5]> {
-        (!self.samples.is_empty()).then(|| count_losses(&self.capture.events, &self.recording_ticks))
+        let (first, last) = (self.samples.first()?, self.samples.last()?);
+        Some(count_losses(&self.capture.events, first.tick, last.tick))
+    }
+
+    /// Счётчики событий журнала в пересечении выделения с тиками записи.
+    /// Для пересекающих край событий сохраняется полный счётчик исходного интервала.
+    pub fn selected_losses(&self, ticks: &RangeInclusive<u64>) -> Option<[LossCount; 5]> {
+        if ticks.is_empty() {
+            return None;
+        }
+        self.selected_losses_in(i128::from(*ticks.start()), i128::from(*ticks.end()))
+    }
+
+    pub fn selected_losses_from_selection(&self, origin: u64, window: &Selection) -> Option<[LossCount; 5]> {
+        if !window.t_from.is_finite() || !window.t_to.is_finite() || window.t_from > window.t_to {
+            return None;
+        }
+        self.selected_losses_in(
+            absolute_selection_tick(origin, window.t_from, f64::ceil),
+            absolute_selection_tick(origin, window.t_to, f64::floor),
+        )
+    }
+
+    fn selected_losses_in(&self, from: i128, to: i128) -> Option<[LossCount; 5]> {
+        if self.capture.journal_coverage.is_none() && self.capture.events.is_empty() {
+            return None;
+        }
+        let first = i128::from(self.samples.first()?.tick);
+        let last = i128::from(self.samples.last()?.tick);
+        if from > last || to < first {
+            return Some(empty_loss_counts());
+        }
+        Some(count_losses(
+            &self.capture.events,
+            from.max(first) as u64,
+            to.min(last) as u64,
+        ))
     }
 
     pub fn omitted_journal_transitions_label(&self) -> String {
@@ -192,7 +228,9 @@ impl<'a> CaptureSummary<'a> {
         let spans: Vec<_> = period_spans(&self.capture.periods).collect();
         let mut within = HashMap::new();
         let mut outside = empty_loss_counts();
-        for (event, losses) in loss_events(&self.capture.events, &self.recording_ticks) {
+        for (event, losses) in
+            loss_events(&self.capture.events).filter(|(span, _)| overlaps_event(&self.recording_ticks, span))
+        {
             let in_recording = contains_event(&self.recording_ticks, &event);
             // Диапазоны сэмплов упорядочены и непересекаются. Свёрнутый счётчик
             // принадлежит эпохе, только если обе границы попадают в один диапазон.
@@ -374,6 +412,18 @@ pub fn selected_journal_coverage_label(
     format!("{TITLE} · {seconds:.9} с · {percent:.2} % окна")
 }
 
+fn absolute_selection_tick(origin: u64, seconds: f64, round: fn(f64) -> f64) -> i128 {
+    let offset = seconds * SYSTIMER_HZ;
+    let nearest = offset.round();
+    // Сохраняем точный тик, если положение графика получено из него.
+    let tick = if nearest / SYSTIMER_HZ == seconds {
+        nearest
+    } else {
+        round(offset)
+    };
+    i128::from(origin).saturating_add(tick as i128)
+}
+
 pub struct SelectedJournalSamples<'a> {
     samples:           &'a [Sample],
     ticks:             Option<RangeInclusive<u64>>,
@@ -401,19 +451,8 @@ impl<'a> SelectedJournalSamples<'a> {
         window: &Selection,
         confirmed_journal: &'a [Range<u64>],
     ) -> Self {
-        let absolute_tick = |seconds: f64, round: fn(f64) -> f64| {
-            let offset = seconds * SYSTIMER_HZ;
-            let nearest = offset.round();
-            // Сохраняем точный тик, если положение графика получено из него.
-            let tick = if nearest / SYSTIMER_HZ == seconds {
-                nearest
-            } else {
-                round(offset)
-            };
-            i128::from(origin).saturating_add(tick as i128)
-        };
-        let from = absolute_tick(window.t_from, f64::ceil).max(0);
-        let to = absolute_tick(window.t_to, f64::floor).min(i128::from(u64::MAX));
+        let from = absolute_selection_tick(origin, window.t_from, f64::ceil).max(0);
+        let to = absolute_selection_tick(origin, window.t_to, f64::floor).min(i128::from(u64::MAX));
         Self {
             samples,
             ticks: (window.t_from.is_finite() && window.t_to.is_finite() && from <= to)
@@ -1390,6 +1429,10 @@ fn confirmed_journal(capture: &RecordingCapture, ticks: &Range<u64>) -> Vec<Rang
 
 pub const LOSS_BOUNDARY_NOTE: &str =
     "В скобках указаны счётчики интервалов, пересекающих границы записи. Их вклад неизвестен.";
+pub const SELECTED_LOSSES_TITLE: &str = "Потери, учтённые журналом в выделении";
+pub const SELECTED_LOSS_BOUNDARY_NOTE: &str =
+    "В скобках указаны полные счётчики интервалов через границы выделения. Их вклад в выделении неизвестен.";
+pub const UNKNOWN_SELECTED_LOSSES: &str = "Число потерь в выделении неизвестно";
 pub const UNKNOWN_OMITTED_JOURNAL_TRANSITIONS: &str = "Пропущено переходов журнала · число неизвестно";
 
 pub struct EpochLosses {
@@ -1400,7 +1443,7 @@ pub struct EpochLosses {
 pub struct LossCount {
     reason:              &'static str,
     total:               u128,
-    /// Счётчик за весь интервал, долю внутри записи восстановить нельзя.
+    /// Счётчик за весь интервал, долю внутри рассматриваемых границ восстановить нельзя.
     pub crossing_bounds: u128,
 }
 
@@ -1447,24 +1490,18 @@ fn empty_loss_counts() -> [LossCount; 5] {
     })
 }
 
-fn loss_events<'a>(
-    events: &'a [CaptureEvent],
-    ticks: &'a Range<u64>,
-) -> impl Iterator<Item = (RangeInclusive<u64>, CaptureLosses)> + 'a {
-    events
-        .iter()
-        .filter_map(|event| {
-            match *event {
-                CaptureEvent::Loss(loss) => {
-                    let mut counts = CaptureLosses::default();
-                    counts.record(loss.kind, loss.count);
-                    Some((loss.first_tick..=loss.last_tick, counts))
-                }
-                CaptureEvent::JournalGap(gap) => Some((gap.first_tick..=gap.last_tick, gap.losses)),
-                CaptureEvent::Transition { .. } => None,
+fn loss_events(events: &[CaptureEvent]) -> impl Iterator<Item = (RangeInclusive<u64>, CaptureLosses)> {
+    events.iter().filter_map(|event| {
+        match *event {
+            CaptureEvent::Loss(loss) => {
+                let mut counts = CaptureLosses::default();
+                counts.record(loss.kind, loss.count);
+                Some((loss.first_tick..=loss.last_tick, counts))
             }
-        })
-        .filter(|(span, _)| overlaps_event(ticks, span))
+            CaptureEvent::JournalGap(gap) => Some((gap.first_tick..=gap.last_tick, gap.losses)),
+            CaptureEvent::Transition { .. } => None,
+        }
+    })
 }
 
 fn overlaps_event(span: &Range<u64>, event: &RangeInclusive<u64>) -> bool {
@@ -1492,10 +1529,15 @@ fn add_losses(counts: &mut [LossCount; 5], losses: CaptureLosses, within_bounds:
     }
 }
 
-fn count_losses(events: &[CaptureEvent], ticks: &Range<u64>) -> [LossCount; 5] {
+/// Для дробных границ `from` округлён вверх, а `to` вниз.
+/// Даже если внутри окна нет целых тиков, его может пересекать интервал потерь.
+fn count_losses(events: &[CaptureEvent], from: u64, to: u64) -> [LossCount; 5] {
     let mut counts = empty_loss_counts();
-    for (event, losses) in loss_events(events, ticks) {
-        add_losses(&mut counts, losses, contains_event(ticks, &event));
+    for (event, losses) in loss_events(events) {
+        let (start, end) = event.into_inner();
+        if end >= from && start <= to {
+            add_losses(&mut counts, losses, start >= from && end <= to);
+        }
     }
     counts
 }

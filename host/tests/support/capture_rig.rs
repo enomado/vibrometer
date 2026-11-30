@@ -438,6 +438,108 @@ pub(super) fn selected_journal_keyphasor_count_cases() -> [(Recording, u64, u64,
     ]
 }
 
+#[allow(dead_code)] // Общий оракул для CLI и графика.
+pub(super) fn selected_journal_loss_count_cases() -> [(Recording, u64, u64, &'static [&'static str]); 5] {
+    let mut rec = recording_with_gain_change();
+    let (from, to) = (BASE + 32_000, BASE + 128_000);
+    let loss = |kind, count, first_tick, last_tick| {
+        CaptureEvent::Loss(CaptureLoss {
+            kind,
+            count,
+            first_tick,
+            last_tick,
+        })
+    };
+    rec.capture.as_mut().unwrap().events = vec![
+        loss(CaptureLossKind::SampleSpi, 11, from - 8_000, from + 8_000),
+        loss(CaptureLossKind::DrdyTimeout, 23, from - 100, to + 100),
+        loss(CaptureLossKind::SampleQueue, 101, from - 1, from - 1),
+        loss(CaptureLossKind::SampleQueue, 2, from, from),
+        loss(CaptureLossKind::SampleSpi, 7, from + 8_000, from + 9_000),
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          from + 16_000,
+            last_tick:           from + 24_000,
+            omitted_transitions: 1,
+            losses:              CaptureLosses {
+                keyphasor_queue: 19,
+                ..CaptureLosses::default()
+            },
+        }),
+        loss(CaptureLossKind::SampleQueue, 3, to, to),
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          to,
+            last_tick:           to + 16_000,
+            omitted_transitions: 1,
+            losses:              CaptureLosses {
+                sample_queue: 13,
+                sample_untimed: 17,
+                ..CaptureLosses::default()
+            },
+        }),
+        loss(CaptureLossKind::SampleQueue, 103, to + 1, to + 1),
+    ];
+    let legacy = legacy_recording(&rec);
+    let mut no_journal = recording_with_gain_change();
+    no_journal.capture.as_mut().unwrap().journal_coverage = None;
+    let unknown = &["Число потерь в выделении неизвестно"];
+    const TITLE: &str = "Потери, учтённые журналом в выделении";
+    const BOUNDARY_NOTE: &str = "В скобках указаны полные счётчики интервалов через границы выделения. Их вклад в выделении неизвестен.";
+    [
+        (
+            rec.clone(),
+            from,
+            to,
+            &[
+                TITLE,
+                BOUNDARY_NOTE,
+                "Очередь сэмплов · 5 (13)",
+                "Очередь меток оборота · 19",
+                "Ошибки RDATA · 7 (11)",
+                "Отсчёты без тика · 0 (17)",
+                "Таймауты DRDY · 0 (23)",
+            ],
+        ),
+        (
+            rec.clone(),
+            from,
+            from,
+            &[
+                TITLE,
+                BOUNDARY_NOTE,
+                "Очередь сэмплов · 2",
+                "Очередь меток оборота · 0",
+                "Ошибки RDATA · 0 (11)",
+                "Отсчёты без тика · 0",
+                "Таймауты DRDY · 0 (23)",
+            ],
+        ),
+        (
+            rec,
+            BASE + REV,
+            BASE + 2 * REV,
+            &[
+                TITLE,
+                "Очередь сэмплов · 0",
+                "Очередь меток оборота · 0",
+                "Ошибки RDATA · 0",
+                "Отсчёты без тика · 0",
+                "Таймауты DRDY · 0",
+            ],
+        ),
+        (legacy, from, to, unknown),
+        (no_journal, from, to, unknown),
+    ]
+}
+
+#[allow(dead_code)] // Общая проверка строк панели и CLI.
+pub(super) fn assert_selected_journal_loss_rows<'a>(rows: impl Iterator<Item = &'a str>, expected: &[&str]) {
+    let rows: Vec<_> = rows
+        .skip_while(|row| !row.starts_with(expected[0]))
+        .take(expected.len())
+        .collect();
+    assert_eq!(rows, expected);
+}
+
 #[allow(dead_code)] // Общая проверка строк CLI и панели сводки.
 pub(super) fn assert_epoch_journal_coverage_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     const PREFIX: &str = "Подтверждённое покрытие журнала · ";
