@@ -11,6 +11,7 @@ use vibro_receiver::capture_summary::{
     JournalEntry,
     LOSS_BOUNDARY_NOTE,
     LossCount,
+    NO_SELECTED_CONFIRMED_PAUSE,
     SAMPLE_GAPS_TITLE,
     SELECTED_LOSS_BOUNDARY_NOTE,
     SELECTED_LOSSES_TITLE,
@@ -230,6 +231,27 @@ fn show_verified_ranges(
         .flatten()
 }
 
+fn show_selected_interval(
+    ui: &mut egui::Ui,
+    label: String,
+    times: Option<Range<f64>>,
+    tooltip: &str,
+) -> Option<Action> {
+    let Some(times) = times else {
+        ui.label(label);
+        return None;
+    };
+    ui.link(&label)
+        .on_hover_text(tooltip)
+        .clicked()
+        .then_some(Action::ShowCaptureInterval(CaptureMark {
+            from: times.start,
+            to: times.end,
+            label,
+            is_warning: true,
+        }))
+}
+
 pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selection>) -> Option<Action> {
     const TITLE: &str = "Целостность всей записи";
     let summary = view
@@ -250,21 +272,14 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
             confirmed,
         ));
         let gap = SelectedJournalGapSummary::new(view.start_tick(), ticks.clone(), confirmed);
-        let label = gap.to_string();
-        let Some(times) = gap.times() else {
-            ui.label(label);
-            return None;
-        };
-        ui.link(&label)
-            .on_hover_text("Показать пробел журнала на графике")
-            .clicked()
-            .then_some(Action::ShowCaptureInterval(CaptureMark {
-                from:       times.start,
-                to:         times.end,
-                label,
-                is_warning: true,
-            }))
+        show_selected_interval(
+            ui,
+            gap.to_string(),
+            gap.times(),
+            "Показать пробел журнала на графике",
+        )
     });
+    let mut selected_pause = None;
     if let Some(samples) = &selected_samples {
         ui.label(samples.label());
         ui.label(samples.keyphasor_label(&view.kp_ticks));
@@ -294,14 +309,28 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         } else {
             ui.label(UNKNOWN_SELECTED_LOSSES);
         }
-        if let Some((_, summary)) = &summary {
-            for row in summary.selected_pause_totals_from_selection(view.start_tick(), window) {
+        if let Some(pauses) = summary
+            .as_ref()
+            .and_then(|(_, summary)| summary.selected_pauses_from_selection(view.start_tick(), window))
+        {
+            for row in pauses.totals {
                 ui.label(row);
+            }
+            if let Some(pause) = pauses.longest {
+                selected_pause = show_selected_interval(
+                    ui,
+                    pause.to_string(),
+                    Some(pause.times()),
+                    "Показать паузу на графике",
+                );
+            } else {
+                ui.label(NO_SELECTED_CONFIRMED_PAUSE);
             }
         } else {
             ui.label(UNKNOWN_SELECTED_PAUSE_TOTALS);
         }
     }
+    let selected_action = selected_gap.or(selected_pause);
     let Some((capture, summary)) = &summary else {
         ui.label(format!(
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {VERIFIED_DURATION} неизвестна"
@@ -313,7 +342,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         ui.label(longest_unconfirmed_journal_range_label(&view.samples, &[]));
         ui.label(UNKNOWN_VERIFIED_COUNTS);
         ui.label(UNKNOWN_EPOCH_KEYPHASOR_COUNTS);
-        return selected_gap;
+        return selected_action;
     };
 
     let coverage = summary.coverage_title();
@@ -572,5 +601,5 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         })
         .body_returned
         .flatten();
-    selected_gap.or(recording_action)
+    selected_action.or(recording_action)
 }

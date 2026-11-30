@@ -1446,6 +1446,44 @@ fn capture_selected_pause_totals_panel() {
 }
 
 #[test]
+fn capture_selected_longest_confirmed_pause_panel() {
+    let (mut rec, cases) = capture_rig::selected_longest_confirmed_pause_fixture();
+    let saved = window_between(BASE, BASE + 4 * REV);
+    rec.selection = Some(saved.clone());
+    let rec = parquet_round_trip(&rec);
+    let duration = seconds(END, BASE);
+    for case in cases {
+        let window = window_between(case.from, case.to);
+        let clicks = case.pause.is_some().then_some(case.label.as_str());
+        let (app, output) = render_with_chart(rec.clone(), false, clicks.as_slice(), |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                duration,
+            );
+        });
+        assert_shown(&output, &case.label);
+        assert_eq!(app.chart.selection.as_ref(), Some(&saved));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        if let Some(ticks) = case.pause {
+            let from = seconds(ticks.start, BASE);
+            let to = seconds(ticks.end, BASE);
+            let mark = app.chart.capture_focus.as_ref().unwrap();
+            assert_eq!(mark.label, case.label);
+            assert!((mark.from - from).abs() < 1e-12);
+            assert!((mark.to - to).abs() < 1e-12);
+            assert!((app.chart.locked_cursor_t.unwrap() - from.midpoint(to)).abs() < 1e-12);
+            assert_shown(&output, "Захват");
+        } else {
+            assert!(app.chart.capture_focus.is_none());
+            assert!(app.chart.locked_cursor_t.is_none());
+        }
+    }
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_panel() {
     let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);

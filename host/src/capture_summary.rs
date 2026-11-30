@@ -1,6 +1,9 @@
 //! Сводка целостности по всей записи для панели и CLI.
 use std::borrow::Cow;
-use std::cmp::Reverse;
+use std::cmp::{
+    Ordering,
+    Reverse,
+};
 use std::collections::{
     BTreeMap,
     HashMap,
@@ -299,38 +302,55 @@ impl<'a> CaptureSummary<'a> {
     }
 
     /// Границы заданы в тиках относительно `origin` и могут быть дробными.
-    pub fn selected_pause_totals(&self, origin: u64, window: Range<f64>) -> Vec<String> {
+    pub fn selected_pauses(&self, origin: u64, window: Range<f64>) -> Option<SelectedPauses> {
         const TITLE: &str = "Паузы захвата в выделении";
         if self.samples.is_empty()
             || (self.capture.journal_coverage.is_none() && self.capture.events.is_empty())
         {
-            return vec![UNKNOWN_SELECTED_PAUSE_TOTALS.into()];
+            return None;
         }
-        let totals = JournalEntry::pause_totals_by(&self.journal_timeline(), |ticks, unknown_end| {
-            let start = relative_tick(origin, ticks.start);
+        let timeline = self.journal_timeline();
+        let mut longest: Option<SelectedPause> = None;
+        let totals = JournalEntry::pause_totals_by(&timeline, |ticks, reason, unknown_end| {
             let end = relative_tick(origin, ticks.end);
-            let from = start.max(window.start);
+            let from = relative_tick(origin, ticks.start).max(window.start);
             let to = end.min(window.end);
+            let span = from..to;
+            if !unknown_end
+                && from < to
+                && longest
+                    .as_ref()
+                    .is_none_or(|previous| compare_selected_spans(&span, &previous.ticks).is_gt())
+            {
+                longest = Some(SelectedPause {
+                    origin,
+                    ticks: span,
+                    reason,
+                });
+            }
             // Известная пауза даёт длительность только при положительном
             // пересечении. Точка внутри паузы с неизвестным концом тоже
             // попадает в счётчик, правая граница паузы исключена.
             (from < to || (unknown_end && from == to && from < end)).then_some(to - from)
         });
-        if totals.is_empty() {
-            return vec![format!("{TITLE} · нет пересечений с паузами журнала")];
-        }
-        totals
-            .into_iter()
-            .map(|total| {
-                let ticks = total.known_duration;
-                let duration = format!("{} тиков ({:.9} с)", format_tick(0, ticks), ticks / SYSTIMER_HZ);
-                format!("{TITLE} · {}", total.details(duration))
-            })
-            .collect()
+        let totals = if totals.is_empty() {
+            vec![format!("{TITLE} · нет пересечений с паузами журнала")]
+        } else {
+            totals
+                .into_iter()
+                .map(|total| {
+                    format!(
+                        "{TITLE} · {}",
+                        total.details(tick_duration_label(total.known_duration))
+                    )
+                })
+                .collect()
+        };
+        Some(SelectedPauses { totals, longest })
     }
 
-    pub fn selected_pause_totals_from_selection(&self, origin: u64, window: &Selection) -> Vec<String> {
-        self.selected_pause_totals(
+    pub fn selected_pauses_from_selection(&self, origin: u64, window: &Selection) -> Option<SelectedPauses> {
+        self.selected_pauses(
             origin,
             selection_tick_offset(window.t_from)..selection_tick_offset(window.t_to),
         )
@@ -500,6 +520,25 @@ fn format_tick(origin: u64, offset: f64) -> String {
     } else {
         format!("{whole}.{fraction:03}")
     }
+}
+
+fn tick_duration_label(ticks: f64) -> String {
+    format!("{} тиков ({:.9} с)", format_tick(0, ticks), ticks / SYSTIMER_HZ)
+}
+
+fn selected_tick_span_label(origin: u64, span: &Range<f64>) -> String {
+    format!(
+        "тики {}–{} · {}",
+        format_tick(origin, span.start),
+        format_tick(origin, span.end),
+        tick_duration_label(span.end - span.start),
+    )
+}
+
+fn compare_selected_spans(a: &Range<f64>, b: &Range<f64>) -> Ordering {
+    (a.end - a.start)
+        .total_cmp(&(b.end - b.start))
+        .then_with(|| b.start.total_cmp(&a.start))
 }
 
 fn confirmed_journal_duration(origin: u64, window: Range<f64>, confirmed_journal: &[Range<u64>]) -> f64 {
@@ -719,11 +758,7 @@ impl SelectedJournalGapSummary {
         let longest = (duration.is_finite() && duration > 0.0)
             .then(|| {
                 unconfirmed_journal_ranges(window, confirmed_journal, |tick| relative_tick(origin, tick))
-                    .max_by(|a, b| {
-                        (a.end - a.start)
-                            .total_cmp(&(b.end - b.start))
-                            .then_with(|| b.start.total_cmp(&a.start))
-                    })
+                    .max_by(compare_selected_spans)
             })
             .flatten();
         Self { origin, longest }
@@ -741,14 +776,38 @@ impl std::fmt::Display for SelectedJournalGapSummary {
         let Some(span) = &self.longest else {
             return write!(f, " · {}", IntervalTicks(0));
         };
-        let duration = span.end - span.start;
+        write!(f, " · {}", selected_tick_span_label(self.origin, span))
+    }
+}
+
+pub struct SelectedPauses {
+    pub totals:  Vec<String>,
+    pub longest: Option<SelectedPause>,
+}
+
+pub struct SelectedPause {
+    origin: u64,
+    ticks:  Range<f64>,
+    reason: CapturePause,
+}
+
+const LONGEST_SELECTED_PAUSE: &str = "Самая длинная пауза с подтверждённым концом в выделении";
+pub const NO_SELECTED_CONFIRMED_PAUSE: &str = "В выделении нет пауз с подтверждённым концом";
+
+impl SelectedPause {
+    pub fn times(&self) -> Range<f64> {
+        self.ticks.start / SYSTIMER_HZ..self.ticks.end / SYSTIMER_HZ
+    }
+}
+
+impl fmt::Display for SelectedPause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            " · тики {}–{} · {} тиков ({:.9} с)",
-            format_tick(self.origin, span.start),
-            format_tick(self.origin, span.end),
-            format_tick(0, duration),
-            duration / SYSTIMER_HZ,
+            "{LONGEST_SELECTED_PAUSE} · {}{} · {}",
+            pause_stage(self.reason),
+            capture_pause_label(self.reason),
+            selected_tick_span_label(self.origin, &self.ticks),
         )
     }
 }
@@ -1065,12 +1124,12 @@ pub struct JournalEntry {
 
 impl JournalEntry {
     pub fn pause_totals(timeline: &[Self]) -> Vec<PauseTotal> {
-        Self::pause_totals_by(timeline, |ticks, _| Some(ticks.end - ticks.start))
+        Self::pause_totals_by(timeline, |ticks, _, _| Some(ticks.end - ticks.start))
     }
 
     fn pause_totals_by<D: Default + AddAssign>(
         timeline: &[Self],
-        duration_in_scope: impl Fn(&Range<u64>, bool) -> Option<D>,
+        mut duration_in_scope: impl FnMut(&Range<u64>, CapturePause, bool) -> Option<D>,
     ) -> Vec<PauseTotal<D>> {
         let mut totals: Vec<PauseTotal<D>> = Vec::new();
         for entry in timeline {
@@ -1082,7 +1141,7 @@ impl JournalEntry {
                 continue;
             };
             let unknown_end = entry.pause_end_unknown.is_some();
-            let Some(duration) = duration_in_scope(&entry.ticks, unknown_end) else {
+            let Some(duration) = duration_in_scope(&entry.ticks, reason, unknown_end) else {
                 continue;
             };
             // Причин немного. Сохраняем порядок их первого появления в журнале.

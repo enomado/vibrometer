@@ -12,6 +12,7 @@ use vibro_receiver::capture_summary::{
     LOSS_BOUNDARY_NOTE,
     LossCount,
     NO_KEYPHASOR_INTERVAL,
+    NO_SELECTED_CONFIRMED_PAUSE,
     SAMPLE_GAPS_TITLE,
     SELECTED_LOSS_BOUNDARY_NOTE,
     SELECTED_LOSSES_TITLE,
@@ -68,9 +69,16 @@ pub(super) fn write_summary(
         writeln!(out, "  {}", samples.keyphasor_label(&rec.kp_ticks))?;
     }
     if let Some((origin, ticks)) = &selected_ticks {
-        if let Some((_, summary)) = &summary {
-            for row in summary.selected_pause_totals(*origin, ticks.clone()) {
+        if let Some(pauses) = summary
+            .as_ref()
+            .and_then(|(_, summary)| summary.selected_pauses(*origin, ticks.clone()))
+        {
+            for row in pauses.totals {
                 writeln!(out, "  {row}")?;
+            }
+            match pauses.longest {
+                Some(pause) => writeln!(out, "  {pause}")?,
+                None => writeln!(out, "  {NO_SELECTED_CONFIRMED_PAUSE}")?,
             }
         } else {
             writeln!(out, "  {UNKNOWN_SELECTED_PAUSE_TOTALS}")?;
