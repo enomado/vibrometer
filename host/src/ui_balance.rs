@@ -8845,6 +8845,48 @@ mod tests {
     }
 
     #[test]
+    fn compare_single_plane_corrections_in_two_plane_preview() {
+        for (moved_sensor, phase) in [(false, 0.0), (true, 90.0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = TwoPlaneRig::single_plane_comparison(phase);
+            let mut ui = two_plane_panel(dir.path(), &rig, moved_sensor, [[0.0; 2]; 4]);
+            ui.screen_height = 1600.0;
+            ui.click("Прогноз остатка 1×", 0);
+            ui.scroll_down("Прогноз остатка 1×");
+            let header = "Сравнение с коррекцией в одной плоскости";
+            ui.click(header, 0);
+            let output = ui.scroll_down(header);
+            let mut rows = text_shapes(&output).map(|shape| shape.galley.text());
+            for (title, mass, expected) in [
+                ("Обе плоскости", None, [0.0, 0.0]),
+                ("Только плоскость 1", Some(5.6), [1.2, 2.4]),
+                ("Только плоскость 2", Some(5.2), [4.8, 2.4]),
+            ] {
+                let row = rows
+                    .find(|row| row.starts_with(title))
+                    .unwrap_or_else(|| panic!("нет {title} при перестановке датчика = {moved_sensor}"));
+                if let Some(mass) = mass {
+                    let load = row.strip_prefix(title).unwrap().strip_prefix(" · ").unwrap();
+                    let (weight, angle) = load.split_once(" г @ ").unwrap();
+                    let weight = weight.parse::<f64>().unwrap();
+                    let angle = angle.strip_suffix('°').unwrap().parse::<f64>().unwrap();
+                    assert!((weight - mass).abs() < 0.03 && (angle - 180.0).abs() < 0.2, "{row}");
+                }
+                for (i, expected) in expected.into_iter().enumerate() {
+                    let row = rows.next().unwrap();
+                    let prefix = format!("Опора {} · ", i + 1);
+                    let (amplitude, _) = row
+                        .strip_prefix(&prefix)
+                        .unwrap()
+                        .split_once(" LSB при PGA 1")
+                        .unwrap();
+                    assert!((amplitude.parse::<f64>().unwrap() - expected).abs() < 0.04, "{row}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn correction_preview_vs_ideal_two_planes() {
         let dir = tempfile::tempdir().unwrap();
         let rig = TwoPlaneRig::new();

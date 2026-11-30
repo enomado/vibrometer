@@ -326,6 +326,31 @@ impl InfluenceMatrix {
         Ok(correction)
     }
 
+    /// Коррекция в каждой плоскости по отдельности с равными весами двух опор.
+    pub fn single_plane_corrections(
+        self,
+        vibration: [VibroVector; 2],
+    ) -> Result<[Correction; 2], BalanceError> {
+        let [v1, v2] = vibration.map(VibroVector::to_complex);
+        let corrections = std::array::from_fn(|plane| {
+            let column = self.0.data.map(|row| row[plane]);
+            // Невырожденная матрица имеет ненулевые столбцы. Масштабируем
+            // столбец перед вычислением квадратов модулей.
+            let scale = column
+                .map(|a| a.re.abs().max(a.im.abs()))
+                .into_iter()
+                .fold(0.0, f64::max);
+            let [a1, a2] = column.map(|a| a / scale);
+            // Проекция −V на столбец A минимизирует |V₁ + A₁W|² + |V₂ + A₂W|².
+            let projected = -(a1.conj() * v1 + a2.conj() * v2);
+            Correction::from_complex((projected / (a1.norm_sqr() + a2.norm_sqr())) / scale)
+        });
+        if corrections.iter().any(|w| !w.mass_g.as_f64().is_finite()) {
+            return Err(BalanceError::NonFiniteCorrection);
+        }
+        Ok(corrections)
+    }
+
     pub fn diagnose(self, runs: &TwoPlaneRuns) -> TwoPlaneDiagnostics {
         diagnose_matrix(runs, &self.0)
     }

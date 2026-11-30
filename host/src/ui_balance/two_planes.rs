@@ -3,7 +3,10 @@ use std::sync::Mutex;
 
 use anyhow::Context as _;
 use eframe::egui;
-use vibro_analysis::balance::influence::InfluenceMatrix;
+use vibro_analysis::balance::influence::{
+    InfluenceMatrix,
+    TrialWeight,
+};
 use vibro_receiver::balancing::TwoPlaneResidualPrediction;
 use vibro_receiver::balancing::report::{
     CALIBRATION_LABELS,
@@ -12,6 +15,7 @@ use vibro_receiver::balancing::report::{
     matrix_conditioning_text,
     plane_contribution_lines,
     prediction_detail_lines,
+    residual_vector_text,
     two_plane_text,
 };
 use vibro_receiver::balancing::session::{
@@ -775,6 +779,10 @@ impl Report {
         }
         loads.show_loads(ui, "Доступные грузы");
         ui.small("При оборотах начального пуска и радиусе установки пробного груза в каждой плоскости.");
+        egui::CollapsingHeader::new("Сравнение с коррекцией в одной плоскости")
+            .show(ui, |ui| self.show_single_plane_comparison(ui))
+            .header_response
+            .on_hover_text("Подбор по минимуму суммы квадратов остатков 1× с равными весами опор.");
         if !loads.is_complete() {
             return None;
         }
@@ -842,6 +850,50 @@ impl Report {
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
                 None
+            }
+        }
+    }
+
+    fn show_single_plane_comparison(&self, ui: &mut egui::Ui) {
+        let calibration = &self.calibration;
+        let initial = calibration.measurements.initial.map(|run| run.vector);
+        let influence = calibration.balance.influence;
+        let single = match influence.single_plane_corrections(initial) {
+            Ok(corrections) => corrections,
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                return;
+            }
+        };
+        let load_title = |plane: usize| {
+            let correction = single[plane];
+            if correction.mass_g.as_f64() == 0.0 {
+                format!("Только плоскость {} · без груза", plane + 1)
+            } else {
+                format!("Только плоскость {} · {correction}°", plane + 1)
+            }
+        };
+        for (title, corrections) in [
+            ("Обе плоскости".into(), calibration.balance.correction.map(Some)),
+            (load_title(0), [Some(single[0]), None]),
+            (load_title(1), [None, Some(single[1])]),
+        ] {
+            ui.strong(title);
+            let installed = corrections.map(|correction| {
+                correction
+                    .filter(|correction| correction.mass_g.as_f64() > 0.0)
+                    .map(|correction| TrialWeight::new(correction.mass_g, correction.angle_rad))
+            });
+            match influence.predict_residual(initial, installed) {
+                Ok(prediction) => {
+                    for (i, (vector, initial)) in prediction.into_iter().zip(initial).enumerate() {
+                        let residual = residual_vector_text(vector, initial.amplitude);
+                        ui.label(format!("Опора {} · {residual}", i + 1));
+                    }
+                }
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                }
             }
         }
     }

@@ -224,11 +224,15 @@ pub(super) fn iq_perturbation(psi: f64, amplitude: f64) -> f64 {
 }
 
 /// Отдельные коэффициент и фаза для пути от каждой плоскости к каждой опоре.
-pub(super) struct TwoPlaneRig([[Rig; 2]; 2]);
+pub(super) struct TwoPlaneRig {
+    paths:     [[Rig; 2]; 2],
+    unbalance: [Mass; 2],
+    pga:       [u8; 2],
+}
 
 impl TwoPlaneRig {
     pub(super) fn new() -> Self {
-        Self([
+        let paths = [
             [
                 Rig {
                     gain:       150.0,
@@ -253,21 +257,49 @@ impl TwoPlaneRig {
                     lag_deg:    14.0,
                 },
             ],
-        ])
+        ];
+        Self {
+            paths,
+            unbalance: UNBALANCE,
+            pga: [8, 4],
+        }
     }
 
     pub(super) fn nearly_singular() -> Self {
-        let [first, _] = Self::new().0;
-        Self([
-            first,
-            [
-                first[0],
-                Rig {
-                    gain: first[1].gain * 1.01,
-                    ..first[1]
-                },
-            ],
-        ])
+        let mut rig = Self::new();
+        let [first, second] = &mut rig.paths;
+        *second = [
+            first[0],
+            Rig {
+                gain: first[1].gain * 1.01,
+                ..first[1]
+            },
+        ];
+        rig
+    }
+
+    #[allow(dead_code)] // Используется тестом панели, но не CLI.
+    pub(super) fn single_plane_comparison(phase_deg: f64) -> Self {
+        Self {
+            paths:     [[2.0, 1.0], [1.0, 2.0]].map(|row| {
+                row.map(|gain| {
+                    Rig {
+                        gain,
+                        sensor_deg: 0.0,
+                        lag_deg: phase_deg,
+                    }
+                })
+            }),
+            unbalance: [4.0, 2.0].map(|grams| {
+                Mass {
+                    grams,
+                    angle_deg: 0.0,
+                }
+            }),
+            // При малом 1× больший PGA уменьшает погрешность квантования,
+            // после нормировки остаются заданные 10 и 8 LSB при PGA 1.
+            pga: [64, 32],
+        }
     }
 
     pub(super) fn run(
@@ -280,7 +312,7 @@ impl TwoPlaneRig {
         let signal = |support: [Rig; 2], scatter: f64, psi: f64| {
             let mean: f64 = support
                 .into_iter()
-                .zip(UNBALANCE)
+                .zip(self.unbalance)
                 .zip(extra)
                 .map(|((rig, unbalance), load)| {
                     rig.displacement(&[unbalance], psi)
@@ -289,20 +321,21 @@ impl TwoPlaneRig {
                 .sum();
             mean + iq_perturbation(psi, scatter)
         };
-        let [first, second] = self.0;
+        let [first, second] = self.paths;
+        let [first_pga, second_pga] = self.pga;
         let [scatter_first, scatter_second] = iq_scatter;
         let mut recordings = if moved_sensor {
             vec![
-                recording(8, &format!("{number:03}.parquet"), 5, |psi| {
+                recording(first_pga, &format!("{number:03}.parquet"), 5, |psi| {
                     [signal(first, scatter_first, psi), 0.0]
                 }),
                 // Другое начало записи и другой PGA. Фазы по-прежнему связаны общей меткой.
-                recording(4, &format!("{:03}.parquet", number + 1), 16, |psi| {
+                recording(second_pga, &format!("{:03}.parquet", number + 1), 16, |psi| {
                     [signal(second, scatter_second, psi), 0.0]
                 }),
             ]
         } else {
-            vec![recording(8, &format!("{number:03}.parquet"), 5, |psi| {
+            vec![recording(first_pga, &format!("{number:03}.parquet"), 5, |psi| {
                 [
                     signal(first, scatter_first, psi),
                     signal(second, scatter_second, psi),
