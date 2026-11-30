@@ -209,6 +209,40 @@ impl RunRef {
         };
         format!("{} · {channel}", self.label())
     }
+
+    fn overlap(&self, other: &Self) -> Option<Selection> {
+        if self.filename != other.filename {
+            return None;
+        }
+        let t_from = self.window.t_from.max(other.window.t_from);
+        let t_to = self.window.t_to.min(other.window.t_to);
+        // Общая граница допустима. Для предупреждения нужен интервал положительной длины.
+        (t_from < t_to).then_some(Selection { t_from, t_to })
+    }
+}
+
+pub fn overlapping_run_windows<'a>(
+    runs: impl IntoIterator<Item = (&'a str, &'a RunRef, Channel)>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut seen: Vec<(&str, &RunRef, Channel)> = Vec::new();
+    for (role, run, channel) in runs {
+        for &(previous_role, previous, previous_channel) in &seen {
+            if channel == previous_channel
+                && let Some(overlap) = run.overlap(previous)
+            {
+                warnings.push(format!(
+                    "Пересечение окон пусков · {previous_role} ({}) и {role} ({}) · общий интервал {:.6}–{:.6} с",
+                    previous.source_label(channel),
+                    run.source_label(channel),
+                    overlap.t_from,
+                    overlap.t_to,
+                ));
+            }
+        }
+        seen.push((role, run, channel));
+    }
+    warnings
 }
 
 pub fn check_distinct<'a>(runs: impl IntoIterator<Item = &'a RunRef>) -> anyhow::Result<()> {
@@ -429,6 +463,14 @@ impl RunRefs {
                 ]
             }
         }
+    }
+
+    pub fn assignments<'a>(
+        &'a self,
+        role: &'a str,
+        acquisition: Acquisition,
+    ) -> [(&'a str, &'a RunRef, Channel); 2] {
+        self.sources(acquisition).map(|(run, channel)| (role, run, channel))
     }
 
     pub fn measure(

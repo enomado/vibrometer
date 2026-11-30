@@ -56,6 +56,7 @@ use super::{
     run_row,
     show_iq_warning,
     show_rpm_warning,
+    show_run_overlaps,
     show_saturation_warning,
     show_status,
     show_trial_response,
@@ -74,6 +75,16 @@ struct RunSlots {
 }
 
 impl RunSlots {
+    fn sources(&self, acquisition: Acquisition) -> [Option<(&RunRef, Channel)>; 2] {
+        let first = self.first.assigned.as_ref();
+        match acquisition {
+            Acquisition::Together => [Channel::Ch0, Channel::Ch1].map(|channel| first.map(|run| (run, channel))),
+            Acquisition::MoveSensor(channel) => {
+                [first, self.second.assigned.as_ref()].map(|run| run.map(|run| (run, channel)))
+            }
+        }
+    }
+
     fn is_ready(&self, acquisition: Acquisition) -> bool {
         self.first.assigned.is_some()
             && (acquisition == Acquisition::Together || self.second.assigned.is_some())
@@ -390,6 +401,21 @@ impl Panel {
             }
             self.status = None;
         }
+        let mut control = self.control.sources(self.acquisition);
+        if control == [None, None]
+            && let Some((entry, _)) = self.history.selected()
+        {
+            control = entry.runs.sources(self.acquisition).map(Some);
+        }
+        let sources = self.calibration.each_ref().map(|slots| slots.sources(self.acquisition));
+        let assignments = CALIBRATION_LABELS
+            .into_iter()
+            .zip(sources)
+            .chain([("Контрольный", control)]);
+        let assigned = assignments.flat_map(|(role, sources)| {
+            sources.into_iter().flatten().map(move |(run, channel)| (role, run, channel))
+        });
+        show_run_overlaps(ui, assigned);
         ui.label("Пробный груз ставьте только в указанной плоскости. Углы — от метки против вращения. Сохраняйте радиус установки в каждой плоскости.");
         if calibration_changed {
             self.sessions.calibration_changed();

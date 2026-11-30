@@ -20,6 +20,7 @@ use vibro_analysis::balance::influence::{
     InfluenceMatrix,
     TrialWeight,
 };
+use vibro_receiver::balancing::report::CALIBRATION_LABELS;
 use vibro_receiver::balancing::session::{
     Acquisition,
     ControlIndex,
@@ -35,6 +36,7 @@ use vibro_receiver::balancing::session::{
     TwoPlaneSession,
     check_distinct,
     installed_weights,
+    overlapping_run_windows,
 };
 use vibro_receiver::balancing::uncertainty::{
     AdjacentControlComparison,
@@ -234,14 +236,14 @@ impl RunNumbers {
     ) -> anyhow::Result<[RunMeasurement; 2]> {
         match self {
             Self::Together(num) => {
-                let (runs, window) = read_run(dir, num, [Channel::Ch0, Channel::Ch1], rpm_match)?;
-                print_run(num, " · опора 1/ch0", 1, &window, runs[0]);
-                print_run(num, " · опора 2/ch1", 2, &window, runs[1]);
+                let (runs, source) = read_run(dir, num, [Channel::Ch0, Channel::Ch1], rpm_match)?;
+                print_run(num, " · опора 1/ch0", 1, &source.window, runs[0]);
+                print_run(num, " · опора 2/ch1", 2, &source.window, runs[1]);
                 Ok(runs)
             }
             Self::Separate([first, second]) => {
-                let first = measure(dir, first, channel, rpm_match, " · опора 1", 1)?;
-                let second = measure(dir, second, channel, rpm_match, " · опора 2", 2)?;
+                let (first, _) = measure(dir, first, channel, rpm_match, " · опора 1", 1)?;
+                let (second, _) = measure(dir, second, channel, rpm_match, " · опора 2", 2)?;
                 Ok([first, second])
             }
         }
@@ -259,7 +261,7 @@ fn read_run<const N: usize>(
     num: u32,
     channels: [Channel; N],
     rpm_match: Option<RpmMatch>,
-) -> anyhow::Result<([RunMeasurement; N], Selection)> {
+) -> anyhow::Result<([RunMeasurement; N], RunRef)> {
     let path = dir.join(format!("{num:03}.parquet"));
     let rec = try_load_recording(&path, None)?;
     anyhow::ensure!(!rec.samples.is_empty(), "в {} нет сэмплов", path.display());
@@ -292,7 +294,11 @@ fn read_run<const N: usize>(
             window.t_from, window.t_to
         );
     }
-    Ok((runs, window))
+    let source = RunRef {
+        filename: rec.filename,
+        window,
+    };
+    Ok((runs, source))
 }
 
 fn print_matched_windows(
@@ -341,10 +347,16 @@ fn measure(
     rpm_match: Option<RpmMatch>,
     label_suffix: &str,
     support: u8,
-) -> anyhow::Result<RunMeasurement> {
-    let ([run], window) = read_run(dir, num, [channel], rpm_match)?;
-    print_run(num, label_suffix, support, &window, run);
-    Ok(run)
+) -> anyhow::Result<(RunMeasurement, RunRef)> {
+    let ([run], source) = read_run(dir, num, [channel], rpm_match)?;
+    print_run(num, label_suffix, support, &source.window, run);
+    Ok((run, source))
+}
+
+fn print_run_overlaps<'a>(assignments: impl IntoIterator<Item = (&'a str, &'a RunRef, Channel)>) {
+    for warning in overlapping_run_windows(assignments) {
+        eprintln!("ВНИМАНИЕ · {warning}");
+    }
 }
 
 fn print_run(num: u32, label_suffix: &str, support: u8, window: &Selection, run: RunMeasurement) {
@@ -482,18 +494,22 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         args.trial_angle.expect("угол обязателен"),
     )?;
     let channel = args.channel.into();
-    let initial = measure(dir, initial, channel, None, "", 1)?;
+    let (initial, initial_source) = measure(dir, initial, channel, None, "", 1)?;
     let rpm_match = args.match_rpm.then_some(RpmMatch {
         reference:    initial.rpm,
         list_windows: args.list_windows,
     });
-    let with_trial = measure(dir, with_trial, channel, rpm_match, "", 1)?;
+    let (with_trial, trial_source) = measure(dir, with_trial, channel, rpm_match, "", 1)?;
     print_trial_response(format_args!("Пробный пуск · опора 1"), &initial, &with_trial);
-    let result = balance_1plane(&initial, &with_trial, trial)?;
     let control = args
         .control
         .map(|num| measure(dir, num, channel, rpm_match, " · контрольный пуск", 1))
         .transpose()?;
+    let assignments = [("Начальный", &initial_source), ("Пробный", &trial_source)]
+        .into_iter()
+        .chain(control.as_ref().map(|(_, source)| ("Контрольный", source)));
+    print_run_overlaps(assignments.map(|(role, run)| (role, run, channel)));
+    let result = balance_1plane(&initial, &with_trial, trial)?;
     let installed = (!args.installed.is_empty()).then_some(args.installed.as_slice());
     let calibration = OnePlaneCalibration {
         initial,
@@ -502,7 +518,7 @@ fn one_plane(dir: &Path, args: OnePlaneArgs) -> anyhow::Result<()> {
         balance: result,
     };
     print_one_plane_calibration(&calibration);
-    if let Some(control) = control {
+    if let Some((control, _)) = control {
         print_one_plane_control(&calibration, &control, installed)?;
     }
     Ok(())
@@ -554,6 +570,11 @@ fn replay_one_plane(dir: &Path, name: &str, file: SessionFile, show_history: boo
             Ok((label, run, measurement, installed))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let assignments = [("Начальный", &setup.initial), ("Пробный", &setup.with_trial)]
+        .into_iter()
+        .chain(controls.iter().map(|(role, run, _, _)| (role.as_str(), *run)));
+    print_run_overlaps(assignments.map(|(role, run)| (role, run, setup.channel)));
 
     println!("Одноплоскостной сеанс · {name}");
     println!("Коэффициент влияния сверён по закреплённым окнам");
@@ -790,6 +811,12 @@ fn replay_two_plane(dir: &Path, name: &str, file: SessionFile, show_history: boo
             Ok((label, run, control, installed))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let assignments = CALIBRATION_LABELS
+        .into_iter()
+        .zip(&setup.calibration)
+        .chain(controls.iter().map(|(role, run, _, _)| (role.as_str(), *run)));
+    print_run_overlaps(assignments.flat_map(|(role, run)| run.assignments(role, setup.acquisition)));
 
     println!("Двухплоскостной сеанс · {name}");
     println!("Четыре коэффициента матрицы влияния сверены по закреплённым окнам");

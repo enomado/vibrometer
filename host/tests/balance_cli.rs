@@ -275,6 +275,91 @@ fn replay_operator_report_conflicts_with_history() {
     }
 }
 
+#[test]
+fn balance_overlapping_run_windows_one_plane() {
+    use std::f64::consts::TAU;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut rec = recording(2, "010.parquet", 5, |phase| {
+        let amplitude = if phase < 13.0 * TAU { 400.0 } else { 850.0 };
+        [amplitude * phase.cos(), 0.0]
+    });
+    let run = |t_from, t_to| RunRef::capture(&rec, Some(&Selection { t_from, t_to })).unwrap();
+    let mut setup = OnePlaneSetup {
+        initial: run(0.04, 0.26),
+        with_trial: run(0.20, 0.44),
+        control: Some(run(0.40, 0.58)),
+        channel: Channel::Ch0,
+        trial: Load::parse("3", "60").unwrap(),
+    };
+    let adjacent = run(0.26, 0.40);
+    rec.selection = Some(setup.initial.window.clone());
+    write_parquet(&dir.join(&rec.filename), &rec);
+    let replay = |setup: &OnePlaneSetup, extra| {
+        let calibration = setup.calibrate(None, |run| run.measure_parquet(dir, setup.channel)).unwrap();
+        session_rig::write_session(dir, &OnePlaneSession {
+            setup: setup.clone(),
+            influence: calibration.balance.influence.components(),
+            history: Default::default(),
+        });
+        let mut args = vec!["replay-one-plane", session_rig::NAME];
+        args.extend(extra);
+        cli(dir, &args)
+    };
+    let assert_overlaps = |output: &str| {
+        let rows: Vec<_> = output.lines().filter(|line| line.contains("Пересечение окон пусков")).collect();
+        assert_eq!(rows.len(), 2, "{output}");
+        assert!(rows[0].contains("Начальный") && rows[0].contains("Пробный"));
+        assert!(rows[0].ends_with("0.200000–0.260000 с"));
+        assert!(rows[1].contains("Пробный") && rows[1].contains("Контрольный"));
+        assert!(rows[1].ends_with("0.400000–0.440000 с"));
+        assert!(rows.iter().all(|row| row.contains("010.parquet") && row.contains("ch0")));
+    };
+    let output = replay(&setup, &[] as &[&str]);
+    assert_overlaps(&String::from_utf8(output.stderr.clone()).unwrap());
+    assert!(assert_success(output).contains("Докоррекция"));
+    let report = assert_success(replay(&setup, &["--operator-report"]));
+    assert_overlaps(&report);
+
+    setup.with_trial = adjacent;
+    let output = replay(&setup, &[] as &[&str]);
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert!(assert_success(output).contains("Докоррекция"));
+
+    rec.selection = Some(setup.with_trial.window.clone());
+    write_parquet(&dir.join("011.parquet"), &rec);
+    let output = one_plane_cli(dir, "11", &["--control", "10"]);
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(stderr.contains("Пересечение окон пусков") && stderr.contains("Контрольный"), "{stderr}");
+    assert!(assert_success(output).contains("Докоррекция"));
+}
+
+#[test]
+fn balance_overlapping_run_windows_two_support_channels() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = two_plane_session_fixture(dir, Acquisition::Together);
+    let replay = || cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME]);
+    let output = replay();
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Пересечение окон пусков"));
+    let stdout = assert_success(output);
+    assert!(stdout.contains(&session.setup.calibration[0].first.source_label(Channel::Ch0)));
+    assert!(stdout.contains(&session.setup.calibration[0].first.source_label(Channel::Ch1)));
+
+    let mut overlap = session.setup.calibration[0].clone();
+    overlap.first.window.t_from += 0.02;
+    session.history.entries[0].runs = overlap;
+    session.history.selected = Some(ControlIndex(0));
+    write_two_plane_session(dir, &session);
+    let output = replay();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    let rows: Vec<_> = stderr.lines().filter(|line| line.contains("Пересечение окон пусков")).collect();
+    assert_eq!(rows.len(), 2, "{stderr}");
+    assert!(rows[0].contains("ch0") && rows[1].contains("ch1"), "{stderr}");
+    assert!(assert_success(output).contains("Докоррекция"));
+}
+
 const RUN_INTERVALS_PREFIX: &str = "Интервалы 1× по диску IQ · ";
 
 fn select_saved_window(dir: &Path, run: &RunRef) {

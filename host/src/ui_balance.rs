@@ -27,6 +27,7 @@ use vibro_receiver::balancing::session::{
     SessionFile,
     SessionName,
     check_distinct,
+    overlapping_run_windows,
 };
 use vibro_receiver::balancing::uncertainty::{
     RunIqIntervals,
@@ -613,6 +614,17 @@ impl BalancePanel {
             }
             self.status = None;
         }
+        let control = self.control.assigned.as_ref().or_else(|| {
+            self.history.selected().map(|(entry, _)| &entry.runs)
+        });
+        let assignments = [
+            ("Начальный", self.initial.assigned.as_ref()),
+            ("Пробный", self.with_trial.assigned.as_ref()),
+            ("Контрольный", control),
+        ];
+        show_run_overlaps(ui, assignments.into_iter().filter_map(|(role, run)| {
+            Some((role, run?, self.channel))
+        }));
         ui.label(format!("{LOAD_ANGLE_CONVENTION} Сохраняйте радиус установки."));
         if calibration_changed {
             self.sessions.calibration_changed();
@@ -906,6 +918,15 @@ fn show_run(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
     .on_hover_text(format!("{intervals}\nРазброс по оборотам · {run}"));
     ui.small(format!("Запас ADS1256 · {} LSB АЦП", run.adc_headroom.remaining_lsb()))
         .on_hover_text(run.adc_headroom.to_string());
+}
+
+fn show_run_overlaps<'a>(
+    ui: &mut egui::Ui,
+    assignments: impl IntoIterator<Item = (&'a str, &'a RunRef, Channel)>,
+) {
+    for warning in overlapping_run_windows(assignments) {
+        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    }
 }
 
 fn show_iq_warning(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
@@ -3222,6 +3243,55 @@ mod tests {
         let output = ui.frame(Vec::new());
         assert!(!text_shapes(&output).any(|shape| shape.galley.job.text == short_label));
         assert_eq!(ui.app.balance.with_trial.assigned.as_ref().unwrap().window, short);
+    }
+
+    #[test]
+    fn balance_overlapping_run_windows_in_panel() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let rec = rig::recording(2, "010.parquet", 5, |phase| [900.0 * phase.cos(), 600.0 * phase.sin()]);
+        let path = dir.join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        let window = |t_from, t_to| Some(Selection { t_from, t_to });
+        let warnings = |output: &egui::FullOutput| {
+            text_shapes(output)
+                .map(|shape| shape.galley.text())
+                .filter(|line| line.starts_with("Пересечение окон пусков"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        ui.click("Балансировка", 0);
+        ui.view_run(0, window(0.04, 0.26));
+        ui.click("Назначить", 0);
+        ui.view_run(0, window(0.20, 0.44));
+        ui.click("Назначить", 1);
+        ui.view_run(0, window(0.40, 0.58));
+        ui.click("Назначить", 2);
+        let rows = warnings(&ui.frame(Vec::new()));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].ends_with("0.200000–0.260000 с"));
+        assert!(rows[1].ends_with("0.400000–0.440000 с"));
+        ui.view_run(0, window(0.26, 0.40));
+        ui.click("Назначить", 1);
+        assert!(warnings(&ui.frame(Vec::new())).is_empty());
+
+        ui.click("Две плоскости", 0);
+        ui.view_run(0, window(0.04, 0.26));
+        ui.click("Назначить", 0);
+        let output = ui.frame(Vec::new());
+        assert!(warnings(&output).is_empty());
+        for support in ["Опора 1 · ch0 · 1×", "Опора 2 · ch1 · 1×"] {
+            assert!(text_shapes(&output).any(|shape| shape.galley.text().starts_with(support)));
+        }
+        ui.view_run(0, window(0.20, 0.44));
+        ui.click("Назначить", 1);
+        let rows = warnings(&ui.frame(Vec::new()));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].contains("ch0") && rows[1].contains("ch1"), "{rows:?}");
     }
 
     #[test]

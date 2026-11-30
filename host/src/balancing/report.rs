@@ -27,6 +27,7 @@ use super::session::{
     TwoPlaneSetup,
     check_distinct,
     installed_weights,
+    overlapping_run_windows,
 };
 use super::uncertainty::{
     AdjacentControlComparison,
@@ -247,6 +248,12 @@ pub fn one_plane_text(
         writeln!(text, "Докоррекция · {}°", result.trim).unwrap();
         writeln!(text, "{}", result.uncertainty).unwrap();
     }
+    let assignments = [("Начальный", &setup.initial), ("Пробный", &setup.with_trial)]
+        .into_iter()
+        .chain(control.map(|entry| ("Контрольный", entry.runs)));
+    for warning in overlapping_run_windows(assignments.map(|(role, run)| (role, run, channel))) {
+        writeln!(text, "ВНИМАНИЕ · {warning}").unwrap();
+    }
     text
 }
 
@@ -347,6 +354,14 @@ pub fn two_plane_text(
             writeln!(text, "Докоррекция в плоскости {} · {trim}°", i + 1).unwrap();
             writeln!(text, "{}", result.measured.uncertainty[i]).unwrap();
         }
+    }
+    let assignments = CALIBRATION_LABELS
+        .into_iter()
+        .zip(&setup.calibration)
+        .chain(control.map(|entry| ("Контрольный", entry.runs)));
+    let sources = assignments.flat_map(|(role, run)| run.assignments(role, acquisition));
+    for warning in overlapping_run_windows(sources) {
+        writeln!(text, "ВНИМАНИЕ · {warning}").unwrap();
     }
     text
 }
