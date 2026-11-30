@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::balance::influence::Correction;
@@ -31,6 +33,7 @@ use vibro_receiver::balancing::uncertainty::{
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
+use vibro_types::AngleDeg;
 
 use super::{
     LoadFields,
@@ -271,6 +274,63 @@ pub(super) fn recommended_load(correction: Correction) -> Option<Load> {
             angle_deg: correction.angle_deg(),
         }
     })
+}
+
+#[derive(Default)]
+pub(super) struct MountingPositions {
+    enabled: bool,
+    count:   String,
+    first:   String,
+}
+
+impl MountingPositions {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.enabled, "Привязать подстановку к позициям установки");
+        if self.enabled {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Число позиций");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.count)
+                        .desired_width(65.0)
+                        .hint_text("Число"),
+                );
+                ui.label("Угол первой от метки");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.first)
+                        .desired_width(65.0)
+                        .hint_text("Первый угол"),
+                );
+                ui.label("°");
+            });
+        }
+    }
+
+    pub(super) fn place(&self, mut load: Load) -> anyhow::Result<Load> {
+        if !self.enabled {
+            return Ok(load);
+        }
+        let count: NonZeroU32 = self
+            .count
+            .trim()
+            .parse()
+            .context("Введите целое число позиций больше нуля")?;
+        let first: f64 = self
+            .first
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .context("Введите угол первой позиции в градусах")?;
+        anyhow::ensure!(first.is_finite(), "Угол первой позиции должен быть конечным");
+
+        let first = first.rem_euclid(360.0);
+        let count = f64::from(count.get());
+        let step = 360.0 / count;
+        // За последней позицией снова идёт первая. При равном расстоянии берём следующую по углу.
+        let from_first = (load.angle_deg.as_f64() - first).rem_euclid(360.0);
+        let position = (from_first / step).round() % count;
+        load.angle_deg = AngleDeg::new((first + position * step).rem_euclid(360.0));
+        Ok(load)
+    }
 }
 
 impl<const N: usize> Default for InstalledFields<N> {

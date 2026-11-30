@@ -62,6 +62,7 @@ use self::controls::{
     DraftControl,
     History,
     InstalledFields,
+    MountingPositions,
     PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
     TRANSFER_PREVIEW_STATUS,
@@ -357,8 +358,9 @@ impl From<&Load> for LoadFields {
 
 #[derive(Default)]
 struct ResidualPreview {
-    open: bool,
-    load: LoadFields,
+    open:      bool,
+    load:      LoadFields,
+    positions: MountingPositions,
 }
 
 struct Report {
@@ -1144,7 +1146,7 @@ impl Report {
         ui.label(balance.uncertainty.to_string());
         ui.small("Снимите пробный груз и установите корректирующий перед контрольным пуском.");
         let transferred = if preview.open
-            && let Some((load, prediction)) = self.show_residual_preview(ui, &mut preview.load)
+            && let Some((load, prediction)) = self.show_residual_preview(ui, preview)
         {
             let installed = [vec![load]];
             fields.fill(&installed);
@@ -1178,7 +1180,7 @@ impl Report {
     fn show_residual_preview(
         &self,
         ui: &mut egui::Ui,
-        load: &mut LoadFields,
+        preview: &mut ResidualPreview,
     ) -> Option<(Load, OnePlaneResidualPrediction)> {
         let OnePlaneCalibration {
             initial,
@@ -1186,10 +1188,20 @@ impl Report {
             trial,
             balance,
         } = &self.calibration;
-        if let Some(recommended) = recommended_load(balance.correction)
-            && ui.button(PREFILL_PREVIEW_LABEL).clicked()
-        {
-            *load = LoadFields::from(&recommended);
+        preview.positions.show(ui);
+        let load = &mut preview.load;
+        if let Some(recommended) = recommended_load(balance.correction) {
+            match preview.positions.place(recommended) {
+                Ok(recommended) => {
+                    if ui.button(PREFILL_PREVIEW_LABEL).clicked() {
+                        *load = LoadFields::from(&recommended);
+                    }
+                }
+                Err(error) => {
+                    ui.add_enabled(false, egui::Button::new(PREFILL_PREVIEW_LABEL));
+                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                }
+            }
         }
         trial_fields(ui, "Доступный груз", &mut load.mass, &mut load.angle);
         ui.small("При оборотах начального пуска и радиусе установки пробного груза.");
@@ -5261,6 +5273,89 @@ mod tests {
             serde_json::to_value(ui.app.balance.installed.parse().unwrap()).unwrap(),
             serde_json::to_value(installed).unwrap(),
         );
+    }
+
+    #[test]
+    fn correction_preview_mounting_angles_one_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = one_plane_preview_panel(dir.path(), 24.0);
+        ui.screen_height = 1200.0;
+        let masses = [
+            PREVIEW_UNBALANCE,
+            Mass {
+                grams:     4.0,
+                angle_deg: 349.5,
+            },
+        ];
+        let path = dir.path().join("012.parquet");
+        write_parquet(&path, &PREVIEW_RIG.recording(&masses, 8, "012.parquet"));
+        ui.app
+            .shared
+            .lock()
+            .unwrap()
+            .recordings
+            .push(load_recording(&path, None));
+        ui.view_run(
+            2,
+            Some(Selection {
+                t_from: 0.1,
+                t_to:   0.3,
+            }),
+        );
+        ui.click("Назначить", 2);
+        ui.app
+            .balance
+            .installed
+            .fill(&[vec![Load::parse("3.5", "25").unwrap()]]);
+        ui.click("Рассчитать", 0);
+        let before = ui.copy_balance_result();
+
+        ui.click("Прогноз остатка 1×", 0);
+        ui.click("Привязать подстановку к позициям установки", 0);
+        ui.fill("Число", "0");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_shown_amplitudes(&output, "Прогноз 1× · ", &[]);
+        assert!(
+            text_shapes(&output)
+                .any(|shape| shape.galley.text() == "Введите целое число позиций больше нуля")
+        );
+        ui.fill("0", "4");
+
+        let [_, (load, amplitude, radius)] =
+            [("Первый угол", "290", 20.0_f64), ("290", "-10,5", 349.5)].map(|(field, input, angle)| {
+                ui.fill(field, input);
+                let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+                let load = &ui.app.balance.preview.load;
+                let load = Load::parse(&load.mass, &load.angle).unwrap();
+                assert_eq!(load.angle_deg, AngleDeg::new(angle));
+                let report = ui.app.balance.report.as_ref().unwrap();
+                assert_eq!(load.mass_g, report.calibration.balance.correction.mass_g);
+                // При расчётной массе остаток — хорда между идеальным и фактическим грузом.
+                let amplitude = 1200.0 * ((angle - 20.0) / 2.0).to_radians().sin().abs();
+                // Из девяти полных оборотов шесть дают ненулевое отклонение от среднего.
+                let sample_factor = (6.0_f64 / 8.0).sqrt();
+                let ratio = 4.0 / 3.0;
+                let relative = (angle - PREVIEW_TRIAL.angle_deg).to_radians();
+                let radius = sample_factor
+                    * (24.0 * (1.0 - ratio * relative.cos()).hypot(ratio * relative.sin()) + 12.0 * ratio);
+                assert_shown_amplitudes(&output, "Прогноз 1× · ", &[amplitude]);
+                assert_prediction_interval(&output, "Интервал амплитуды · ", amplitude, radius);
+                (load, amplitude, radius)
+            });
+        assert_eq!(ui.copy_balance_result(), before);
+        ui.click(TRANSFER_PREVIEW_LABEL, 0);
+        let report = ui.app.balance.report.as_ref().unwrap();
+        let draft = report.control.as_ref().unwrap();
+        let installed = ui.app.balance.installed.parse().unwrap();
+        for loads in [&installed, draft.installed.as_ref().unwrap()] {
+            assert_eq!(loads[0].len(), 1);
+            assert_eq!(loads[0][0].angle_deg, load.angle_deg);
+            assert_eq!(loads[0][0].mass_g, load.mass_g);
+        }
+        let prediction = draft.result.expected.unwrap().residual;
+        assert!((prediction.vector.amplitude - amplitude).abs() < 0.1);
+        assert!((prediction.spread - radius).abs() < 0.1);
+        assert!((draft.result.run.vector.amplitude - amplitude).abs() < 0.1);
     }
 
     #[test]
