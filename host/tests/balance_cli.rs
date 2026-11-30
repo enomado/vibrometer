@@ -392,7 +392,7 @@ fn assert_run_iq_intervals(output: &str, source: &str, expected: &str) {
 }
 
 #[test]
-fn balance_partial_window_report_replay_and_direct() {
+fn balance_run_evaluated_fraction_report_replay_and_direct() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let session = session_rig::write_partial_window_fixture(dir);
@@ -411,7 +411,11 @@ fn balance_partial_window_report_replay_and_direct() {
         select_saved_window(dir, run);
     }
     let direct = assert_success(one_plane_cli(dir, "11", &["--channel", "ch1", "--control", "13"]));
-    for ((role, run, direct_label), edges) in runs.into_iter().zip(session_rig::PARTIAL_WINDOW_REPORT_EDGES) {
+    for (((role, run, direct_label), edges), evaluated) in runs
+        .into_iter()
+        .zip(session_rig::PARTIAL_WINDOW_REPORT_EDGES)
+        .zip(session_rig::EVALUATED_WINDOW_REPORTS)
+    {
         let saved_label = format!("{role} · {} · ", run.source_label(session.setup.channel));
         for (output, label) in [
             (&replay, saved_label.as_str()),
@@ -419,13 +423,72 @@ fn balance_partial_window_report_replay_and_direct() {
             (&direct, direct_label),
         ] {
             let row = output.lines().find(|row| row.starts_with(label)).expect(output);
-            assert!(row.contains(edges), "ожидалось {edges}\n{row}");
+            assert!(row.contains(&format!("{evaluated} · {edges}")), "{row}");
         }
     }
     for (output, count) in [(&replay, 3), (&history, 4), (&direct, 3)] {
         assert_eq!(output.matches("Вне оценки 1×").count(), count, "{output}");
+        assert_eq!(output.matches("В оценке 1×").count(), count, "{output}");
     }
     assert!(!replay.contains("012.parquet"), "{replay}");
+}
+
+#[test]
+fn balance_run_evaluated_fraction_report_two_supports() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let acquisition = Acquisition::MoveSensor(Channel::Ch0);
+    let session = two_plane_rig::session_fixture(dir, acquisition);
+    let name = "Две опоры";
+    let file = SessionFile::Named(SessionName::parse(name).unwrap());
+    fs::write(
+        dir.join(file.filename(Mode::TwoPlanes)),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let operator = assert_operator_report(dir, "replay-two-plane", name, Mode::TwoPlanes);
+    let replay = assert_success(cli(dir, &["replay-two-plane", name]));
+    let [initial, trial1, trial2] = &session.setup.calibration;
+    let runs = [
+        ("Начальный", "Начальный пуск", initial),
+        ("Пробный 1", "Пробный пуск 1", trial1),
+        ("Пробный 2", "Пробный пуск 2", trial2),
+        (
+            "Контрольный пуск",
+            "Контрольный пуск 1",
+            &session.history.entries[0].runs,
+        ),
+    ];
+    // Метки через 20 мс со сдвигами 2,25 и 7,75 мс дают 12 и 10 полных оборотов.
+    let expected = [
+        "В оценке 1× · 0.240000 с · 92.31 % окна",
+        "В оценке 1× · 0.200000 с · 90.91 % окна",
+    ];
+    for (report_role, replay_role, runs) in runs {
+        for (index, ((run, channel), evaluated)) in
+            runs.sources(acquisition).into_iter().zip(expected).enumerate()
+        {
+            let support = index + 1;
+            let source = run.source_label(channel);
+            let heading = format!("{report_role} · опора {support} · {source}");
+            let mut block = operator.lines().skip_while(|row| *row != heading);
+            assert_eq!(block.next(), Some(heading.as_str()), "{operator}");
+            assert!(
+                block
+                    .take_while(|row| row.starts_with("  "))
+                    .any(|row| row.trim_start() == evaluated),
+                "{heading} · ожидалось {evaluated}\n{operator}"
+            );
+            let prefix = format!("{replay_role} · опора {support} · {source} · ");
+            let row = replay
+                .lines()
+                .find(|row| row.starts_with(&prefix))
+                .expect(&replay);
+            assert!(row.contains(evaluated), "ожидалось {evaluated}\n{row}");
+        }
+    }
+    assert_eq!(operator.matches("В оценке 1×").count(), 8, "{operator}");
+    assert_eq!(replay.matches("В оценке 1×").count(), 8, "{replay}");
 }
 
 #[test]

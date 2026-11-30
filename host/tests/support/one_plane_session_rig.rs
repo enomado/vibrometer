@@ -105,6 +105,12 @@ pub(super) const PARTIAL_WINDOW_REPORT_EDGES: [&str; 3] = [
     "Вне оценки 1× · в начале 13.250000 мс · в конце 14.750000 мс",
 ];
 
+pub(super) const EVALUATED_WINDOW_REPORTS: [&str; 3] = [
+    "В оценке 1× · 0.260000 с · 94.20 % окна",
+    "В оценке 1× · 0.220000 с · 91.67 % окна",
+    "В оценке 1× · 0.200000 с · 87.72 % окна",
+];
+
 pub(super) fn write_partial_window_fixture(dir: &Path) -> OnePlaneSession {
     let mut session = write_fixture(dir);
     session.setup.initial.window = Selection {

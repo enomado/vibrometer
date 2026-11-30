@@ -411,7 +411,7 @@ mod tests {
     use crate::run_estimate::{
         AdcHeadroom,
         PartialWindowEdges,
-        WindowSampleRate,
+        WindowSampleTiming,
     };
 
     fn run_with_scatter(amplitude: f64, iq_std: f64) -> RunMeasurement {
@@ -423,7 +423,7 @@ mod tests {
                 sample_rate: vibro_types::SampleRateHz(1000),
             },
             capture_window: capture_window(BASE, BASE + 20 * REV),
-            window_sample_rate: WindowSampleRate::Unknown,
+            window_sample_timing: WindowSampleTiming::Unknown,
             partial_edges: PartialWindowEdges::default(),
             saturated_samples: vibro_types::SampleCount::ZERO,
             adc_headroom: AdcHeadroom::new(BASE, vibro_types::AdcCount::ZERO),

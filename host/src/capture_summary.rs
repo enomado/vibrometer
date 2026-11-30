@@ -18,7 +18,11 @@ use vibro_protocol::{
     CaptureState,
     Sample,
 };
-use vibro_types::SampleRateHz;
+use vibro_types::{
+    Hertz,
+    SampleCount,
+    SampleRateHz,
+};
 
 use crate::order_tracking::{
     Channel,
@@ -40,6 +44,7 @@ use crate::run_estimate::capture::{
     journal_spans,
     period_spans,
     sample_chunks_with_gaps,
+    sample_rate_from_ticks,
     samples_in_ticks,
     verified_capture_ranges_with_settings,
 };
@@ -124,7 +129,8 @@ impl<'a> CaptureSummary<'a> {
         // пересекающихся границах и в старых записях без номера эпохи.
         let stats: HashMap<_, _> = period_spans(&self.capture.periods)
             .filter_map(|(period, ticks)| {
-                let stats = SampleIntervalStats::measure(samples_in_ticks(self.samples, &ticks))?;
+                let samples = samples_in_ticks(self.samples, &ticks);
+                let stats = SampleIntervalStats::measure(samples.iter().map(|sample| sample.tick))?;
                 Some((std::ptr::from_ref(&period.ticks), stats))
             })
             .collect();
@@ -443,7 +449,7 @@ impl FrameGaps<'_> {
 pub const UNKNOWN_FRAME_GAPS: &str = "Число пропущенных кадров данных неизвестно";
 pub const SAMPLE_GAPS_TITLE: &str = "Разрывы между сэмплами";
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct IntervalTicks(u64);
 
 impl fmt::Display for IntervalTicks {
@@ -452,33 +458,51 @@ impl fmt::Display for IntervalTicks {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct SampleIntervalStats {
     p99:       IntervalTicks,
     bounds:    [u64; 2],
     min_ticks: [u64; 2],
     max_ticks: [u64; 2],
+    samples:   SampleCount,
 }
 
 impl SampleIntervalStats {
-    fn measure(samples: &[Sample]) -> Option<Self> {
-        let mut intervals: Vec<_> = samples.windows(2).map(|w| w[1].tick - w[0].tick).collect();
-        let (max_index, _) = intervals.iter().enumerate().max_by_key(|&(_, ticks)| ticks)?;
-        let (min_index, _) = intervals
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, ticks)| ticks)
-            .unwrap();
-        let pair = |index: usize| [samples[index].tick, samples[index + 1].tick];
+    /// В старой записи без журнала последовательность тиков может быть нарушена.
+    pub(crate) fn measure(mut ticks: impl Iterator<Item = u64>) -> Option<Self> {
+        let first = ticks.next()?;
+        let mut last = ticks.next().filter(|&tick| tick > first)?;
+        let mut min_ticks = [first, last];
+        let mut max_ticks = min_ticks;
+        let mut intervals = Vec::with_capacity(ticks.size_hint().0 + 1);
+        intervals.push(last - first);
+        for tick in ticks {
+            let interval = tick.checked_sub(last).filter(|&delta| delta > 0)?;
+            if interval < min_ticks[1] - min_ticks[0] {
+                min_ticks = [last, tick];
+            }
+            if interval >= max_ticks[1] - max_ticks[0] {
+                max_ticks = [last, tick];
+            }
+            intervals.push(interval);
+            last = tick;
+        }
+        let samples = SampleCount(intervals.len() + 1);
         // Ранг p99 равен ceil(0,99·n). Выбираем элемент без полной сортировки.
         let index = intervals.len() - intervals.len() / 100 - 1;
         let (_, &mut p99, _) = intervals.select_nth_unstable(index);
         Some(Self {
-            p99:       IntervalTicks(p99),
-            bounds:    [samples[0].tick, samples.last().unwrap().tick],
-            min_ticks: pair(min_index),
-            max_ticks: pair(max_index),
+            p99: IntervalTicks(p99),
+            bounds: [first, last],
+            min_ticks,
+            max_ticks,
+            samples,
         })
+    }
+
+    pub(crate) fn actual_sample_rate(&self) -> Hertz {
+        let [first, last] = self.bounds;
+        sample_rate_from_ticks(first, last, self.samples.0).expect("есть хотя бы один положительный интервал")
     }
 
     pub fn shortest_interval(&self) -> ShortestSampleInterval {
@@ -495,6 +519,9 @@ impl SampleIntervalStats {
 impl fmt::Display for SampleIntervalStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [from, to] = self.max_ticks;
+        if f.alternate() {
+            return write!(f, "Интервалы · p99 {} · макс. {} тиков", self.p99.0, to - from);
+        }
         write!(
             f,
             "интервалы между сэмплами · p99 {} · максимум {}",

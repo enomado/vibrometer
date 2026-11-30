@@ -251,9 +251,7 @@ impl RunSlot {
             Ok(RunVectors::Single(run)) => {
                 ui.horizontal_wrapped(|ui| {
                     show_run(ui, "Готов", run);
-                    ui.small(run.capture_report());
-                    ui.small(run.evaluated_window_report());
-                    ui.small(run.partial_edges.to_string());
+                    show_run_window(ui, run);
                 });
                 let RunChannels::Single(channel) = channels else {
                     unreachable!("для пуска рассчитан один канал");
@@ -270,9 +268,7 @@ impl RunSlot {
                 show_iq_warning(ui, first_label, first);
                 ui.horizontal_wrapped(|ui| {
                     show_run(ui, second_label, second);
-                    ui.small(second.capture_report());
-                    ui.small(second.evaluated_window_report());
-                    ui.small(second.partial_edges.to_string());
+                    show_run_window(ui, second);
                 });
                 show_saturation_warning(ui, "Опора 2", assigned, Channel::Ch1, second);
                 show_iq_warning(ui, second_label, second);
@@ -286,6 +282,16 @@ impl RunSlot {
             }
         }
     }
+}
+
+fn show_run_window(ui: &mut egui::Ui, run: &RunMeasurement) {
+    if let Some(intervals) = run.sample_intervals() {
+        ui.small(format!("{intervals:#}"))
+            .on_hover_text(intervals.to_string());
+    }
+    ui.small(run.capture_report());
+    ui.small(run.evaluated_window_report());
+    ui.small(run.partial_edges.to_string());
 }
 
 struct RunSource<'a> {
@@ -520,7 +526,7 @@ impl BalancePanel {
         egui::Window::new("Балансировка ротора")
             .id(egui::Id::unique("balance_panel"))
             .open(&mut open)
-            .default_width(760.0)
+            .default_width(940.0)
             .default_height(810.0)
             .vscroll(true)
             .show(ctx, |ui| self.ui(ui, current.as_ref(), shared, &mut run_action));
@@ -1894,6 +1900,11 @@ mod tests {
         );
         assert_eq!(
             lines.next().unwrap(),
+            format!("  {}", measured.evaluated_window_report()),
+            "{source}"
+        );
+        assert_eq!(
+            lines.next().unwrap(),
             format!("  {}", measured.partial_edges),
             "{source}"
         );
@@ -1958,14 +1969,21 @@ mod tests {
                 let base = rec.samples[0].tick;
                 let from = base + (run.window.t_from * SYSTIMER_HZ).round() as u64;
                 let to = base + (run.window.t_to * SYSTIMER_HZ).round() as u64;
-                let integrity = if legacy.contains(&run.filename.as_str()) {
-                    "Целостность неизвестна (в записи нет журнала захвата)"
+                let (integrity, settings_source) = if legacy.contains(&run.filename.as_str()) {
+                    (
+                        "Целостность неизвестна (в записи нет журнала захвата)",
+                        "параметры записи без журнала захвата",
+                    )
                 } else {
-                    "Целостность подтверждена"
+                    ("Целостность подтверждена", "настройки периода захвата")
                 };
+                let rate = rec.sample_rate.as_u16();
                 (
                     format!("{role} · {}", run.source_label(channel)),
-                    format!("  {integrity} · тики окна {from}–{to}"),
+                    format!(
+                        "  {integrity} · тики окна {from}–{to} · PGA {} · номинальная частота АЦП {rate} Гц ({settings_source}) · фактическая частота сэмплов {rate}.000 Гц",
+                        rec.pga,
+                    ),
                 )
             })
             .collect();
@@ -3506,6 +3524,75 @@ mod tests {
         check(&ui.frame(Vec::new()), partial_label, partial_duration);
         ui.click("Назначить", 0);
         check(&ui.frame(Vec::new()), exact_label, exact_duration);
+    }
+
+    #[test]
+    fn run_window_sample_intervals_use_assigned_parquet_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rec, assigned) = recording_with_run_sample_rate();
+        // Три интервала по 17000 тиков среди 202 интервалов задают p99.
+        // Максимум 20000 на неполном обороте справа уже заложен в стенде.
+        for rev in 2..=4 {
+            let tick = BOUNDARY + rev * REV + 16_000;
+            let index = rec
+                .samples
+                .binary_search_by_key(&tick, |sample| sample.tick)
+                .unwrap();
+            rec.samples[index].tick += 1000;
+        }
+        let outside = BOUNDARY + 11 * REV + 48_000;
+        let index = rec
+            .samples
+            .binary_search_by_key(&outside, |sample| sample.tick)
+            .unwrap();
+        rec.samples[index].tick += 7000;
+        let mut legacy = legacy_recording(&rec);
+        legacy.filename = "legacy.parquet".into();
+        legacy.ticks_reconstructed = true;
+        rec.selection = Some(window_between(BASE + REV, BOUNDARY - 8000));
+        let mut shared = Shared::new();
+        for recording in [rec, legacy] {
+            let path = dir.path().join(&recording.filename);
+            write_parquet(&path, &recording);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.app.sections.chart = false;
+        let check = |output: &egui::FullOutput, expected: &[&str]| {
+            let rows: Vec<_> = text_shapes(output)
+                .map(|shape| shape.galley.text())
+                .filter(|text| text.starts_with("Интервалы · p99"))
+                .collect();
+            assert_eq!(rows, expected);
+        };
+        ui.click("Балансировка", 0);
+        ui.view_run(0, Some(assigned.clone()));
+        ui.click("Назначить", 0);
+        let assigned_summary = "Интервалы · p99 17000 · макс. 20000 тиков";
+        check(&ui.frame(Vec::new()), &[assigned_summary]);
+
+        // Выделение на графике влияет на назначение после нажатия кнопки.
+        let extended = Selection {
+            t_to: window_between(BASE, outside + 7000).t_to,
+            ..assigned
+        };
+        ui.view_run(0, Some(extended));
+        check(&ui.frame(Vec::new()), &[assigned_summary]);
+        ui.click("Назначить", 0);
+        check(
+            &ui.frame(Vec::new()),
+            &["Интервалы · p99 17000 · макс. 23000 тиков"],
+        );
+        ui.view_run(1, None);
+        ui.click("Назначить", 0);
+        let panel = ui.frame(Vec::new());
+        check(&panel, &[]);
+        assert!(text_shapes(&panel).any(|shape| {
+            shape
+                .galley
+                .text()
+                .contains("шкала времени восстановлена по номиналу")
+        }));
     }
 
     #[test]
@@ -5294,7 +5381,7 @@ mod tests {
     }
 
     #[test]
-    fn balance_partial_window_report_copied_result() {
+    fn balance_run_evaluated_fraction_report_copied_result() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let session = session_rig::write_partial_window_fixture(dir);
@@ -5314,17 +5401,25 @@ mod tests {
             ("Пробный пуск", &session.setup.with_trial),
             ("Контрольный пуск", &session.history.entries[1].runs),
         ];
-        for ((role, run), edges) in runs.into_iter().zip(session_rig::PARTIAL_WINDOW_REPORT_EDGES) {
+        for (((role, run), edges), evaluated) in runs
+            .into_iter()
+            .zip(session_rig::PARTIAL_WINDOW_REPORT_EDGES)
+            .zip(session_rig::EVALUATED_WINDOW_REPORTS)
+        {
             let source = format!("{role} · {}", run.source_label(session.setup.channel));
             let mut rows = copied.lines();
             assert!(rows.any(|row| row == source), "{copied}");
+            let block: Vec<_> = rows
+                .take_while(|row| row.starts_with("  "))
+                .map(str::trim_start)
+                .collect();
             assert!(
-                rows.take_while(|row| row.starts_with("  "))
-                    .any(|row| row.trim_start() == edges),
-                "{source} · ожидалось {edges}\n{copied}"
+                block.windows(2).any(|pair| pair == [evaluated, edges]),
+                "{source} · ожидались {evaluated} и {edges}\n{copied}"
             );
         }
         assert_eq!(copied.matches("Вне оценки 1×").count(), 3, "{copied}");
+        assert_eq!(copied.matches("В оценке 1×").count(), 3, "{copied}");
         assert!(
             !copied.contains(&session.history.entries[0].runs.filename),
             "{copied}"

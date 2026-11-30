@@ -517,7 +517,7 @@ impl VerifiedCaptureRange {
 }
 
 /// Частота по числу интервалов между строго возрастающими тиками сэмплов.
-pub(super) fn sample_rate_from_ticks(first: u64, last: u64, sample_count: usize) -> Option<Hertz> {
+pub(crate) fn sample_rate_from_ticks(first: u64, last: u64, sample_count: usize) -> Option<Hertz> {
     let elapsed_ticks = last - first;
     (elapsed_ticks != 0).then(|| Hertz::new((sample_count - 1) as f64 * SYSTIMER_HZ / elapsed_ticks as f64))
 }
