@@ -53,7 +53,6 @@ use super::sessions::{
     Picker,
 };
 use super::{
-    COPY_RESULT_LABEL,
     LOAD_ANGLE_CONVENTION,
     PanelRun,
     RunAction,
@@ -461,9 +460,15 @@ impl Panel {
             if report.show(
                 ui,
                 &self.history,
-                &self.sessions,
                 &mut self.preview,
                 &mut self.installed,
+                |ui, report| {
+                    if let Some(status) = self.sessions.result_buttons(ui, dir, Mode::TwoPlanes, || {
+                        report.operator_text(&self.history, &self.sessions)
+                    }) {
+                        self.status = Some(status);
+                    }
+                },
             ) {
                 self.status = Some(Ok(TRANSFER_PREVIEW_STATUS.into()));
             }
@@ -684,18 +689,16 @@ impl Report {
         &mut self,
         ui: &mut egui::Ui,
         history: &History<RunRefs, Installed<2>, ControlResult>,
-        sessions: &Picker,
         preview: &mut ResidualPreview,
         fields: &mut InstalledFields<2>,
+        result_buttons: impl FnOnce(&mut egui::Ui, &Self),
     ) -> bool {
         ui.separator();
         let selected = history.selected();
         let diag = self.balance.diagnostics;
         ui.horizontal_wrapped(|ui| {
             ui.label(self.matrix_conditioning_text());
-            if ui.button(COPY_RESULT_LABEL).clicked() {
-                ui.ctx().copy_text(self.operator_text(history, sessions));
-            }
+            result_buttons(ui, self);
             ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });
         if let Some(warning) = diag.matrix_warning() {

@@ -83,6 +83,7 @@ mod sessions;
 mod two_planes;
 
 const COPY_RESULT_LABEL: &str = "Копировать результат";
+const EXPORT_RESULT_LABEL: &str = "Выгрузить в TXT";
 const LOAD_ANGLE_CONVENTION: &str = "Углы грузов отсчитываются от метки оборота против вращения.";
 
 pub(crate) struct ChartRun {
@@ -689,9 +690,15 @@ impl BalancePanel {
             if report.show(
                 ui,
                 &self.history,
-                &self.sessions,
                 &mut self.preview,
                 &mut self.installed,
+                |ui, report| {
+                    if let Some(status) = self.sessions.result_buttons(ui, &self.dir, Mode::OnePlane, || {
+                        report.operator_text(&self.history, &self.sessions)
+                    }) {
+                        self.status = Some(status);
+                    }
+                },
             ) {
                 self.status = Some(Ok(TRANSFER_PREVIEW_STATUS.into()));
             }
@@ -1137,9 +1144,9 @@ impl Report {
         &mut self,
         ui: &mut egui::Ui,
         history: &History<RunRef, Installed<1>, ControlResult>,
-        sessions: &Picker,
         preview: &mut ResidualPreview,
         fields: &mut InstalledFields<1>,
+        result_buttons: impl FnOnce(&mut egui::Ui, &Self),
     ) -> bool {
         ui.separator();
         let selected = history.selected();
@@ -1155,9 +1162,7 @@ impl Report {
         ));
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Корректирующий груз · {}°", balance.correction));
-            if ui.button(COPY_RESULT_LABEL).clicked() {
-                ui.ctx().copy_text(self.operator_text(history, sessions));
-            }
+            result_buttons(ui, self);
             ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });
         ui.label(balance.uncertainty.to_string());
@@ -5298,6 +5303,92 @@ mod tests {
             !copied.contains(&session.history.entries[0].runs.filename),
             "{copied}"
         );
+    }
+
+    fn export_and_compare_with_clipboard(ui: &mut Harness, path: &Path) -> String {
+        let copied = ui.copy_balance_result();
+        ui.click(EXPORT_RESULT_LABEL, 0);
+        assert_eq!(fs::read(path).unwrap(), copied.as_bytes());
+        copied
+    }
+
+    #[test]
+    fn balance_export_operator_report_one_plane() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = session_rig::write_fixture(dir);
+        let name = session_rig::NAME;
+        let json = dir.join(format!("balance-session--{name}.json"));
+        let saved = fs::read(&json).unwrap();
+        let path = dir.join(format!("balance-session--{name}.txt"));
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(name);
+        assert!(!path.exists());
+        let first = export_and_compare_with_clipboard(&mut ui, &path);
+        assert_copied_lines(&first, &["Контрольный пуск · 012.parquet · 0.340–0.560 с · ch1"]);
+
+        ui.scroll(COPY_RESULT_LABEL, -750.0);
+        ui.click("Контрольный пуск 2", 0);
+        ui.scroll("Контрольный пуск 2", 750.0);
+        let second = export_and_compare_with_clipboard(&mut ui, &path);
+        assert_copied_lines(&second, &["Контрольный пуск · 013.parquet · 0.360–0.580 с · ch1"]);
+        assert_ne!(first, second);
+        assert_eq!(fs::read(json).unwrap(), saved);
+    }
+
+    #[test]
+    fn balance_export_operator_report_two_planes() {
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch0)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let session = super::two_plane_rig::session_fixture(dir, acquisition);
+            let name = "Ротор Б. Две опоры";
+            let json = dir.join(format!("balance-2planes-session--{name}.json"));
+            let saved = serde_json::to_vec(&session).unwrap();
+            fs::write(&json, &saved).unwrap();
+            let path = dir.join(format!("balance-2planes-session--{name}.txt"));
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_session(name);
+            ui.scroll("Рассчитать", -200.0);
+            assert!(!path.exists());
+            let first = export_and_compare_with_clipboard(&mut ui, &path);
+
+            ui.scroll(COPY_RESULT_LABEL, -750.0);
+            ui.click("Контрольный пуск 2", 0);
+            ui.scroll("Контрольный пуск 2", 750.0);
+            let second = export_and_compare_with_clipboard(&mut ui, &path);
+            assert_ne!(first, second);
+            for (text, entry) in [first, second].iter().zip(&session.history.entries) {
+                for (index, (run, channel)) in entry.runs.sources(acquisition).into_iter().enumerate() {
+                    assert_copied_lines(
+                        text,
+                        &[&format!(
+                            "Контрольный пуск · опора {} · {}",
+                            index + 1,
+                            run.source_label(channel)
+                        )],
+                    );
+                }
+            }
+            assert_eq!(fs::read(json).unwrap(), saved);
+        }
     }
 
     #[test]

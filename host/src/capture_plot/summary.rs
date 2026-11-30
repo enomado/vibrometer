@@ -250,7 +250,8 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     boundary = Some(mark.from..mark.to);
                 }
             }
-            let selection = match summary.verified_ranges() {
+            let verified = summary.verified_ranges();
+            let selection = match &verified {
                 Ok(ranges) => {
                     ui.label(ranges.duration_label());
                     ui.label(ranges.sample_counts_label());
@@ -297,7 +298,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                         let label = if issue.is_some() {
                             period.label_with_keyphasor_count(&marks)
                         } else {
-                            period.label_with_interval_stats(intervals, &marks)
+                            period.label_with_interval_stats(intervals, &marks, verified.as_ref().ok())
                         };
                         let row_size = egui::vec2(ui.available_width(), row_height);
                         ui.allocate_ui_with_layout(

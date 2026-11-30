@@ -51,6 +51,7 @@ use capture_rig::{
     assert_epoch_frame_gap_rows,
     assert_epoch_interval_rows,
     assert_epoch_saturation_rows,
+    assert_epoch_verified_duration_rows,
     legacy_recording,
     recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
@@ -61,6 +62,7 @@ use capture_rig::{
     recording_with_epoch_keyphasor_intervals,
     recording_with_epoch_losses,
     recording_with_epoch_saturation_counts,
+    recording_with_epoch_verified_duration,
     recording_with_gain_change,
     verified_capture_fraction_cases,
     verified_range_start_reason_cases,
@@ -617,16 +619,16 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         epochs,
         [
             format!(
-                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · до первого сэмпла 5 тиков (0.000000313 с) · принято сэмплов 478 · предельные коды ADS1256 · ch0 3 · ch1 0 · принято меток оборота 12 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
+                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · до первого сэмпла 5 тиков (0.000000313 с) · принято сэмплов 478 · предельные коды ADS1256 · ch0 3 · ch1 0 · принято меток оборота 12 · Длительность подтверждённых участков · 0.237500 с · 99.16 % времени эпохи · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
                 BASE - 5,
                 BOUNDARY - 8000
             ),
             format!(
-                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
+                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · интервалы между сэмплами не измерены",
                 BOUNDARY - 6000
             ),
             format!(
-                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · до первого сэмпла 1000 тиков (0.000062500 с) · принято сэмплов 241 · предельные коды ADS1256 · ch0 1 · ch1 0 · принято меток оборота 13 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
+                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · до первого сэмпла 1000 тиков (0.000062500 с) · принято сэмплов 241 · предельные коды ADS1256 · ch0 1 · ch1 0 · принято меток оборота 13 · Длительность подтверждённых участков · 0.239000 с · 99.58 % времени эпохи · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
                 BOUNDARY - 1000
             ),
         ]
@@ -852,7 +854,7 @@ fn capture_plot_shows_recovery_timeline_in_tick_order() {
     assert_shown(
         &output,
         &format!(
-            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены"
+            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · интервалы между сэмплами не измерены"
         ),
     );
     let view = app.view_data().unwrap();
@@ -1062,6 +1064,13 @@ fn capture_epoch_frame_gaps_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_frame_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
     assert_epoch_frame_gap_rows(text_shapes(&output).map(|shape| shape.galley.text()));
+}
+
+#[test]
+fn capture_epoch_verified_duration_panel() {
+    let rec = parquet_round_trip(&recording_with_epoch_verified_duration());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
+    assert_epoch_verified_duration_rows(text_shapes(&output).map(|shape| shape.galley.text()));
 }
 
 #[test]

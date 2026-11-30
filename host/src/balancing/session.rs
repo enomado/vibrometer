@@ -1,7 +1,11 @@
 //! Формат сохранённых сеансов и повторный расчёт по закреплённым окнам.
 
 use std::fs;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{
+    Path,
+    PathBuf,
+};
 
 use anyhow::{
     Context as _,
@@ -106,6 +110,19 @@ impl SessionFile {
         let path = dir.join(self.filename(mode));
         let json = fs::read(&path).with_context(|| format!("не удалось открыть {}", path.display()))?;
         serde_json::from_slice(&json).context("не удалось прочитать JSON сеанса")
+    }
+
+    pub fn write_operator_report(&self, dir: &Path, mode: Mode, text: &str) -> anyhow::Result<PathBuf> {
+        let json = dir.join(self.filename(mode));
+        let metadata = fs::metadata(&json).with_context(|| format!("сеанс {} недоступен", json.display()))?;
+        ensure!(metadata.is_file(), "{} не является файлом сеанса", json.display());
+        let path = json.with_extension("txt");
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path)
+            .with_context(|| format!("не удалось заменить {}", path.display()))?;
+        Ok(path)
     }
 }
 

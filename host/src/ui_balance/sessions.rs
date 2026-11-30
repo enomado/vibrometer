@@ -10,6 +10,11 @@ use vibro_receiver::balancing::session::{
     SessionName,
 };
 
+use super::{
+    COPY_RESULT_LABEL,
+    EXPORT_RESULT_LABEL,
+};
+
 fn files(mode: Mode, dir: &Path) -> std::io::Result<Vec<SessionFile>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -68,6 +73,35 @@ impl Picker {
         } else {
             "Источник калибровки · расчёт по текущим назначениям пусков".into()
         }
+    }
+
+    pub(super) fn result_buttons(
+        &self,
+        ui: &mut egui::Ui,
+        dir: &Path,
+        mode: Mode,
+        operator_text: impl Fn() -> String,
+    ) -> Option<Result<String, String>> {
+        if ui.button(COPY_RESULT_LABEL).clicked() {
+            ui.ctx().copy_text(operator_text());
+        }
+        let file = match &self.active {
+            Some(file @ SessionFile::Named(_)) if self.calibration_saved => Some(file),
+            _ => None,
+        };
+        let export = ui
+            .add_enabled(file.is_some(), egui::Button::new(EXPORT_RESULT_LABEL))
+            .on_disabled_hover_text("Сохраните рассчитанный сеанс под именем");
+        if let Some(file) = file
+            && export.clicked()
+        {
+            return Some(
+                file.write_operator_report(dir, mode, &operator_text())
+                    .map(|path| format!("Результат выгружен · {}", path.display()))
+                    .map_err(|error| format!("Не удалось выгрузить результат: {error:#}")),
+            );
+        }
+        None
     }
 
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, dir: &Path, mode: Mode, can_save: bool) -> Option<Action> {

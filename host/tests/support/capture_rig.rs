@@ -154,6 +154,48 @@ pub(super) fn assert_epoch_frame_gap_rows<'a>(rows: impl Iterator<Item = &'a str
     );
 }
 
+pub(super) fn recording_with_epoch_verified_duration() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let missing_tick = BOUNDARY + 32_000;
+    rec.samples.retain(|sample| sample.tick != missing_tick);
+    let capture = rec.capture.as_mut().unwrap();
+    let second = &mut capture.periods[1];
+    second.ticks = BOUNDARY..=END - 16_000;
+    let singleton = ReceivedPeriod {
+        epoch: Some(CaptureEpoch(3)),
+        ticks: END..=END,
+        ..second.clone()
+    };
+    capture.periods.push(singleton);
+    capture.frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    missing_tick - 16_000,
+        after_tick:     missing_tick + 16_000,
+    }]);
+    rec
+}
+
+pub(super) fn assert_epoch_verified_duration_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    let epochs: Vec<_> = rows.filter(|row| row.starts_with("Эпоха ")).collect();
+    assert_eq!(epochs.len(), 3, "{epochs:?}");
+    for (index, (row, expected)) in epochs
+        .into_iter()
+        .zip([
+            "0.239500 с · 100.00 % времени эпохи",
+            // 0,239 с между крайними сэмплами за вычетом 0,002 с пропуска кадров.
+            "0.237000 с · 99.16 % времени эпохи",
+            "0.000000 с · доля времени эпохи неопределённа",
+        ])
+        .enumerate()
+    {
+        assert!(row.starts_with(&format!("Эпоха {} ·", index + 1)), "{row}");
+        assert!(
+            row.contains(&format!("Длительность подтверждённых участков · {expected} ·")),
+            "{row}"
+        );
+    }
+}
+
 pub(super) fn recording_with_capture_pauses() -> Recording {
     let mut rec = recording_with_gain_change();
     let pause = BOUNDARY - 32_000;
@@ -528,21 +570,22 @@ pub(super) fn recording_with_epoch_interval_stats() -> Recording {
 
 #[allow(dead_code)] // Общий эталон строк эпох для CLI и приёмника.
 pub(super) fn assert_epoch_interval_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    // В первой эпохе подтверждены 792 097 из 872 097 тиков после вычета разрыва.
     let expected = [
         format!(
-            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · интервал до первого сэмпла неизвестен · принято сэмплов 101 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · интервал до первого сэмпла неизвестен · принято сэмплов 101 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.049506 с · 90.83 % времени эпохи · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
             BASE + 872_097
         ),
         format!(
-            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · интервал до первого сэмпла неизвестен · принято сэмплов 3 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
+            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · интервал до первого сэмпла неизвестен · принято сэмплов 3 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.002000 с · 100.00 % времени эпохи · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
             BOUNDARY + 31_994
         ),
         format!(
-            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
+            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · интервалы между сэмплами не измерены",
             BOUNDARY + REV
         ),
         format!(
-            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · интервал до первого сэмпла неизвестен · принято сэмплов 1 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены"
+            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · интервал до первого сэмпла неизвестен · принято сэмплов 1 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · интервалы между сэмплами не измерены"
         ),
     ];
     let periods: Vec<_> = rows.filter(|row| row.starts_with("Эпоха ")).collect();

@@ -44,6 +44,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
     }
     let marks = summary.epoch_keyphasor_stats(&rec.kp_ticks);
     let epoch_losses = summary.losses_by_epoch();
+    let verified = summary.verified_ranges();
     let (periods, issue) = match summary.periods_with_interval_stats() {
         Ok(periods) => (periods, None),
         Err(issue) => {
@@ -55,7 +56,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         let label = if issue.is_some() {
             period.label_with_keyphasor_count(&marks)
         } else {
-            period.label_with_interval_stats(intervals, &marks)
+            period.label_with_interval_stats(intervals, &marks, verified.as_ref().ok())
         };
         if let Some(details) = epoch_losses
             .as_ref()
@@ -115,7 +116,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         }
         Err(issue) => writeln!(out, "  {SAMPLE_GAPS_TITLE} · неизвестны · {issue}")?,
     }
-    match summary.verified_ranges() {
+    match verified {
         Ok(ranges) => {
             writeln!(out, "  {}", ranges.duration_label())?;
             writeln!(out, "  {}", ranges.sample_counts_label())?;

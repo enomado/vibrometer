@@ -332,16 +332,25 @@ pub struct VerifiedRanges {
 
 impl VerifiedRanges {
     pub fn duration_label(&self) -> String {
-        let fraction = if self.recording_duration_ticks == 0 {
-            "доля времени записи неопределённа".into()
-        } else {
-            let percent = 100.0 * self.duration_ticks as f64 / self.recording_duration_ticks as f64;
-            format!("{percent:.2} % времени записи")
+        verified_duration_label(self.duration_ticks, self.recording_duration_ticks, "записи")
+    }
+
+    fn epoch_duration_label(&self, intervals: Option<SampleIntervalStats>) -> String {
+        let Some(SampleIntervalStats {
+            bounds: [from, to], ..
+        }) = intervals
+        else {
+            return verified_duration_label(0, 0, "эпохи");
         };
-        format!(
-            "{VERIFIED_DURATION} · {:.6} с · {fraction}",
-            self.duration_ticks as f64 / SYSTIMER_HZ
-        )
+        // Границы по принятым сэмплам из нормализованного периода.
+        // Участки отсортированы и разделены разрывами, поэтому суммируем только пересечения.
+        let first = self.rows.partition_point(|row| *row.range.ticks.end() <= from);
+        let duration = self.rows[first..]
+            .iter()
+            .take_while(|row| *row.range.ticks.start() < to)
+            .map(|row| to.min(*row.range.ticks.end()) - from.max(*row.range.ticks.start()))
+            .sum();
+        verified_duration_label(duration, to - from, "эпохи")
     }
 
     pub fn sample_counts_label(&self) -> String {
@@ -350,6 +359,19 @@ impl VerifiedRanges {
             self.inside, self.outside
         )
     }
+}
+
+fn verified_duration_label(duration_ticks: u64, total_ticks: u64, scope: &str) -> String {
+    let fraction = if total_ticks == 0 {
+        format!("доля времени {scope} неопределённа")
+    } else {
+        let percent = 100.0 * duration_ticks as f64 / total_ticks as f64;
+        format!("{percent:.2} % времени {scope}")
+    };
+    format!(
+        "{VERIFIED_DURATION} · {:.6} с · {fraction}",
+        duration_ticks as f64 / SYSTIMER_HZ
+    )
 }
 
 pub struct VerifiedRangeRow {
@@ -424,6 +446,7 @@ impl fmt::Display for IntervalTicks {
 #[derive(Clone, Copy)]
 pub struct SampleIntervalStats {
     p99:       IntervalTicks,
+    bounds:    [u64; 2],
     min_ticks: [u64; 2],
     max_ticks: [u64; 2],
 }
@@ -443,6 +466,7 @@ impl SampleIntervalStats {
         let (_, &mut p99, _) = intervals.select_nth_unstable(index);
         Some(Self {
             p99:       IntervalTicks(p99),
+            bounds:    [samples[0].tick, samples.last().unwrap().tick],
             min_ticks: pair(min_index),
             max_ticks: pair(max_index),
         })
@@ -644,11 +668,16 @@ impl Period<'_> {
         &self,
         intervals: Option<SampleIntervalStats>,
         marks: &EpochKeyphasorStats,
+        verified: Option<&VerifiedRanges>,
     ) -> String {
         let label = self.label_with_keyphasor_count(marks);
+        let duration = verified.map_or_else(
+            || format!("{VERIFIED_DURATION} неизвестна"),
+            |verified| verified.epoch_duration_label(intervals),
+        );
         match intervals {
-            Some(stats) => format!("{label} · {stats}"),
-            None => format!("{label} · интервалы между сэмплами не измерены"),
+            Some(stats) => format!("{label} · {duration} · {stats}"),
+            None => format!("{label} · {duration} · интервалы между сэмплами не измерены"),
         }
     }
 }
