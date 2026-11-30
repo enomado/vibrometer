@@ -329,7 +329,11 @@ fn print_matched_windows(
                 Channel::Ch1 => "ch1",
             };
             let run = window.measurement(channel);
-            print!("  {label} · {run} · разброс IQ {:.2} LSB при PGA 1", run.iq_std);
+            print!(
+                "  {label} · {run} · разброс IQ {:.2} LSB при PGA 1 · {}",
+                run.iq_std,
+                run.saturated_revolutions_report()
+            );
             if let Some(warning) = run.saturation_warning() {
                 print!(" · {warning}");
             }

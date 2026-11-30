@@ -1491,6 +1491,43 @@ fn replay_session_history_two_plane_uses_each_run_in_both_acquisition_modes() {
 }
 
 #[test]
+fn control_history_installed_load_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut session = two_plane_rig::session_fixture(dir, Acquisition::Together);
+    let load = |mass, angle| Load::parse(mass, angle).unwrap();
+    // В плоскости 1 заменяем 3 г @ 0° на 4 г @ 90°, оставляя второй груз.
+    // В плоскости 2 два сонаправленных груза заменяют один с тем же вектором.
+    session.history.entries[0].installed = [vec![load("3", "0"), load("2", "60")], vec![load("2", "135")]];
+    session.history.entries[1].installed = [
+        vec![load("4", "90"), load("2", "60")],
+        vec![load("0.5", "135"), load("1.5", "135")],
+    ];
+    write_two_plane_session(dir, &session);
+
+    let stdout = assert_success(cli(
+        dir,
+        &["replay-two-plane", TWO_PLANE_SESSION_NAME, "--operator-report"],
+    ));
+    let (_, history) = stdout.split_once(report::CONTROL_HISTORY_TITLE).unwrap();
+    let (first, second) = history.split_once("\nКонтрольный пуск 2").unwrap();
+    assert!(first.contains("Контрольный пуск 1"), "{history}");
+    assert!(!first.contains("Изменение грузов"), "{first}");
+    let changes: Vec<_> = second
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("Изменение грузов"))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            "Изменение грузов в плоскости 1 · 5.00 г @ 126.9°",
+            "Изменение грузов в плоскости 2 · 0.00 г",
+        ]
+    );
+}
+
+#[test]
 fn compare_adjacent_controls_cli_two_plane() {
     for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
         let temp = tempfile::tempdir().unwrap();
@@ -2463,7 +2500,9 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
         assert!(line.contains("3000.0 (3000.0–3000.0) об/мин"), "{line}");
     }
     let (_, spread) = measures[1].split_once(" · разброс IQ ").unwrap();
-    let spread: f64 = spread.strip_suffix(" LSB при PGA 1").unwrap().parse().unwrap();
+    let (spread, count) = spread.split_once(" LSB при PGA 1 · ").unwrap();
+    let spread: f64 = spread.parse().unwrap();
+    assert_eq!(count, "Полные обороты с насыщением ADS1256 · 0 из 6");
     assert!((spread - 300.0 * (6.0_f64 / 5.0).sqrt()).abs() < 0.5, "{stdout}");
     assert!(plain.contains("011 · окно 0.02–0.22 с"), "{plain}");
     let without_list = stdout
@@ -2507,6 +2546,60 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
     let stdout = list();
     assert!(stdout.contains("011 · окно 0.28–0.52 с"), "{stdout}");
     assert!(!stdout.contains("подходящее окно"), "{stdout}");
+}
+
+#[test]
+fn rpm_match_saturated_revolution_count_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut initial = steady_rig::recording_with_two_plateaus();
+    initial.selection = Some(steady_rig::plateau_windows()[0].clone());
+    write_parquet(&dir.join("010.parquet"), &initial);
+    let trial = steady_rig::recording_with_rpm_match_saturated_revolutions();
+    write_parquet(&dir.join("011.parquet"), &trial);
+
+    for (channel, long, short) in [
+        (
+            "ch0",
+            "1 из 10 · Насыщение ADS1256 · число предельных отсчётов 1",
+            "0 из 6",
+        ),
+        (
+            "ch1",
+            "2 из 10 · Насыщение ADS1256 · число предельных отсчётов 2",
+            "0 из 6 · Насыщение ADS1256 · число предельных отсчётов 1",
+        ),
+    ] {
+        let stdout = assert_success(one_plane_cli(
+            dir,
+            "11",
+            &["--match-rpm", "--list-windows", "--channel", channel],
+        ));
+        let prefix = format!("  {channel} · ");
+        let counts: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .filter_map(|line| line.split_once(" · Полные обороты с насыщением ADS1256 · "))
+            .map(|(_, count)| count)
+            .collect();
+        assert_eq!(counts, [long, short], "{stdout}");
+        let marked: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.ends_with(" · использовано"))
+            .collect();
+        let expected = if channel == "ch0" {
+            "0.560–0.680"
+        } else {
+            "0.020–0.220"
+        };
+        assert_eq!(
+            marked,
+            [format!(
+                "011 · подходящее окно {expected} с · от начальных оборотов +0.00 % · использовано"
+            )],
+            "{stdout}"
+        );
+    }
 }
 
 #[test]

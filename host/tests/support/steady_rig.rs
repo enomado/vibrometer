@@ -424,6 +424,26 @@ pub(super) fn recording_with_matching_plateaus() -> Recording {
 }
 
 #[allow(dead_code)] // Сценарий подбора используется в тестах панели и CLI.
+pub(super) fn recording_with_rpm_match_saturated_revolutions() -> Recording {
+    let mut rec = recording_with_matching_plateaus();
+    let third = END + FAST_REV;
+    for sample in &mut rec.samples {
+        match sample.tick {
+            tick if tick == BASE + 2 * FAST_REV => {
+                sample.ch0 = AdcCount(8_388_607);
+                sample.ch1 = AdcCount(8_388_607);
+            }
+            tick if tick == BASE + 3 * FAST_REV => sample.ch1 = AdcCount(-8_388_608),
+            // В коротком окне остаётся только предельный отсчёт на правой границе,
+            // которая входит в проверку захвата за пределами полных оборотов.
+            tick if tick == third + FAST_REV => sample.ch1 = sample.ch0,
+            _ => {}
+        }
+    }
+    rec
+}
+
+#[allow(dead_code)] // Сценарий подбора используется в тестах панели и CLI.
 pub(super) fn recording_with_saturated_long_rpm_match() -> Recording {
     let mut rec = recording_with_matching_plateaus();
     for sample in &mut rec.samples {

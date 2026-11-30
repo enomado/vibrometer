@@ -859,8 +859,9 @@ impl RpmMatches {
                 let run = window.measurement(channel);
                 write!(
                     label,
-                    "\n{channel_label} · {run} · разброс IQ {:.2} LSB",
-                    run.iq_std
+                    "\n{channel_label} · {run} · разброс IQ {:.2} LSB · {}",
+                    run.iq_std,
+                    run.saturated_revolutions_report(),
                 )
                 .unwrap();
                 if let Some(warning) = run.saturation_warning() {
@@ -3421,6 +3422,72 @@ mod tests {
     }
 
     #[test]
+    fn rpm_match_saturated_revolution_count_in_balance_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = steady_rig::recording_with_two_plateaus();
+        let trial = steady_rig::recording_with_rpm_match_saturated_revolutions();
+        let [long, _] = steady_rig::plateau_windows();
+        let short = Selection {
+            t_from: 0.560,
+            t_to:   0.680,
+        };
+        let mut shared = Shared::new();
+        for rec in [initial, trial] {
+            let path = dir.path().join(&rec.filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(long.clone()));
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        ui.view_run(1, None);
+
+        for (channel, expected, counts) in [
+            (
+                "ch0",
+                &short,
+                [
+                    "1 из 10 · Насыщение ADS1256 · число предельных отсчётов 1",
+                    "0 из 6",
+                ],
+            ),
+            (
+                "ch1",
+                &long,
+                [
+                    "2 из 10 · Насыщение ADS1256 · число предельных отсчётов 2",
+                    "0 из 6 · Насыщение ADS1256 · число предельных отсчётов 1",
+                ],
+            ),
+        ] {
+            if channel == "ch1" {
+                ui.click(channel, 0);
+            }
+            ui.click("⋯", 0);
+            ui.click("Подобрать по оборотам", 0);
+            assert_eq!(ui.app.chart.visible_selection(), Some(expected));
+            let output = ui.frame(Vec::new());
+            let rows: Vec<_> = text_shapes(&output)
+                .map(|shape| shape.galley.text())
+                .filter(|text| text.contains(" · от начальных оборотов "))
+                .collect();
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            for (row, (bounds, count)) in rows.iter().zip([&long, &short].into_iter().zip(counts)) {
+                assert!(
+                    row.starts_with(&format!("{:.3}–{:.3} с", bounds.t_from, bounds.t_to)),
+                    "{row}"
+                );
+                assert!(row.contains(&format!("\n{channel} · ")), "{row}");
+                assert!(
+                    row.ends_with(&format!("Полные обороты с насыщением ADS1256 · {count}")),
+                    "{row}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn balance_panel_assigns_shorter_matching_plateau() {
         const WARNING: &str = "Насыщение ADS1256 · число предельных отсчётов 2";
         let dir = tempfile::tempdir().unwrap();
@@ -3442,15 +3509,15 @@ mod tests {
             [&long, &short].map(|window| measure_run(&shared.recordings[1], window, Channel::Ch0).unwrap());
         let [long_label, short_label] = [(&long, long_run), (&short, short_run)].map(|(bounds, run)| {
             format!(
-                "{:.3}–{:.3} с · от начальных оборотов +0.00 %\nch0 · {run} · разброс IQ {:.2} LSB",
-                bounds.t_from, bounds.t_to, run.iq_std
+                "{:.3}–{:.3} с · от начальных оборотов +0.00 %\nch0 · {run} · разброс IQ {:.2} LSB · Полные обороты с насыщением ADS1256 · 0 из {}",
+                bounds.t_from, bounds.t_to, run.iq_std, run.revolutions
             )
         });
-        let [long_ch1_label, short_ch1_label] = [&long, &short].map(|bounds| {
+        let [long_ch1_label, short_ch1_label] = [(&long, 0), (&short, 1)].map(|(bounds, saturated)| {
             let run = measure_run(&shared.recordings[1], bounds, Channel::Ch1).unwrap();
             format!(
-                "{:.3}–{:.3} с · от начальных оборотов +0.00 %\nch1 · {run} · разброс IQ {:.2} LSB",
-                bounds.t_from, bounds.t_to, run.iq_std
+                "{:.3}–{:.3} с · от начальных оборотов +0.00 %\nch1 · {run} · разброс IQ {:.2} LSB · Полные обороты с насыщением ADS1256 · {saturated} из {}",
+                bounds.t_from, bounds.t_to, run.iq_std, run.revolutions
             )
         });
         let short_ch1_label = format!("{short_ch1_label} · {WARNING}");

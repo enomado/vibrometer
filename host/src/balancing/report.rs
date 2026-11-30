@@ -8,8 +8,10 @@ use vibro_analysis::balance::influence::{
     Correction,
     InfluenceCoefficient,
     InfluenceMatrix,
+    sum_weights,
 };
 use vibro_analysis::math::complex::VibroVector;
+use vibro_types::AngleDeg;
 
 use super::session::{
     ControlIndex,
@@ -541,6 +543,7 @@ pub fn write_control_history<'a, R: 'a, const N: usize>(
     initial: [RunMeasurement; N],
 ) {
     writeln!(text, "\n{CONTROL_HISTORY_TITLE}").unwrap();
+    let mut previous = None;
     for (index, (entry, measurements)) in entries.into_iter().enumerate() {
         let selected_label = if index == selected.0 {
             " · выбран"
@@ -570,6 +573,36 @@ pub fn write_control_history<'a, R: 'a, const N: usize>(
         for line in installed_load_lines(&entry.installed) {
             writeln!(text, "  {line}").unwrap();
         }
+        if N == 2
+            && let Some(previous) = previous
+        {
+            write_installed_load_change(text, previous, &entry.installed);
+        }
+        previous = Some(&entry.installed);
+    }
+}
+
+fn write_installed_load_change<const N: usize>(
+    text: &mut String,
+    previous: &Installed<N>,
+    current: &Installed<N>,
+) {
+    for (plane, (before, after)) in previous.iter().zip(current).enumerate() {
+        let change = installed_weights(before).and_then(|before| {
+            let delta = sum_weights(installed_weights(after)?) - sum_weights(before);
+            let mass = delta.norm();
+            anyhow::ensure!(mass.is_finite(), "разность векторов вне числового диапазона");
+            // Если масса округляется до нуля, направление в отчёте не показываем.
+            let angle = if mass >= 0.005 {
+                let angle = AngleDeg::new(delta.arg().to_degrees().rem_euclid(360.0));
+                format!(" @ {angle}°")
+            } else {
+                String::new()
+            };
+            Ok(format!("{mass:.2} г{angle}"))
+        });
+        let value = change.unwrap_or_else(|error| format!("недоступно · {error}"));
+        writeln!(text, "  Изменение грузов в плоскости {} · {value}", plane + 1).unwrap();
     }
 }
 
