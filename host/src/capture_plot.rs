@@ -18,6 +18,7 @@ use vibro_receiver::recording_file::SYSTIMER_HZ;
 use vibro_receiver::run_estimate::capture::{
     CaptureIssue,
     capture_cuts,
+    epoch_settings_conflicts,
     frame_gap_resumes,
     journal_spans,
     period_spans,
@@ -86,8 +87,8 @@ impl CaptureMark {
 pub(crate) struct PlotSpan<'a> {
     pub samples: &'a [Sample],
     pub pga: u8,
-    // В интервале потерь или неполного покрытия могут быть принятые сэмплы.
-    // Они видны на осциллограмме и исключены из расчёта фазы и оборотов.
+    // Сэмплы с нарушенной целостностью видны на осциллограмме.
+    // Расчёт оборотов и фазы использует только непрерывные участки с согласованными настройками.
     pub has_continuous_capture: bool,
 }
 
@@ -185,6 +186,7 @@ impl<'a> CapturePlot<'a> {
                 is_warning,
             });
         }
+        let conflicts = epoch_settings_conflicts(capture);
         for (period, ticks) in period_spans(&capture.periods) {
             let samples = samples_in_ticks(&view.samples, &ticks);
             if *period.ticks.start() > start && *period.ticks.start() <= end {
@@ -196,6 +198,15 @@ impl<'a> CapturePlot<'a> {
                     is_warning: false,
                 });
             }
+            let conflict = period.epoch.and_then(|epoch| conflicts.get(&epoch.0));
+            if let (Some(issue), Some(first), Some(last)) = (conflict, samples.first(), samples.last()) {
+                plot.marks.push(CaptureMark {
+                    from:       seconds(first.tick, start),
+                    to:         seconds(last.tick, start),
+                    label:      format!("{issue} · тики сэмплов {}–{}", first.tick, last.tick),
+                    is_warning: true,
+                });
+            }
             // Осциллограмма видна и за пределами покрытия журнала. Её там
             // тоже нужно разрезать, а пропуск кадров уже отмечен на шкале.
             plot.add_period(
@@ -203,7 +214,7 @@ impl<'a> CapturePlot<'a> {
                 start,
                 period.sample_rate,
                 period.pga,
-                &spans,
+                if conflict.is_some() { &[] } else { &spans },
                 &frame_resumes,
             );
         }

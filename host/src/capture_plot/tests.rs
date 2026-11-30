@@ -400,6 +400,85 @@ fn capture_plot_marks_unconfirmed_edges_and_limits_rpm_and_iq() {
 }
 
 #[test]
+fn capture_epoch_settings_conflict_plot() {
+    let matching = steady_rig::recording_with_two_capture_epochs();
+    let mut conflicting = matching.clone();
+    let CaptureEvent::Transition {
+        state: CaptureState::Armed { pga, sample_rate, .. },
+        ..
+    } = &mut conflicting.capture.as_mut().unwrap().events[0]
+    else {
+        panic!("ожидался допуск DRDY перед записью");
+    };
+    *pga = 4;
+    *sample_rate = SampleRateHz(3750);
+    let conflicting = parquet_round_trip(&conflicting);
+    let matching = parquet_round_trip(&matching);
+
+    let first_end = *conflicting.capture.as_ref().unwrap().periods[0].ticks.end();
+    let first_end_sec = seconds(first_end, BASE);
+    let second_start_sec = seconds(BOUNDARY, BASE);
+    let duration = seconds(conflicting.samples.last().unwrap().tick, BASE);
+    let label = format!(
+        "расхождение настроек эпохи 1 · кадры с тика {BASE}, PGA ×1, 2000 Гц · допуск DRDY на тике {}, PGA ×4, 3750 Гц · тики сэмплов {BASE}–{first_end}",
+        BASE - 8000
+    );
+    for use_spline in [false, true] {
+        let (app, output) = render(conflicting.clone(), use_spline, &[]);
+        assert_shown(&output, "Захват");
+        let view = app.view_data().unwrap();
+        let plot = CapturePlot::new(&view, true);
+        let marks: Vec<_> = plot
+            .marks
+            .iter()
+            .filter(|mark| mark.label.starts_with("расхождение настроек"))
+            .collect();
+        assert_eq!(marks.len(), 1);
+        assert!(marks[0].is_warning);
+        assert_eq!((marks[0].from, marks[0].to), (0.0, first_end_sec));
+        assert_eq!(marks[0].label, label);
+
+        let [first, second] = plot.spans.as_slice() else {
+            panic!("ожидались две эпохи с осциллограммой");
+        };
+        assert_eq!(
+            first.samples.len() + second.samples.len(),
+            conflicting.samples.len()
+        );
+        assert!(!first.has_continuous_capture && second.has_continuous_capture);
+        let pll = app.compute_phase_points(second.keyphasor_ticks(&view.kp_ticks));
+        let points = app.compute_order_points(second, &pll, BASE);
+        assert!(points.len() >= 5);
+        for point in points {
+            assert!((point.rpm - 1500.0).abs() < 0.01);
+            assert!((point.vv_ch0_1x.amplitude - 700.0).abs() < 0.2);
+            assert!((point.vv_ch0_1x.phase + 0.4).abs() < 0.001);
+        }
+
+        let (rect, _) = graph_lines(&output, CH0_COLOR).next().unwrap();
+        let x = |t| rect.left() + (t / duration) as f32 * rect.width();
+        assert!(graph_lines(&output, WARNING_COLOR).any(|(_, points)| {
+            (points[0].x + 1.5 - x(0.0)).abs() < 0.1 && (points[1].x - 1.5 - x(first_end_sec)).abs() < 0.1
+        }));
+        assert_disconnected_lines(
+            &output,
+            CH0_COLOR,
+            duration,
+            &[first_end_sec.midpoint(second_start_sec)],
+        );
+
+        let (_, control) = render(matching.clone(), use_spline, &[]);
+        assert!(graph_lines(&control, WARNING_COLOR).all(|(_, points)| points[0].x > x(0.0)));
+        for color in [RPM_COLOR, PLL_COLOR, AMP_COLOR] {
+            let mut lines = graph_lines(&output, color).peekable();
+            assert!(lines.peek().is_some(), "ожидалась линия {color:?}");
+            assert!(lines.all(|(_, points)| points[0].x >= x(second_start_sec) - 0.1));
+            assert!(graph_lines(&control, color).any(|(_, points)| points[1].x < x(second_start_sec)));
+        }
+    }
+}
+
+#[test]
 fn capture_plot_keeps_wave_when_journal_has_no_confirmed_ticks() {
     let mut rec = recording_with_gain_change();
     for coverage in [None, Some(BASE..BASE), Some(END + 1..END + REV)] {

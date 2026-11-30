@@ -393,7 +393,7 @@ pub(super) fn validate_capture(
 
 /// Расхождение хотя бы в одном периоде ставит под сомнение всю эпоху.
 /// Допуск может быть сохранён как переход перед началом записи.
-pub(crate) fn epoch_settings_conflicts(capture: &RecordingCapture) -> BTreeMap<u32, CaptureIssue> {
+pub fn epoch_settings_conflicts(capture: &RecordingCapture) -> BTreeMap<u32, CaptureIssue> {
     let admissions: BTreeMap<_, _> = capture
         .events
         .iter()

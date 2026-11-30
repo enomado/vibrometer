@@ -413,11 +413,12 @@ fn write_run_iq_intervals(
     }
     writeln!(
         text,
-        "  {}\n  Обороты · {}\n  {}\n  {}\n  {intervals}",
+        "  {}\n  Обороты · {}\n  {}\n  {}\n  {}\n  {intervals}",
         run.capture_report_with_intervals(),
         run.speed_report(),
         run.evaluated_window_report(),
         run.partial_edges,
+        run.saturated_revolutions_report(),
     )
     .unwrap();
     if let Some(warning) = run.iq_warning() {

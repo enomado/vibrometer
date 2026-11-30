@@ -645,6 +645,69 @@ fn balance_run_evaluated_fraction_report_two_supports() {
 }
 
 #[test]
+fn balance_run_saturated_revolution_count_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = two_plane_rig::session_fixture(dir, Acquisition::Together);
+    for runs in &session.setup.calibration {
+        select_saved_window(dir, &runs.first);
+    }
+    let control = &mut session.history.entries[0].runs.first;
+    let mut rec = steady_rig::recording_with_run_saturated_revolutions();
+    rec.filename.clone_from(&control.filename);
+    control.window = rec.selection.clone().unwrap();
+    let control = control.clone();
+    let name = "Насыщение по оборотам";
+    let file = SessionFile::Named(SessionName::parse(name).unwrap());
+    fs::write(
+        dir.join(file.filename(Mode::TwoPlanes)),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+
+    for expected_first in [1, 0] {
+        if expected_first == 0 {
+            // Переносим единственный предельный код ch0 из полного оборота в левый неполный.
+            let edge_tick = rec.samples[0].tick + 480_000;
+            let edge = rec.samples.binary_search_by_key(&edge_tick, |sample| sample.tick).unwrap();
+            let full = rec
+                .samples
+                .iter()
+                .position(|sample| sample.ch0.0 == -8_388_608)
+                .unwrap();
+            let edge_value = rec.samples[edge].ch0;
+            rec.samples[edge].ch0 = rec.samples[full].ch0;
+            rec.samples[full].ch0 = edge_value;
+        }
+        write_parquet(&dir.join(&rec.filename), &rec);
+        let operator = assert_operator_report(dir, "replay-two-plane", name, Mode::TwoPlanes);
+        let replay = assert_success(cli(dir, &["replay-two-plane", name]));
+        let direct = assert_success(two_plane_cli(dir, ["30", "32", "34"], &["--control", "36"]));
+        for (index, (channel, count, samples)) in [(Channel::Ch0, expected_first, 1), (Channel::Ch1, 2, 5)]
+            .into_iter()
+            .enumerate()
+        {
+            let support = index + 1;
+            let source = control.source_label(channel);
+            let expected = format!("Полные обороты с насыщением ADS1256 · {count} из 8");
+            let heading = format!("Контрольный пуск · опора {support} · {source}");
+            let mut block = operator.lines().skip_while(|row| *row != heading);
+            assert_eq!(block.next(), Some(heading.as_str()), "{operator}");
+            let info: Vec<_> = block.take_while(|row| row.starts_with("  ")).map(str::trim).collect();
+            assert!(info.contains(&expected.as_str()), "{heading} · {info:?}");
+            let warning = format!("Насыщение ADS1256 · число предельных отсчётов {samples}");
+            assert!(info.contains(&warning.as_str()), "{heading} · {info:?}");
+            let replay_label = format!("Контрольный пуск 1 · опора {support} · {source}");
+            let direct_label = format!("036 · опора {support}/ch{index}");
+            for (output, label) in [(&replay, replay_label), (&direct, direct_label)] {
+                let row = output.lines().find(|row| row.starts_with(&label)).expect(output);
+                assert!(row.contains(&expected), "{row}");
+            }
+        }
+    }
+}
+
+#[test]
 fn balance_run_iq_intervals_one_plane() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

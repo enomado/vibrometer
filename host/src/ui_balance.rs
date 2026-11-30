@@ -52,7 +52,10 @@ use vibro_receiver::run_estimate::{
     SteadyWindow,
     find_steady_windows,
 };
-use vibro_types::Rpm;
+use vibro_types::{
+    Rpm,
+    SampleCount,
+};
 
 use self::controls::{
     DraftControl,
@@ -981,8 +984,12 @@ fn show_run(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
         run.vector.amplitude
     ))
     .on_hover_text(format!("{intervals}\nРазброс по оборотам · {run}"));
+    let saturation = run.saturated_revolutions_report();
     ui.small(format!("Запас ADS1256 · {} LSB АЦП", run.adc_headroom.remaining_lsb()))
-        .on_hover_text(run.adc_headroom.to_string());
+        .on_hover_text(format!("{}\n{saturation}", run.adc_headroom));
+    if run.saturated_samples != SampleCount::ZERO {
+        ui.small(saturation);
+    }
 }
 
 fn show_run_overlaps<'a>(
@@ -1989,6 +1996,11 @@ mod tests {
         assert_eq!(
             lines.next().unwrap(),
             format!("  {}", measured.partial_edges),
+            "{source}"
+        );
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("  {}", measured.saturated_revolutions_report()),
             "{source}"
         );
         assert_eq!(lines.next().unwrap(), format!("  {intervals}"), "{source}");
@@ -3734,6 +3746,34 @@ mod tests {
         assert_intervals(
             &ui.frame(Vec::new()),
             &[("Опора 1 · ch0 · 1×", ch0), ("Опора 2 · ch1 · 1×", ch1)],
+        );
+    }
+
+    #[test]
+    fn balance_run_saturated_revolution_count_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_run_saturated_revolutions();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.app.sections.chart = false;
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.view_run(0, rec.selection);
+        ui.click("Назначить", 0);
+        let output = ui.frame(Vec::new());
+        let rows: Vec<_> = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|text| text.starts_with("Полные обороты с насыщением ADS1256"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "Полные обороты с насыщением ADS1256 · 1 из 8",
+                "Полные обороты с насыщением ADS1256 · 2 из 8",
+            ]
         );
     }
 
