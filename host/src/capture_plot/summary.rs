@@ -228,14 +228,14 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         .capture
         .as_ref()
         .map(|capture| (capture, CaptureSummary::new(capture, &view.samples)));
-    if let Some(window) = current {
-        let ticks = window.t_from * SYSTIMER_HZ..window.t_to * SYSTIMER_HZ;
+    let selected_ticks = current.map(|window| window.t_from * SYSTIMER_HZ..window.t_to * SYSTIMER_HZ);
+    if let Some(ticks) = &selected_ticks {
         let confirmed = summary
             .as_ref()
             .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
         ui.label(selected_journal_coverage_label(
             view.start_tick(),
-            ticks,
+            ticks.clone(),
             confirmed,
         ));
     }
@@ -404,6 +404,15 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                             ui.label(period.journal_coverage_label(&summary.confirmed_journal));
                             ui.label(period.longest_unconfirmed_journal_label(&summary.confirmed_journal));
                         });
+                        if let Some(ticks) = &selected_ticks
+                            && let Some(label) = period.selected_journal_coverage_label(
+                                view.start_tick(),
+                                ticks,
+                                &summary.confirmed_journal,
+                            )
+                        {
+                            ui.label(label);
+                        }
                         if let Some(details) = epoch_losses
                             .as_ref()
                             .and_then(|losses| period.journal_losses(losses))

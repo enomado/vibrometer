@@ -329,9 +329,13 @@ fn sample_duration_range(samples: &[Sample]) -> Range<u64> {
     }
 }
 
+// Вычитаем начало до перевода в f64, чтобы не терять точность у больших тиков.
+fn relative_tick(origin: u64, tick: u64) -> f64 {
+    (i128::from(tick) - i128::from(origin)) as f64
+}
+
 fn confirmed_journal_duration(origin: u64, window: Range<f64>, confirmed_journal: &[Range<u64>]) -> f64 {
-    // Вычитаем начало до перевода в f64, чтобы не терять точность у больших тиков.
-    let offset = |tick| (i128::from(tick) - i128::from(origin)) as f64;
+    let offset = |tick| relative_tick(origin, tick);
     let start = confirmed_journal.partition_point(|span| offset(span.end) <= window.start);
     confirmed_journal[start..]
         .iter()
@@ -912,6 +916,47 @@ impl Period<'_> {
         let covered = confirmed_journal_duration(first, 0.0..duration, confirmed_journal);
         let percent = 100.0 * covered / duration;
         format!("{TITLE} · {percent:.2} % времени эпохи")
+    }
+
+    pub fn selected_journal_coverage_label(
+        &self,
+        origin: u64,
+        window: &Range<f64>,
+        confirmed_journal: &[Range<u64>],
+    ) -> Option<String> {
+        let [first, last] = self.sample_bounds?;
+        if !window.start.is_finite() || !window.end.is_finite() {
+            return None;
+        }
+        // Как в сводке всей эпохи, длительность ограничена её крайними сэмплами.
+        let from = window.start.max(relative_tick(origin, first));
+        let to = window.end.min(relative_tick(origin, last));
+        if from >= to {
+            return None;
+        }
+        let covered = confirmed_journal_duration(origin, from..to, confirmed_journal);
+        let seconds = covered / SYSTIMER_HZ;
+        let percent = 100.0 * covered / (to - from);
+        let epoch = self
+            .epoch
+            .map_or_else(|| "эпоха неизвестна".into(), |epoch| format!("эпоха {}", epoch.0));
+        let absolute_tick = |offset: f64| {
+            // Складываем целые части без f64, чтобы сохранить дробь на графике и точные тики CLI.
+            let whole = offset.floor();
+            let thousandths = ((offset - whole) * 1000.0).round() as i128;
+            let tick = (i128::from(origin) + whole as i128) * 1000 + thousandths;
+            let (whole, fraction) = (tick / 1000, tick % 1000);
+            if fraction == 0 {
+                whole.to_string()
+            } else {
+                format!("{whole}.{fraction:03}")
+            }
+        };
+        Some(format!(
+            "Подтверждённое покрытие журнала в выделении по эпохе · {epoch} · тики {}–{} · {seconds:.9} с · {percent:.2} % части эпохи",
+            absolute_tick(from),
+            absolute_tick(to),
+        ))
     }
 
     pub fn longest_unconfirmed_journal_label(&self, confirmed_journal: &[Range<u64>]) -> String {

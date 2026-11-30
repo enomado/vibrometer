@@ -1222,6 +1222,18 @@ fn capture_selected_journal_coverage_panel() {
 }
 
 #[test]
+fn capture_selected_epoch_journal_coverage_panel() {
+    let (rec, _, _) = capture_rig::selected_epoch_journal_coverage_fixture();
+    let rec = parquet_round_trip(&rec);
+    let window = rec.selection.clone().unwrap();
+    let (app, output) = render(rec, false, &[SUMMARY_TITLE]);
+    assert_eq!(app.chart.visible_selection(), Some(&window));
+    capture_rig::assert_selected_epoch_journal_coverage_rows(
+        text_shapes(&output).map(|shape| shape.galley.text()),
+    );
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_panel() {
     let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
@@ -1653,6 +1665,29 @@ fn run_half_window_iq_panel() {
             }
         }
     }
+}
+
+#[test]
+fn run_half_window_iq_spread_panel() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_half_window_iq_spread());
+    let window = rec.selection.clone().unwrap();
+    let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+    let (app, output) = render_with_chart(rec, false, &["Обороты в оценке 1×"], |chart| {
+        chart.open_run(
+            crate::strip::RunPreview {
+                window,
+                channel: Channel::Ch1,
+            },
+            duration,
+        );
+    });
+    let (run, _) = app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
+    assert_eq!(run.revolutions, 9);
+    let mut rows = text_shapes(&output)
+        .map(|shape| shape.galley.text())
+        .filter(|row| row.starts_with("Разброс IQ 1× по половинам окна"));
+    steady_rig::assert_half_window_iq_spread_row(rows.next().expect("разброс IQ по половинам"));
+    assert_eq!(rows.next(), None);
 }
 
 #[test]

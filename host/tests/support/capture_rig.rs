@@ -297,6 +297,46 @@ pub(super) fn selected_journal_coverage_fixture() -> (Recording, [(u64, u64, &'s
     (rec, windows)
 }
 
+#[allow(dead_code)] // Общий сценарий для CLI и графика.
+pub(super) fn selected_epoch_journal_coverage_fixture() -> (Recording, u64, u64) {
+    let mut rec = recording_with_gain_change();
+    let from = BOUNDARY - 72_000;
+    let to = BOUNDARY + 64_000;
+    rec.selection = Some(window_between(from, to));
+    let capture = rec.capture.as_mut().unwrap();
+    capture.events.push(CaptureEvent::JournalGap(CaptureJournalGap {
+        first_tick:          BOUNDARY - 64_000,
+        last_tick:           BOUNDARY - 32_001,
+        omitted_transitions: 1,
+        losses:              CaptureLosses::default(),
+    }));
+    (rec, from, to)
+}
+
+#[allow(dead_code)] // Численный оракул для панели и CLI.
+pub(super) fn assert_selected_epoch_journal_coverage_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    const TOTAL: &str = "Подтверждённое покрытие журнала в выделении · ";
+    const EPOCH: &str = "Подтверждённое покрытие журнала в выделении по эпохе · ";
+    let mut rows = rows.filter(|row| row.starts_with(TOTAL) || row.starts_with(EPOCH));
+    // Общее окно включает 8000 тиков между эпохами, покрытых журналом.
+    assert_eq!(
+        rows.next(),
+        Some("Подтверждённое покрытие журнала в выделении · 0.006500000 с · 76.47 % окна")
+    );
+    let first = format!(
+        "{EPOCH}эпоха 1 · тики {}–{} · 0.002000000 с · 50.00 % части эпохи",
+        BOUNDARY - 72_000,
+        BOUNDARY - 8_000,
+    );
+    let second = format!(
+        "{EPOCH}эпоха 2 · тики {BOUNDARY}–{} · 0.004000000 с · 100.00 % части эпохи",
+        BOUNDARY + 64_000,
+    );
+    assert_eq!(rows.next(), Some(first.as_str()));
+    assert_eq!(rows.next(), Some(second.as_str()));
+    assert_eq!(rows.next(), None);
+}
+
 #[allow(dead_code)] // Общая проверка строк CLI и панели сводки.
 pub(super) fn assert_epoch_journal_coverage_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     const PREFIX: &str = "Подтверждённое покрытие журнала · ";

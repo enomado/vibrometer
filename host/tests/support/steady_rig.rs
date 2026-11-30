@@ -260,6 +260,50 @@ pub(super) fn recording_with_half_window_iq(odd: bool) -> Recording {
 }
 
 #[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_half_window_iq_spread() -> Recording {
+    let mut rec = recording_with_half_window_iq(true);
+    rec.pga = 8;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    for sample in &mut rec.samples {
+        sample.ch0.0 *= i32::from(rec.pga);
+        let tick = sample.tick - BASE;
+        let revolution = tick / FAST_REV;
+        let angle = TAU * (tick % FAST_REV) as f64 / FAST_REV as f64;
+        // Во второй половине отклонения от j600 равны ±(120 + j160) и ±j150.
+        // Первая половина постоянна. Центральный оборот сохраняет отдельный вектор.
+        let signal = match revolution {
+            7 => 120.0 * angle.cos() + 760.0 * angle.sin(),
+            8 => -120.0 * angle.cos() + 440.0 * angle.sin(),
+            9 => 750.0 * angle.sin(),
+            10 => 450.0 * angle.sin(),
+            _ => f64::from(sample.ch1.0),
+        };
+        sample.ch1 = AdcCount((f64::from(rec.pga) * signal).round() as i32);
+    }
+    rec
+}
+
+#[allow(dead_code)] // Численный оракул для панели и analyze_phase.
+pub(super) fn assert_half_window_iq_spread_row(row: &str) {
+    let expected = [0.0, (2.0 * (200.0_f64.powi(2) + 150.0_f64.powi(2)) / 3.0).sqrt()];
+    let mut parts = row.split(" · ");
+    assert_eq!(parts.next(), Some("Разброс IQ 1× по половинам окна"));
+    for (label, spread) in ["первая ", "вторая "].into_iter().zip(expected) {
+        let actual = parts
+            .next()
+            .unwrap()
+            .strip_prefix(label)
+            .unwrap()
+            .strip_suffix(" LSB при PGA 1")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!((actual - spread).abs() < 0.05, "{row}, ожидалось {spread}");
+    }
+    assert_eq!(parts.next(), None);
+}
+
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
 pub(super) fn recording_with_half_window_speed(odd: bool) -> Recording {
     let mut rec = continuous_plateaus(&[(12, FAST_REV, 1200.0, 0.6), (12, 324_000, 1200.0, 0.6)]);
     rec.filename = "001.parquet".into();

@@ -433,6 +433,7 @@ impl ViewedRunEstimate {
             }
             if let Some(halves) = RunRevolution::half_window_iq(revolutions) {
                 ui.label(halves.to_string());
+                ui.label(halves.spread_label());
             }
             if let Some(halves) = RunRevolution::half_window_speed(revolutions) {
                 ui.label(halves.to_string());

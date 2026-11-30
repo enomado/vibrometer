@@ -413,6 +413,7 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 }
                 if let Some(halves) = RunRevolution::half_window_iq(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {halves}")?;
+                    writeln!(out, "{num:>3}  {}", halves.spread_label())?;
                 }
                 if let Some(halves) = RunRevolution::half_window_speed(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {halves}")?;
@@ -1441,6 +1442,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn run_half_window_iq_spread_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_half_window_iq_spread();
+        let path = dir.path().join(&rec.filename);
+        let analyze = || {
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--channel",
+                "ch1",
+                "--min-revs",
+                "2",
+                "--list-revolutions",
+            ])
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            String::from_utf8(out).unwrap()
+        };
+        write_parquet(&path, &rec);
+        let out = analyze();
+        assert_eq!(
+            out.lines().filter(|row| row.starts_with("  1  оборот ")).count(),
+            9
+        );
+        let mut rows = out.lines().filter_map(|row| {
+            row.strip_prefix("  1  ")
+                .filter(|row| row.starts_with("Разброс IQ 1× по половинам окна"))
+        });
+        steady_rig::assert_half_window_iq_spread_row(rows.next().expect(&out));
+        assert_eq!(rows.next(), None, "{out}");
+
+        rec.selection = Some(Selection {
+            t_from: 0.025,
+            t_to:   0.093,
+        });
+        write_parquet(&path, &rec);
+        let out = analyze();
+        assert_eq!(
+            out.lines().filter(|row| row.starts_with("  1  оборот ")).count(),
+            2
+        );
+        assert!(
+            out.lines().any(|row| {
+                row == "  1  Разброс IQ 1× по половинам окна · первая неопределён · вторая неопределён"
+            }),
+            "{out}"
+        );
     }
 
     #[test]

@@ -39,12 +39,12 @@ pub(super) fn write_summary(
         .capture
         .as_ref()
         .map(|capture| (capture, CaptureSummary::new(capture, &rec.samples)));
-    if let Some(window) = window {
+    let selected_ticks = window.map(|window| (window.start, 0.0..(window.end - window.start) as f64));
+    if let Some((origin, ticks)) = &selected_ticks {
         let confirmed = summary
             .as_ref()
             .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
-        let label =
-            selected_journal_coverage_label(window.start, 0.0..(window.end - window.start) as f64, confirmed);
+        let label = selected_journal_coverage_label(*origin, ticks.clone(), confirmed);
         writeln!(out, "  {label}")?;
     }
     let Some((capture, summary)) = summary else {
@@ -107,6 +107,12 @@ pub(super) fn write_summary(
             "    {}",
             period.journal_coverage_label(&summary.confirmed_journal)
         )?;
+        if let Some((origin, ticks)) = &selected_ticks
+            && let Some(label) =
+                period.selected_journal_coverage_label(*origin, ticks, &summary.confirmed_journal)
+        {
+            writeln!(out, "    {label}")?;
+        }
         writeln!(
             out,
             "    {}",

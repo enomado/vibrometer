@@ -466,6 +466,13 @@ impl std::fmt::Display for RunPhaseStep {
 /// Евклидово расстояние между IQ-векторами в LSB при PGA 1.
 pub struct IqDistance(f64);
 
+impl IqDistance {
+    /// Выборочный разброс вокруг комплексного среднего требует двух векторов.
+    fn sample_spread(sum_squared_distances: f64, count: usize) -> Option<Self> {
+        (count >= 2).then(|| Self((sum_squared_distances / (count - 1) as f64).sqrt()))
+    }
+}
+
 impl std::fmt::Display for IqDistance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:.6} LSB при PGA 1", self.0)
@@ -492,6 +499,18 @@ pub struct RunHalfWindowIq {
     first:                VibroVector,
     second:               VibroVector,
     distance:             IqDistance,
+    spreads:              [Option<IqDistance>; 2],
+}
+
+impl RunHalfWindowIq {
+    pub fn spread_label(&self) -> String {
+        let [first, second] = self.spreads.each_ref().map(|spread| {
+            spread
+                .as_ref()
+                .map_or_else(|| "неопределён".into(), ToString::to_string)
+        });
+        format!("Разброс IQ 1× по половинам окна · первая {first} · вторая {second}")
+    }
 }
 
 impl std::fmt::Display for RunHalfWindowIq {
@@ -581,19 +600,20 @@ impl RunRevolution {
     pub fn half_window_iq(revolutions: &[Self]) -> Option<RunHalfWindowIq> {
         let halves = Self::window_halves(revolutions)?;
         let half = halves[0].len();
-        let [first, second] = halves.map(|half_window| {
-            half_window
+        let [(first, first_spread), (second, second_spread)] = halves.map(|half_window| {
+            let vectors = half_window
                 .iter()
-                .map(|revolution| revolution.vector.to_complex())
-                .reduce(|a, b| a + b)
-                .unwrap()
-                / half as f64
+                .map(|revolution| revolution.vector.to_complex());
+            let mean = vectors.clone().reduce(|a, b| a + b).unwrap() / half as f64;
+            let sum_squared_distances = vectors.map(|vector| (vector - mean).norm_sqr()).sum();
+            (mean, IqDistance::sample_spread(sum_squared_distances, half))
         });
         Some(RunHalfWindowIq {
             revolutions_per_half: half,
             first:                VibroVector::from_complex(first),
             second:               VibroVector::from_complex(second),
             distance:             IqDistance((second - first).norm()),
+            spreads:              [first_spread, second_spread],
         })
     }
 
@@ -1703,7 +1723,9 @@ impl<'a> RunWindow<'a> {
             rpm_cv: speed.rpm_cv,
             amplitude_std: (amps.m2.max(0.0) / dof).sqrt(),
             phase_std,
-            iq_std: (iq_m2 / dof).sqrt(),
+            iq_std: IqDistance::sample_spread(iq_m2, n)
+                .expect("оценка содержит минимум два оборота")
+                .0,
         }
     }
 }
