@@ -435,6 +435,7 @@ mod tests {
     use vibro_analysis::math::complex::VibroVector;
     use vibro_protocol::Sample;
     use vibro_receiver::recording_file::{
+        Recording,
         SYSTIMER_HZ,
         write_parquet,
     };
@@ -531,6 +532,39 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn run_iq_sample_count_reports_only_accumulated_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_partial_window_edges();
+        let path = dir.path().join(&rec.filename);
+        let check = |rec: &Recording| {
+            write_parquet(&path, rec);
+            let cli =
+                Cli::try_parse_from(["analyze-phase", "1", "--dir", dir.path().to_str().unwrap()]).unwrap();
+            let mut output = Vec::new();
+            assert_eq!(run(cli, &mut output).unwrap(), ExitCode::SUCCESS);
+            String::from_utf8(output).unwrap()
+        };
+
+        rec.selection = Some(steady_rig::PARTIAL_WINDOW_CASES[0].0.clone());
+        let output = check(&rec);
+        assert!(output.contains("полные обороты 0.040–0.200 с"), "{output}");
+        assert!(
+            output.contains("принято сэмплов 377 · из них в оценке 1× 320 ·"),
+            "{output}"
+        );
+
+        // В старой записи с тиками и без журнала отсутствует отсчёт на 0,1005 с.
+        rec.capture = None;
+        rec.samples.remove(201);
+        let output = check(&rec);
+        assert!(output.contains("полные обороты 0.040–0.200 с"), "{output}");
+        assert!(
+            output.contains("принято сэмплов 376 · из них в оценке 1× 319 ·"),
+            "{output}"
+        );
     }
 
     #[test]

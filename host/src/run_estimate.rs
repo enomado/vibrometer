@@ -227,6 +227,8 @@ pub struct RunMeasurement {
     pub(crate) window_sample_timing: WindowSampleTiming,
     /// Число записанных отсчётов в окне захвата с обоими краями.
     pub(crate) window_sample_count: SampleCount,
+    /// Число отсчётов в суммах IQ по полным оборотам окна.
+    pub(crate) iq_sample_count: SampleCount,
     pub partial_edges:     PartialWindowEdges,
     /// Число предельных кодов выбранного канала во всём окне захвата, включая его края.
     pub saturated_samples: SampleCount,
@@ -446,10 +448,11 @@ impl RunMeasurement {
             CaptureIntegrity::Unknown => "параметры записи без журнала захвата",
         };
         format!(
-            "{} · {} · принято сэмплов {} · PGA {} · номинальная частота АЦП {} Гц ({source}) · {}",
+            "{} · {} · принято сэмплов {} · из них в оценке 1× {} · PGA {} · номинальная частота АЦП {} Гц ({source}) · {}",
             self.capture_integrity,
             self.capture_window,
             self.window_sample_count,
+            self.iq_sample_count,
             self.capture_settings.pga,
             self.capture_settings.sample_rate.as_u16(),
             self.window_sample_timing.report(),
@@ -1208,6 +1211,7 @@ impl<'a> RunWindow<'a> {
             CaptureIntegrity::Verified => samples.len(),
             CaptureIntegrity::Unknown => window_samples().count(),
         });
+        let iq_sample_count = SampleCount(self.points.iter().map(|p| p.iq_sample_count.as_usize()).sum());
         let window_sample_timing = if rec.ticks_reconstructed {
             WindowSampleTiming::Reconstructed
         } else {
@@ -1239,6 +1243,7 @@ impl<'a> RunWindow<'a> {
                 capture_settings,
                 window_sample_timing,
                 window_sample_count,
+                iq_sample_count,
                 SampleCount(saturated_samples),
                 adc_headroom.expect("оценка по полным оборотам содержит отсчёты в окне захвата"),
                 speed,
@@ -1254,6 +1259,7 @@ impl<'a> RunWindow<'a> {
         capture_settings: CaptureSettings,
         window_sample_timing: WindowSampleTiming,
         window_sample_count: SampleCount,
+        iq_sample_count: SampleCount,
         saturated_samples: SampleCount,
         adc_headroom: AdcHeadroom,
         speed: RunSpeed,
@@ -1293,6 +1299,7 @@ impl<'a> RunWindow<'a> {
             capture_settings,
             window_sample_timing,
             window_sample_count,
+            iq_sample_count,
             partial_edges: PartialWindowEdges::between(capture_window, &self.bounds()),
             saturated_samples,
             adc_headroom,

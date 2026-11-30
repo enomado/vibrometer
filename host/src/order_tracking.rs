@@ -43,6 +43,8 @@ pub struct OrderPoint {
     /// Границы полного оборота в секундах от start_tick.
     pub t_from:    f64,
     pub t_to:      f64,
+    /// Число отсчётов, вошедших в суммы IQ этого оборота.
+    pub(crate) iq_sample_count: SampleCount,
     saturated_ch0: SampleCount,
     saturated_ch1: SampleCount,
 }
@@ -178,6 +180,7 @@ pub fn order_track(
             vv_ch1_1x,
             vv_ch0_2x,
             vv_ch1_2x,
+            iq_sample_count: SampleCount(n),
             saturated_ch0: SampleCount(saturated_ch0),
             saturated_ch1: SampleCount(saturated_ch1),
         });
@@ -237,6 +240,7 @@ pub fn smooth_order_points(pts: Vec<OrderPoint>, window: usize) -> Vec<OrderPoin
             vv_ch1_1x:     avg(i1_1x, q1_1x),
             vv_ch0_2x:     avg(i0_2x, q0_2x),
             vv_ch1_2x:     avg(i1_2x, q1_2x),
+            iq_sample_count: pts[i].iq_sample_count,
             saturated_ch0: pts[i].saturated_ch0,
             saturated_ch1: pts[i].saturated_ch1,
         });

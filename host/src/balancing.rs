@@ -425,6 +425,7 @@ mod tests {
             capture_window: capture_window(BASE, BASE + 20 * REV),
             window_sample_timing: WindowSampleTiming::Unknown,
             window_sample_count: vibro_types::SampleCount(401),
+            iq_sample_count: vibro_types::SampleCount(400),
             partial_edges: PartialWindowEdges::default(),
             saturated_samples: vibro_types::SampleCount::ZERO,
             adc_headroom: AdcHeadroom::new(BASE, vibro_types::AdcCount::ZERO),

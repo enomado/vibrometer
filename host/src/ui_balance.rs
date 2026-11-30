@@ -708,6 +708,7 @@ impl BalancePanel {
         show_status(ui, &self.status);
         if let Some(report) = &mut self.report {
             let channel = report.setup.channel;
+            let mut primary_copy_visible = false;
             if report.show(
                 ui,
                 &self.history,
@@ -717,6 +718,7 @@ impl BalancePanel {
                     let actions = self.sessions.result_buttons(ui, &self.dir, Mode::OnePlane, || {
                         report.operator_text(&self.history, &self.sessions)
                     });
+                    primary_copy_visible = ui.clip_rect().contains_rect(actions.response.rect);
                     if let Some(status) = actions.inner {
                         self.status = Some(status);
                     }
@@ -724,6 +726,7 @@ impl BalancePanel {
             ) {
                 self.status = Some(Ok(TRANSFER_PREVIEW_STATUS.into()));
             }
+            let mut copy_selected = false;
             self.history.show(
                 ui,
                 |ui, run, control| {
@@ -741,8 +744,17 @@ impl BalancePanel {
                         &control.run,
                     );
                 },
-                |ui, control| control.show_trim(ui),
+                |ui, control| {
+                    if !primary_copy_visible {
+                        copy_selected = ui.button(COPY_RESULT_LABEL).clicked();
+                    }
+                    control.show_trim(ui);
+                },
             );
+            if copy_selected {
+                ui.ctx()
+                    .copy_text(report.operator_text(&self.history, &self.sessions));
+            }
         }
     }
 }
@@ -1447,6 +1459,17 @@ mod tests {
                 self.frame(Vec::new());
             }
             self.frame(Vec::new())
+        }
+
+        fn scroll_to(&mut self, over: egui::Pos2, label: &str) -> egui::FullOutput {
+            let mut output = self.frame(Vec::new());
+            for _ in 0..12 {
+                if text_shapes(&output).any(|shape| shape.galley.text().starts_with(label)) {
+                    return output;
+                }
+                output = self.scroll_at(over, -180.0);
+            }
+            panic!("прокрутка не показала {label}");
         }
     }
 
@@ -3684,6 +3707,29 @@ mod tests {
     }
 
     #[test]
+    fn run_iq_sample_count_follows_balance_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_partial_window_edges();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.app.sections.chart = false;
+        ui.click("Балансировка", 0);
+        for (index, count) in [(0, 377), (2, 321)] {
+            ui.view_run(0, Some(steady_rig::PARTIAL_WINDOW_CASES[index].0.clone()));
+            ui.click("Назначить", 0);
+            let expected = format!("принято сэмплов {count} · из них в оценке 1× 320 ·");
+            let output = ui.frame(Vec::new());
+            assert!(
+                text_shapes(&output).any(|shape| shape.galley.text().contains(&expected)),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
     fn balance_run_sample_count_in_assigned_panel() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
@@ -5500,6 +5546,52 @@ mod tests {
     }
 
     #[test]
+    fn one_plane_result_scroll_navigation() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = session_rig::write_fixture(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.screen_height = 850.0;
+        ui.click("Балансировка", 0);
+        let output = ui.frame(Vec::new());
+        let over = button_pos(&output, "Две плоскости", 0) + egui::vec2(200.0, 340.0);
+        ui.scroll_to(over, "Открыть сеанс");
+        ui.open_session(session_rig::NAME);
+        ui.scroll_to(over, "Векторы пусков 1×");
+        ui.click("Векторы пусков 1×", 0);
+        ui.scroll_to(over, "Контрольный пуск 2");
+        ui.click("Контрольный пуск 2", 0);
+        let output = ui.scroll_to(over, "Докоррекция · ");
+        assert_shown_amplitudes(
+            &output,
+            "Остаток · ",
+            &[session_rig::EXPECTED_AMPLITUDE + 12.0, 600.0],
+        );
+        let output = ui.scroll_at(over, -400.0);
+
+        // Во втором пуске грузов нет. Остаток определяется дисбалансом 4 г на 200°.
+        assert_rendered_weight(&output, "Докоррекция", 4.0, 20.0);
+        assert!(text_shapes(&output).all(|shape| shape.galley.text() != EXPORT_RESULT_LABEL));
+        let copied = ui.copy_balance_result();
+        assert_copied_lines(
+            &copied,
+            &[
+                "Контрольный пуск · 013.parquet · 0.360–0.580 с · ch1",
+                "Докоррекция · 4.00 г @ 20.0°",
+            ],
+        );
+        assert_copied_residual(&copied, "Остаток 1× · ", 600.0);
+        assert!(!copied.contains("012.parquet"), "{copied}");
+    }
+
+    #[test]
     fn two_plane_result_scroll_navigation() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
@@ -5518,22 +5610,11 @@ mod tests {
         ui.click("Две плоскости", 0);
         let output = ui.frame(Vec::new());
         let over = button_pos(&output, "Две плоскости", 0) + egui::vec2(200.0, 340.0);
-        let scroll_to = |ui: &mut Harness, label: &str, delta: f32| {
-            let mut output = ui.frame(Vec::new());
-            for _ in 0..12 {
-                if text_shapes(&output).any(|shape| shape.galley.text().starts_with(label)) {
-                    return;
-                }
-                output = ui.scroll_at(over, delta);
-            }
-            panic!("прокрутка не показала {label}");
-        };
-        scroll_to(&mut ui, "Открыть сеанс", -180.0);
+        ui.scroll_to(over, "Открыть сеанс");
         ui.open_legacy(LEGACY_TWO_PLANES);
-        scroll_to(&mut ui, "Контрольный пуск 2", -180.0);
+        ui.scroll_to(over, "Контрольный пуск 2");
         ui.click("Контрольный пуск 2", 0);
-        scroll_to(&mut ui, "Докоррекция в плоскости 2", -180.0);
-        let output = ui.frame(Vec::new());
+        let output = ui.scroll_to(over, "Докоррекция в плоскости 2");
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[564.42, 45.0]);
         assert_shown_amplitudes(&output, "Остаток · опора 2 · ", &[255.27, 80.92]);
         let copied = ui.copy_balance_result();
