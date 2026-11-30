@@ -101,6 +101,8 @@ pub(super) const PHASE_ROWS: [&str; 3] = [
     "Сравнение фаз 1× · пуск 3 → 4 · сдвиг фазы не определён · 60.0° ± 12.3° → фаза не определена",
 ];
 
+pub(super) const IQ_DISTANCE_PREFIX: &str = "Изменение вектора 1× · ";
+
 pub(super) fn write_one_plane_prediction_history(dir: &Path) -> OnePlaneSession {
     let write = |number, [amplitude, phase, scatter]: [f64; 3]| {
         write_control(

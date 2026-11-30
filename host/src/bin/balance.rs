@@ -41,9 +41,9 @@ use vibro_receiver::balancing::session::{
 use vibro_receiver::balancing::uncertainty::{
     AdjacentControlComparison,
     AmplitudeComparison,
+    IqVectorDifference,
     ResidualComparison,
     RunIqIntervals,
-    TrialResponse,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
@@ -401,7 +401,7 @@ fn print_run_warnings(
 }
 
 fn print_trial_response(label: fmt::Arguments<'_>, initial: &RunMeasurement, trial: &RunMeasurement) {
-    let response = TrialResponse::between(initial, trial);
+    let response = IqVectorDifference::between(initial, trial);
     let verdict = if response.is_distinguishable() {
         "различим"
     } else {
@@ -651,11 +651,9 @@ fn print_adjacent_control_comparisons<const N: usize>(
         };
         let comparison = AdjacentControlComparison::between(before, after);
         let rpm = comparison.rpm_report();
-        if let Some(amplitude) = comparison.amplitude() {
-            println!("Сравнение 1× · {pair} · {support}{amplitude} · {rpm}");
-            if let Some(phase) = comparison.phase() {
-                println!("Сравнение фаз 1× · {pair} · {support}{phase}");
-            }
+        if let Some(iq) = comparison.iq() {
+            println!("Сравнение 1× · {pair} · {support}{} · {rpm}", iq.amplitude);
+            println!("Сравнение фаз 1× · {pair} · {support}{}", iq.phase);
         } else {
             println!("Сравнение 1× · {pair} · {support}пуски несопоставимы · {rpm}");
         }

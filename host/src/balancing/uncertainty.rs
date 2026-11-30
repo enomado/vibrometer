@@ -37,21 +37,21 @@ impl fmt::Display for CorrectionUncertainty {
     }
 }
 
-/// Отклик пробного груза и радиус разброса разности IQ, в LSB при PGA 1.
-pub struct TrialResponse {
+/// Модуль разности векторов 1× и радиус её разброса, в LSB при PGA 1.
+pub struct IqVectorDifference {
     pub magnitude: f64,
     pub spread:    f64,
 }
 
-impl TrialResponse {
-    pub fn between(initial: &RunMeasurement, with_trial: &RunMeasurement) -> Self {
+impl IqVectorDifference {
+    pub fn between(before: &RunMeasurement, after: &RunMeasurement) -> Self {
         Self {
-            magnitude: (with_trial.vector - initial.vector).amplitude,
-            spread:    initial.iq_std + with_trial.iq_std,
+            magnitude: (after.vector - before.vector).amplitude,
+            spread:    before.iq_std + after.iq_std,
         }
     }
 
-    /// Нуль лежит вне диска разброса отклика, если расстояние больше его радиуса.
+    /// Изменение различимо при строгом зазоре между дисками IQ.
     pub fn is_distinguishable(&self) -> bool {
         self.magnitude > self.spread
     }
@@ -225,10 +225,16 @@ impl fmt::Display for PhaseComparison {
 
 /// Сравнение соседних контрольных пусков на одной опоре.
 pub struct AdjacentControlComparison {
-    before:    Rpm,
-    after:     Rpm,
-    change:    f64,
-    intervals: Option<(AmplitudeComparison, PhaseComparison)>,
+    before: Rpm,
+    after:  Rpm,
+    change: f64,
+    iq:     Option<AdjacentIqComparison>,
+}
+
+pub struct AdjacentIqComparison {
+    pub amplitude: AmplitudeComparison,
+    pub phase:     PhaseComparison,
+    pub vector:    IqVectorDifference,
 }
 
 impl AdjacentControlComparison {
@@ -238,26 +244,23 @@ impl AdjacentControlComparison {
             before: before.rpm,
             after: after.rpm,
             change,
-            intervals: (change.abs() <= MAX_BALANCE_RPM_CHANGE).then(|| {
-                (
-                    AmplitudeComparison::between(before, after),
-                    PhaseComparison::between(before, after),
-                )
+            iq: (change.abs() <= MAX_BALANCE_RPM_CHANGE).then(|| {
+                AdjacentIqComparison {
+                    amplitude: AmplitudeComparison::between(before, after),
+                    phase:     PhaseComparison::between(before, after),
+                    vector:    IqVectorDifference::between(before, after),
+                }
             }),
         }
     }
 
     /// При превышении допуска по оборотам измерения 1× несопоставимы.
     pub fn rpm_matches(&self) -> bool {
-        self.intervals.is_some()
+        self.iq.is_some()
     }
 
-    pub fn amplitude(&self) -> Option<&AmplitudeComparison> {
-        self.intervals.as_ref().map(|(amplitude, _)| amplitude)
-    }
-
-    pub fn phase(&self) -> Option<&PhaseComparison> {
-        self.intervals.as_ref().map(|(_, phase)| phase)
+    pub fn iq(&self) -> Option<&AdjacentIqComparison> {
+        self.iq.as_ref()
     }
 
     pub fn rpm_report(&self) -> String {

@@ -36,9 +36,9 @@ use super::uncertainty::{
     AdjacentControlComparison,
     AmplitudeComparison,
     CorrectionUncertainty,
+    IqVectorDifference,
     ResidualComparison,
     RunIqIntervals,
-    TrialResponse,
 };
 use super::{
     ResidualPrediction,
@@ -249,7 +249,7 @@ pub fn one_plane_text(
     write_run_iq_intervals(&mut text, "Начальный пуск", &setup.initial, channel, initial);
     writeln!(text, "Пробный груз · {}", setup.trial).unwrap();
     write_run_iq_intervals(&mut text, "Пробный пуск", &setup.with_trial, channel, with_trial);
-    let response = TrialResponse::between(initial, with_trial);
+    let response = IqVectorDifference::between(initial, with_trial);
     writeln!(text, "{}", trial_response_text("Пробный", &response)).unwrap();
     if let Some(ReportControl {
         runs,
@@ -335,7 +335,7 @@ pub fn two_plane_text(
     let [_, trial_roles @ ..] = CALIBRATION_LABELS;
     for (role, runs) in trial_roles.into_iter().zip(&measurements.trials) {
         for (i, (initial, with_trial)) in measurements.initial.iter().zip(runs).enumerate() {
-            let response = TrialResponse::between(initial, with_trial);
+            let response = IqVectorDifference::between(initial, with_trial);
             let line = trial_response_text(&format!("{role} · опора {}", i + 1), &response);
             writeln!(text, "{line}").unwrap();
         }
@@ -428,7 +428,7 @@ fn write_run_iq_intervals(
     }
 }
 
-pub fn trial_response_text(role: &str, response: &TrialResponse) -> String {
+pub fn trial_response_text(role: &str, response: &IqVectorDifference) -> String {
     let verdict = if response.is_distinguishable() {
         "различим"
     } else {
@@ -492,15 +492,27 @@ pub fn for_each_adjacent_line<const N: usize>(
             String::new()
         };
         let comparison = AdjacentControlComparison::between(before, after);
-        if let (Some(amplitude), Some(phase)) = (comparison.amplitude(), comparison.phase()) {
+        if let Some(iq) = comparison.iq() {
             line(
-                format!("Сравнение 1× · {pair} · {support}{amplitude}"),
+                format!("Сравнение 1× · {pair} · {support}{}", iq.amplitude),
                 AdjacentLineKind::Amplitude {
-                    decrease: amplitude.is_decrease(),
+                    decrease: iq.amplitude.is_decrease(),
                 },
             );
             line(
-                format!("Сравнение фаз 1× · {pair} · {support}{phase}"),
+                format!("Сравнение фаз 1× · {pair} · {support}{}", iq.phase),
+                AdjacentLineKind::Info,
+            );
+            let verdict = if iq.vector.is_distinguishable() {
+                "изменение различимо"
+            } else {
+                "в пределах разброса"
+            };
+            line(
+                format!(
+                    "Изменение вектора 1× · {pair} · {support}|Δ1×| {:.2} LSB при PGA 1 · сумма радиусов IQ {:.2} LSB · {verdict}",
+                    iq.vector.magnitude, iq.vector.spread,
+                ),
                 AdjacentLineKind::Info,
             );
         } else {

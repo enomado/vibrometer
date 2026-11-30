@@ -31,8 +31,8 @@ use vibro_receiver::balancing::session::{
     overlapping_run_windows,
 };
 use vibro_receiver::balancing::uncertainty::{
+    IqVectorDifference,
     RunIqIntervals,
-    TrialResponse,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
@@ -1032,7 +1032,7 @@ fn show_trial_response(
     let (Some(initial), Some(with_trial)) = (initial, with_trial) else {
         return;
     };
-    let response = TrialResponse::between(initial, with_trial);
+    let response = IqVectorDifference::between(initial, with_trial);
     let mut label = egui::RichText::new(trial_response_text(role, &response));
     if !response.is_distinguishable() {
         label = label.color(ui.visuals().warn_fg_color);
@@ -1339,6 +1339,7 @@ mod tests {
         window_between,
     };
     use super::control_history_rig::{
+        IQ_DISTANCE_PREFIX,
         ONE_PLANE_PREDICTION_PHASE_ROWS,
         PHASE_ROWS,
         TWO_PLANE_PHASE_ROWS,
@@ -5603,7 +5604,7 @@ mod tests {
     }
 
     #[test]
-    fn copied_adjacent_control_one_plane() {
+    fn adjacent_control_iq_distance_panel_one_plane() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let mut session = write_phase_history(dir);
@@ -5640,6 +5641,7 @@ mod tests {
                 .filter(|row| row.starts_with("Сравнение фаз 1×"))
                 .collect();
             assert_eq!(phases, expected.as_slice());
+            assert_eq!(shown_iq_distances(&output), phases.len());
             if index == 4 {
                 assert_adjacent_rpm_mismatch(&output, "Сравнение 1× · пуск 4 → 5 · ", warning);
             }
@@ -5688,8 +5690,11 @@ mod tests {
     }
 
     fn assert_copied_adjacent_control(copied: &str, output: &egui::FullOutput) {
-        let is_comparison =
-            |line: &&str| line.starts_with("Сравнение 1× · ") || line.starts_with("Сравнение фаз 1× · ");
+        let is_comparison = |line: &&str| {
+            line.starts_with("Сравнение 1× · ")
+                || line.starts_with("Сравнение фаз 1× · ")
+                || line.starts_with(IQ_DISTANCE_PREFIX)
+        };
         let shown: Vec<_> = text_shapes(output)
             .map(|shape| shape.galley.text())
             .filter(is_comparison)
@@ -5698,8 +5703,14 @@ mod tests {
         assert_eq!(copied.lines().filter(is_comparison).collect::<Vec<_>>(), shown);
     }
 
+    fn shown_iq_distances(output: &egui::FullOutput) -> usize {
+        text_shapes(output)
+            .filter(|shape| shape.galley.text().starts_with(IQ_DISTANCE_PREFIX))
+            .count()
+    }
+
     #[test]
-    fn copied_adjacent_control_two_planes() {
+    fn adjacent_control_iq_distance_panel_two_planes() {
         for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path();
@@ -5723,7 +5734,7 @@ mod tests {
                 ui.click("Балансировка", 0);
                 ui.click("Две плоскости", 0);
                 ui.open_legacy(LEGACY_TWO_PLANES);
-                let output = ui.scroll_down("Рассчитать");
+                let output = ui.scroll("Рассчитать", -550.0);
                 let copied = ui.copy_balance_result();
                 assert_copied_adjacent_control(&copied, &output);
                 let phases: Vec<_> = text_shapes(&output)
@@ -5737,6 +5748,7 @@ mod tests {
                 } else {
                     assert_eq!(phases, rows);
                 }
+                assert_eq!(shown_iq_distances(&output), phases.len());
             }
         }
     }

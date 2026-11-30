@@ -1,3 +1,4 @@
+use std::f64::consts::FRAC_PI_2;
 use std::fs;
 use std::path::Path;
 use std::process::{
@@ -16,6 +17,7 @@ use capture_rig::{
     window_between,
 };
 use control_history_rig::{
+    IQ_DISTANCE_PREFIX,
     ONE_PLANE_PREDICTION_PHASE_ROWS,
     PHASE_ROWS,
     TWO_PLANE_PHASE_ROWS,
@@ -37,6 +39,7 @@ use two_plane_rig::{
     TwoPlaneRig,
     iq_perturbation,
 };
+use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::session::{
     Acquisition,
     ControlIndex,
@@ -51,6 +54,7 @@ use vibro_receiver::balancing::session::{
     SessionName,
     TwoPlaneSession,
 };
+use vibro_receiver::balancing::uncertainty::AdjacentControlComparison;
 use vibro_receiver::balancing::{
     measure_run,
     measure_run_pair,
@@ -1610,6 +1614,85 @@ fn compare_adjacent_controls_cli_two_plane() {
             Acquisition::MoveSensor(_) => {
                 assert_eq!(second_pair[1], format!("{second_support}{ADJACENT_RPM_MISMATCH}"))
             }
+        }
+    }
+}
+
+#[test]
+fn adjacent_control_iq_distance_operator_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = write_two_plane_phase_history(dir, Acquisition::MoveSensor(Channel::Ch1));
+    // Одинаковые амплитуды 250 LSB. Изменения фаз по опорам — 5° → 60° и −5° → 5°,
+    // затем 60° → 110° на первой опоре и несопоставимые обороты на второй.
+    let phase_steps: [&[f64]; 3] = [&[], &[55.0, 10.0], &[50.0]];
+    for (index, steps) in phase_steps.into_iter().enumerate() {
+        session.history.selected = Some(ControlIndex(index));
+        write_two_plane_session(dir, &session);
+        let stdout = assert_success(cli(
+            dir,
+            &["replay-two-plane", TWO_PLANE_SESSION_NAME, "--operator-report"],
+        ));
+        let rows: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix(IQ_DISTANCE_PREFIX))
+            .collect();
+        assert_eq!(rows.len(), steps.len(), "{stdout}");
+        for (support, (row, phase_step)) in rows.into_iter().zip(steps).enumerate() {
+            let label = format!("пуск {index} → {} · опора {} · |Δ1×| ", index + 1, support + 1);
+            let (distance, spread) = row
+                .strip_prefix(&label)
+                .unwrap()
+                .split_once(" LSB при PGA 1 · сумма радиусов IQ ")
+                .unwrap();
+            let (spread, verdict) = spread.split_once(" LSB · ").unwrap();
+            let expected_distance = 500.0 * (phase_step.to_radians() / 2.0).sin();
+            let expected_spread = 250.0 * (2.0_f64 / 11.0).sqrt();
+            assert!(
+                (distance.parse::<f64>().unwrap() - expected_distance).abs() < 0.15,
+                "{row}"
+            );
+            assert!(
+                (spread.parse::<f64>().unwrap() - expected_spread).abs() < 0.15,
+                "{row}"
+            );
+            assert_eq!(
+                verdict,
+                if support == 0 {
+                    "изменение различимо"
+                } else {
+                    "в пределах разброса"
+                },
+                "{row}",
+            );
+        }
+        if index == 2 {
+            assert!(stdout.contains(&format!(
+                "Сравнение 1× · пуск 2 → 3 · опора 2 · {ADJACENT_RPM_MISMATCH}",
+            )));
+        }
+    }
+}
+
+#[test]
+fn adjacent_control_iq_distance_tangent_disks() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let run = write_adjacent_control(dir, 40, [[500.0, 0.0]; 2], false);
+    let mut before = run.measure_parquet(dir, Channel::Ch0).unwrap();
+    before.vector = VibroVector::new(500.0, -FRAC_PI_2);
+    before.iq_std = 600.0;
+    let mut after = before;
+    after.vector = VibroVector::new(500.0, FRAC_PI_2);
+    // Центры на противоположных концах диаметра, касание при сумме радиусов 1000 LSB.
+    for (radius, distinguishable) in [(399.0, true), (400.0, false), (401.0, false)] {
+        after.iq_std = radius;
+        for (before, after) in [(&before, &after), (&after, &before)] {
+            let comparison = AdjacentControlComparison::between(before, after);
+            let vector = &comparison.iq().unwrap().vector;
+            assert_eq!(vector.magnitude, 1000.0);
+            assert_eq!(vector.spread, 600.0 + radius);
+            assert_eq!(vector.is_distinguishable(), distinguishable);
         }
     }
 }
