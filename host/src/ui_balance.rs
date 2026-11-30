@@ -2776,7 +2776,7 @@ mod tests {
             ui.click(&format!("{label} амплитуды 1× · {}", row.amplitude_label()), 0);
             let output = ui.frame(Vec::new());
             let estimate = ui.app.run_estimate.as_ref().unwrap();
-            let focused = estimate.focused_revolution.as_ref().unwrap();
+            let focused = estimate.focused_run_range.as_ref().unwrap();
             assert_eq!((focused.t_from, focused.t_to), (from, to));
             assert_eq!(ui.app.chart.locked_cursor_t, Some(from.midpoint(to)));
             assert_eq!(estimate.window, window);
@@ -2793,6 +2793,66 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    fn evaluated_window_navigation_preserves_the_assigned_window_and_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_partial_window_edges();
+        let stored = Selection {
+            t_from: 0.02,
+            t_to:   0.04,
+        };
+        rec.selection = Some(stored.clone());
+        for sample in &mut rec.samples {
+            sample.ch1 = sample.ch0;
+        }
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        let window = steady_rig::PARTIAL_WINDOW_CASES[0].0.clone();
+        let channel = Channel::Ch1;
+        ui.app.open_balance_run(ChartRun {
+            filename: rec.filename,
+            preview:  crate::strip::RunPreview {
+                window: window.clone(),
+                channel,
+            },
+        });
+        ui.click("В оценке 1× · 0.160000 с · 85.11 % окна", 0);
+        let output = ui.frame(Vec::new());
+
+        let expected = Selection {
+            t_from: 0.04,
+            t_to:   0.20,
+        };
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.focused_run_range.as_ref(), Some(&expected));
+        assert_eq!(ui.app.chart.locked_cursor_t, Some(expected.t_from.midpoint(expected.t_to)));
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, channel);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+        assert_eq!(ui.app.chart.selection.as_ref(), Some(&stored));
+        assert_eq!(load_recording(&path, None).selection, Some(stored));
+
+        let bounds: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let egui::Shape::LineSegment { points, stroke } = &shape.shape else {
+                    return None;
+                };
+                (stroke.color == egui::Color32::from_rgb(106, 220, 181)).then(|| {
+                    let rect = shape.clip_rect;
+                    (points[0].x - rect.left()) / rect.width()
+                })
+            })
+            .collect();
+        assert_eq!(bounds.len(), 2);
+        assert!((bounds[0] - 1.0 / 12.0).abs() < 0.01, "{bounds:?}");
+        assert!((bounds[1] - 11.0 / 12.0).abs() < 0.01, "{bounds:?}");
     }
 
     #[test]
@@ -2838,7 +2898,7 @@ mod tests {
         assert_eq!(estimate.window, window);
         assert_eq!(estimate.channel, channel);
         assert_eq!(estimate.result.as_ref().unwrap().0.vector, expected.vector);
-        assert_eq!(estimate.focused_revolution.as_ref(), Some(&saturated.bounds));
+        assert_eq!(estimate.focused_run_range.as_ref(), Some(&saturated.bounds));
         assert_eq!(ui.app.chart.visible_selection(), Some(&window));
         assert_eq!(ui.app.chart.selection.as_ref(), Some(&stored));
         assert_eq!(

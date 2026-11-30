@@ -366,7 +366,7 @@ fn print_run(num: u32, label_suffix: &str, support: u8, window: &Selection, run:
         "{label} · окно {:.2}–{:.2} с · {run} · {} · {} · {} · {intervals}",
         window.t_from,
         window.t_to,
-        run.capture_report(),
+        run.capture_report_with_intervals(),
         run.evaluated_window_report(),
         run.partial_edges,
     );
@@ -625,8 +625,9 @@ fn replay_one_plane(dir: &Path, name: &str, file: SessionFile, show_history: boo
 fn print_saved_one_plane_run(role: &str, source: &RunRef, channel: Channel, run: &RunMeasurement) {
     let intervals = RunIqIntervals::from_measurement(run);
     println!(
-        "{role} · {} · {run} · {} · {} · {intervals}",
+        "{role} · {} · {run} · {} · {} · {} · {intervals}",
         source.source_label(channel),
+        run.capture_report_with_intervals(),
         run.evaluated_window_report(),
         run.partial_edges,
     );
@@ -883,7 +884,7 @@ fn print_saved_two_plane_run(
         let intervals = RunIqIntervals::from_measurement(&measurement);
         println!(
             "{label} · {measurement} · {} · {} · {} · {intervals}",
-            measurement.capture_report(),
+            measurement.capture_report_with_intervals(),
             measurement.evaluated_window_report(),
             measurement.partial_edges,
         );

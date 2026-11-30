@@ -389,7 +389,7 @@ fn write_run_iq_intervals(
     writeln!(
         text,
         "  {}\n  Обороты · {}\n  {}\n  {}\n  {intervals}",
-        run.capture_report(),
+        run.capture_report_with_intervals(),
         run.speed_report(),
         run.evaluated_window_report(),
         run.partial_edges,

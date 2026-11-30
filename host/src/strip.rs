@@ -266,7 +266,7 @@ impl StripChart {
         self.center_and_pin_cursor(center, half_width);
     }
 
-    pub(crate) fn show_run_revolution(&mut self, bounds: &Selection) {
+    pub(crate) fn show_run_range(&mut self, bounds: &Selection) {
         let center = bounds.t_from.midpoint(bounds.t_to);
         let half_width = (bounds.t_to - bounds.t_from) * 0.6;
         self.center_and_pin_cursor(center, half_width);
@@ -623,14 +623,14 @@ const SELECTION_BORDER: Color32 = Color32::from_rgba_premultiplied(35, 65, 128, 
 const AXIS_COLOR: Color32 = Color32::from_rgb(120, 120, 130);
 const CAPTURE_BOUNDARY_COLOR: Color32 = Color32::from_rgb(105, 170, 235);
 const CAPTURE_WARNING_COLOR: Color32 = Color32::from_rgb(244, 178, 94);
-const REVOLUTION_BOUNDARY_COLOR: Color32 = Color32::from_rgb(106, 220, 181);
+const RUN_BOUNDARY_COLOR: Color32 = Color32::from_rgb(106, 220, 181);
 
 pub(crate) fn show_strip_chart(
     ui: &mut egui::Ui,
     chart: &mut StripChart,
     lanes: Vec<LaneData<'_>>,
     marks: &[CaptureMark],
-    revolution: Option<&Selection>,
+    focused_run_range: Option<&Selection>,
 ) -> Rect {
     let n_lanes = lanes.len().max(1);
     let available = ui.available_size();
@@ -783,15 +783,11 @@ pub(crate) fn show_strip_chart(
         }
     }
 
-    if let Some(bounds) = revolution {
+    if let Some(bounds) = focused_run_range {
         let clipped = painter.with_clip_rect(chart_rect);
         for time in [bounds.t_from, bounds.t_to] {
             let x = x_axis.to_screen(time);
-            clipped.vline(
-                x,
-                chart_rect.y_range(),
-                Stroke::new(1.0, REVOLUTION_BOUNDARY_COLOR),
-            );
+            clipped.vline(x, chart_rect.y_range(), Stroke::new(1.0, RUN_BOUNDARY_COLOR));
         }
     }
 

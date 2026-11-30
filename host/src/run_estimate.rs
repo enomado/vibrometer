@@ -453,6 +453,14 @@ impl RunMeasurement {
         )
     }
 
+    pub fn capture_report_with_intervals(&self) -> String {
+        let report = self.capture_report();
+        match self.sample_intervals() {
+            Some(intervals) => format!("{report} · {intervals}"),
+            None => report,
+        }
+    }
+
     pub fn sample_intervals(&self) -> Option<SampleIntervalStats> {
         match self.window_sample_timing {
             WindowSampleTiming::Measured(stats) => Some(stats),

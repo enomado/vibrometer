@@ -1285,7 +1285,7 @@ fn run_rpm_extrema_navigation() {
         let estimate = app.run_estimate.as_ref().unwrap();
         assert_eq!(estimate.window, window);
         assert_eq!(estimate.channel, Channel::Ch1);
-        assert_eq!(estimate.focused_revolution.as_ref(), Some(&revolution.bounds));
+        assert_eq!(estimate.focused_run_range.as_ref(), Some(&revolution.bounds));
         assert_eq!(
             app.chart.locked_cursor_t,
             Some(revolution.bounds.t_from.midpoint(revolution.bounds.t_to))
@@ -1338,7 +1338,7 @@ fn revolution_iq_distance_navigation() {
     let estimate = app.run_estimate.as_ref().unwrap();
     assert_eq!(estimate.window, window);
     assert_eq!(estimate.channel, Channel::Ch1);
-    assert_eq!(estimate.focused_revolution.as_ref(), Some(&bounds));
+    assert_eq!(estimate.focused_run_range.as_ref(), Some(&bounds));
     assert_eq!(
         app.chart.locked_cursor_t,
         Some(bounds.t_from.midpoint(bounds.t_to))

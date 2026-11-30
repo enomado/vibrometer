@@ -267,22 +267,27 @@ struct ViewData {
 }
 
 struct ViewedRunEstimate {
-    recording:          usize,
-    window:             Selection,
-    channel:            Channel,
-    result:             Result<(RunMeasurement, Vec<RunRevolution>), RunError>,
-    focused_revolution: Option<Selection>,
+    recording:         usize,
+    window:            Selection,
+    channel:           Channel,
+    result:            Result<(RunMeasurement, Vec<RunRevolution>), RunError>,
+    focused_run_range: Option<Selection>,
+}
+
+enum RunSummaryAction {
+    ShowSample(u64),
+    ShowEvaluatedRange(Selection),
 }
 
 impl ViewedRunEstimate {
-    fn show_summary(&self, ui: &mut egui::Ui) -> Option<u64> {
+    fn show_summary(&self, ui: &mut egui::Ui) -> Option<RunSummaryAction> {
         match &self.result {
-            Ok((run, _)) => {
+            Ok((run, revolutions)) => {
                 ui.label(run.to_string())
                     .on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
                 ui.label(run.adc_headroom.code_report());
                 let tick = run.adc_headroom.tick;
-                let clicked = ui
+                let sample_clicked = ui
                     .link(format!("тик {tick}"))
                     .on_hover_text("Показать отсчёт на графике")
                     .clicked();
@@ -294,15 +299,31 @@ impl ViewedRunEstimate {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {warning}"));
                 }
                 ui.label(run.capture_report());
-                ui.label(run.evaluated_window_report());
+                let range_clicked = ui
+                    .link(run.evaluated_window_report())
+                    .on_hover_text("Показать все полные обороты оценки на графике")
+                    .clicked();
                 ui.label(run.partial_edges.to_string());
-                clicked.then_some(tick)
+                if range_clicked {
+                    // Успешная оценка содержит полные обороты в порядке времени.
+                    Some(RunSummaryAction::ShowEvaluatedRange(Selection {
+                        t_from: revolutions.first().unwrap().bounds.t_from,
+                        t_to:   revolutions.last().unwrap().bounds.t_to,
+                    }))
+                } else {
+                    sample_clicked.then_some(RunSummaryAction::ShowSample(tick))
+                }
             }
             Err(err) => {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {err}"));
                 None
             }
         }
+    }
+
+    fn focus_range(&mut self, chart: &mut StripChart, bounds: Selection) {
+        chart.show_run_range(&bounds);
+        self.focused_run_range = Some(bounds);
     }
 
     fn show_revolutions(&self, ui: &mut egui::Ui, channel_label: &str) -> Option<Selection> {
@@ -946,7 +967,7 @@ impl eframe::App for VibroApp {
                     window,
                     channel: chart_channel,
                     result,
-                    focused_revolution: None,
+                    focused_run_range: None,
                 });
             }
             if self.chart.run_preview.is_none() {
@@ -1191,10 +1212,17 @@ impl eframe::App for VibroApp {
                         }
                         if let Some(estimate) = &mut self.run_estimate
                             && Some(estimate.recording) == self.view_recording
-                            && let Some(tick) = estimate.show_summary(ui)
+                            && let Some(action) = estimate.show_summary(ui)
                         {
-                            self.chart.show_run_sample((tick - start_tick) as f64 / SYSTIMER_HZ);
-                            estimate.focused_revolution = None;
+                            match action {
+                                RunSummaryAction::ShowSample(tick) => {
+                                    self.chart.show_run_sample((tick - start_tick) as f64 / SYSTIMER_HZ);
+                                    estimate.focused_run_range = None;
+                                }
+                                RunSummaryAction::ShowEvaluatedRange(bounds) => {
+                                    estimate.focus_range(&mut self.chart, bounds);
+                                }
+                            }
                             ui.ctx().request_repaint();
                         }
                         if let Some(ct) = self.chart.active_cursor_t() {
@@ -1351,8 +1379,7 @@ impl eframe::App for VibroApp {
                 && Some(estimate.recording) == self.view_recording
                 && let Some(bounds) = estimate.show_revolutions(ui, channel_label)
             {
-                self.chart.show_run_revolution(&bounds);
-                estimate.focused_revolution = Some(bounds);
+                estimate.focus_range(&mut self.chart, bounds);
                 self.sections.chart = true;
                 ui.ctx().request_repaint();
             }
@@ -1556,11 +1583,17 @@ impl eframe::App for VibroApp {
                 .filter(|(i, _)| self.lane_visible[*i])
                 .map(|(_, l)| l)
                 .collect();
-            let revolution = self
+            let focused_run_range = self
                 .run_estimate
                 .as_ref()
-                .and_then(|estimate| estimate.focused_revolution.as_ref());
-            show_strip_chart(ui, &mut self.chart, visible_lanes, &capture_plot.marks, revolution);
+                .and_then(|estimate| estimate.focused_run_range.as_ref());
+            show_strip_chart(
+                ui,
+                &mut self.chart,
+                visible_lanes,
+                &capture_plot.marks,
+                focused_run_range,
+            );
         });
         if let Some(action) = self.balance.show(
             ui.ctx(),

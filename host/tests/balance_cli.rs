@@ -236,7 +236,112 @@ fn balance_run_actual_sample_rate_in_operator_report() {
         let source = format!("{role} · {}", run.source_label(session.setup.channel));
         let mut lines = report.lines();
         assert!(lines.any(|line| line == source), "{report}");
-        assert!(lines.next().unwrap().ends_with(summary), "{report}");
+        let capture = lines.next().unwrap().split(" · интервалы между сэмплами").next().unwrap();
+        assert!(capture.ends_with(summary), "{report}");
+    }
+}
+
+#[test]
+fn balance_run_sample_intervals_report_two_supports() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let acquisition = Acquisition::MoveSensor(Channel::Ch0);
+    let mut session = two_plane_rig::session_fixture(dir, acquisition);
+    let [initial, trial, _] = &session.setup.calibration;
+    let [(first, _), (second, _)] = initial.sources(acquisition);
+    for (run, jitter, edge_shift) in [(first, 1000, 4000), (second, 2000, 6000)] {
+        let path = dir.join(&run.filename);
+        let mut rec = recording_file::try_load_recording(&path, None).unwrap();
+        // Номинальный шаг 8000 тиков. Нечётные отсчёты задают p99,
+        // а сдвиг на правом неполном обороте (0,559 с) задаёт максимум окна.
+        for sample in rec.samples.iter_mut().skip(1).step_by(2) {
+            sample.tick += jitter;
+        }
+        rec.samples[1118].tick += edge_shift;
+        // Самый длинный интервал файла остаётся за назначенным окном.
+        rec.samples[100].tick += 7000;
+        write_parquet(&path, &rec);
+    }
+    let legacy = trial.second.as_ref().unwrap();
+    let path = dir.join(&legacy.filename);
+    let mut rec = recording_file::try_load_recording(&path, None).unwrap();
+    rec.ticks_reconstructed = true;
+    write_parquet(&path, &rec);
+    assert!(
+        recording_file::try_load_recording(&path, None)
+            .unwrap()
+            .ticks_reconstructed
+    );
+
+    // Коэффициенты сеанса должны соответствовать Parquet с изменёнными тиками.
+    let calibration = session.setup.calibrate(None, |run| run.recording_parquet(dir)).unwrap();
+    session.influence = calibration.balance.influence.components();
+    write_two_plane_session(dir, &session);
+    let name = TWO_PLANE_SESSION_NAME;
+    let operator = assert_operator_report(dir, "replay-two-plane", name, Mode::TwoPlanes);
+    let replay = assert_success(cli(dir, &["replay-two-plane", name, "--history"]));
+    for runs in session
+        .setup
+        .calibration
+        .iter()
+        .chain([&session.history.entries[0].runs])
+    {
+        for (run, _) in runs.sources(acquisition) {
+            select_saved_window(dir, run);
+        }
+    }
+    let direct = assert_success(two_plane_cli(
+        dir,
+        ["30,31", "32,33", "34,35"],
+        &["--control", "36,37"],
+    ));
+    for (report_role, cli_role, support, run, expected) in [
+        (
+            "Начальный",
+            "Начальный пуск",
+            1,
+            first,
+            "интервалы между сэмплами · p99 9000 тиков (0.000562500 с) · максимум 11000 тиков (0.000687500 с)",
+        ),
+        (
+            "Начальный",
+            "Начальный пуск",
+            2,
+            second,
+            "интервалы между сэмплами · p99 10000 тиков (0.000625000 с) · максимум 12000 тиков (0.000750000 с)",
+        ),
+        (
+            "Пробный 1",
+            "Пробный пуск 1",
+            2,
+            legacy,
+            "шкала времени восстановлена по номиналу",
+        ),
+    ] {
+        let source = run.source_label(Channel::Ch0);
+        let heading = format!("{report_role} · опора {support} · {source}");
+        let mut lines = operator.lines().skip_while(|line| *line != heading);
+        assert_eq!(lines.next(), Some(heading.as_str()), "{operator}");
+        let report_row = lines.next().unwrap();
+        let replay_prefix = format!("{cli_role} · опора {support} · {source} · ");
+        let replay_row = replay
+            .lines()
+            .find(|line| line.starts_with(&replay_prefix))
+            .expect(&replay);
+        let number = run.filename.strip_suffix(".parquet").unwrap();
+        let direct_prefix = format!("{number} · опора {support} · окно");
+        let direct_row = direct
+            .lines()
+            .find(|line| line.starts_with(&direct_prefix))
+            .expect(&direct);
+        for row in [report_row, replay_row, direct_row] {
+            assert!(row.contains(expected), "ожидалось {expected}\n{row}");
+            assert_eq!(
+                row.matches("p99").count(),
+                usize::from(expected.contains("p99")),
+                "{row}"
+            );
+        }
     }
 }
 
