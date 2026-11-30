@@ -12,6 +12,7 @@ use vibro_receiver::capture_summary::{
     LOSS_BOUNDARY_NOTE,
     LossCount,
     SAMPLE_GAPS_TITLE,
+    SelectedJournalSamples,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_OMITTED_JOURNAL_TRANSITIONS,
@@ -229,17 +230,23 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         .as_ref()
         .map(|capture| (capture, CaptureSummary::new(capture, &view.samples)));
     let selected_ticks = current.map(|window| window.t_from * SYSTIMER_HZ..window.t_to * SYSTIMER_HZ);
+    let confirmed = summary
+        .as_ref()
+        .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
+    let selected_samples = current.map(|window| {
+        SelectedJournalSamples::from_selection(&view.samples, view.start_tick(), window, confirmed)
+    });
     if let Some(ticks) = &selected_ticks {
-        let confirmed = summary
-            .as_ref()
-            .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
         ui.label(selected_journal_coverage_label(
             view.start_tick(),
             ticks.clone(),
             confirmed,
         ));
     }
-    let Some((capture, summary)) = summary else {
+    if let Some(samples) = &selected_samples {
+        ui.label(samples.label());
+    }
+    let Some((capture, summary)) = &summary else {
         ui.label(format!(
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {VERIFIED_DURATION} неизвестна"
         ));
@@ -413,6 +420,11 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                         {
                             ui.label(label);
                         }
+                        if let Some(samples) = &selected_samples
+                            && let Some(label) = period.selected_journal_sample_counts_label(samples)
+                        {
+                            ui.label(label);
+                        }
                         if let Some(details) = epoch_losses
                             .as_ref()
                             .and_then(|losses| period.journal_losses(losses))
@@ -489,7 +501,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     ui.label(total.to_string());
                 }
                 let journal_event = show_journal_timeline(ui, &timeline);
-                let sample_gap = show_sample_gaps(ui, &summary);
+                let sample_gap = show_sample_gaps(ui, summary);
                 boundary.or(frame_gap).or(journal_event).or(sample_gap)
             };
             interval

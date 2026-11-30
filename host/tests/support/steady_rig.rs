@@ -580,6 +580,34 @@ pub(super) fn recording_with_rpm_out_of_band_counts() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Общий сценарий CLI и графика.
+pub(super) fn recording_with_rpm_out_of_band_sequences() -> Recording {
+    let mut rec = continuous_plateaus(&[
+        (24, FAST_REV, 1200.0, 0.6),
+        (8, 328_000, 1200.0, 0.6),
+        (24, FAST_REV, 1200.0, 0.6),
+        (1, 344_000, 1200.0, 0.6),
+        (1, 312_000, 1200.0, 0.6),
+        (24, FAST_REV, 1200.0, 0.6),
+        (7, 328_000, 1200.0, 0.6),
+        (24, FAST_REV, 1200.0, 0.6),
+        (6, 312_000, 1200.0, 0.6),
+        (24, FAST_REV, 1200.0, 0.6),
+        (1, 304_000, 1200.0, 0.6),
+        (25, FAST_REV, 1200.0, 0.6),
+        (9, 312_000, 1200.0, 0.6),
+        (24, FAST_REV, 1200.0, 0.6),
+    ]);
+    rec.filename = "001.parquet".into();
+    // После сглаживания оба края обрезают выходы за допуск.
+    // Внутри окна остаются группы 8–1–8 ниже и 7–1–7 выше допуска.
+    rec.selection = Some(Selection {
+        t_from: 0.551,
+        t_to:   3.590,
+    });
+    rec
+}
+
 #[allow(dead_code)] // Сценарий для тестов общего оценщика.
 pub(super) fn recording_with_speed_excursion_and_short_plateau() -> Recording {
     recording_with_speed_excursion_and_short_plateau_at(FAST_REV)

@@ -383,6 +383,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                         let counts =
                             RunRevolution::rpm_out_of_band_counts(&analysis.revolutions, row.run.rpm);
                         writeln!(out, "{num:>3}  {counts}")?;
+                        for sequence in counts.longest_sequences() {
+                            writeln!(out, "{num:>3}  {sequence}")?;
+                        }
                         let ratio =
                             RunRevolution::iq_mean_amplitude_ratio(&analysis.revolutions, row.run.vector);
                         writeln!(out, "{num:>3}  {ratio}")?;
@@ -1189,10 +1192,83 @@ mod tests {
         {
             revolution.rpm = Rpm::new(rpm);
         }
+        let counts = RunRevolution::rpm_out_of_band_counts(revolutions, Rpm::new(3000.0));
         assert_eq!(
-            RunRevolution::rpm_out_of_band_counts(revolutions, Rpm::new(3000.0)).to_string(),
+            counts.to_string(),
             "Полные обороты вне допуска ±1 % от средней скорости окна · ниже 1 · выше 1"
         );
+        let bounds: Vec<_> = counts
+            .longest_sequences()
+            .map(|sequence| &sequence.bounds)
+            .collect();
+        assert_eq!(bounds, [&revolutions[0].bounds, &revolutions[4].bounds]);
+        let in_band = RunRevolution::rpm_out_of_band_counts(&revolutions[1..4], Rpm::new(3000.0));
+        assert_eq!(in_band.longest_sequences().count(), 0);
+    }
+
+    #[test]
+    fn run_longest_rpm_out_of_band_sequence_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_rpm_out_of_band_sequences();
+        for (below, above, expected_groups) in [
+            (
+                "8 · 0.561606–0.724387 с",
+                "7 · 2.327438–2.465150 с",
+                &[(-1, 8), (-1, 1), (-1, 8), (1, 7), (1, 1), (1, 7)][..],
+            ),
+            (
+                "9 · 0.541062–0.724387 с",
+                "8 · 3.443438–3.599599 с",
+                &[(-1, 9), (-1, 1), (-1, 8), (1, 7), (1, 8)][..],
+            ),
+        ] {
+            write_parquet(&dir.path().join(&rec.filename), &rec);
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--list-revolutions",
+            ])
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            let rows: Vec<_> = out
+                .lines()
+                .filter(|line| line.starts_with("  1  Самый длинный участок "))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    format!("  1  Самый длинный участок ниже допуска скорости · оборотов {below}"),
+                    format!("  1  Самый длинный участок выше допуска скорости · оборотов {above}"),
+                ],
+            );
+            let speeds: Vec<f64> = out
+                .lines()
+                .filter_map(|line| line.strip_prefix("  1  оборот "))
+                .map(|row| {
+                    let (_, rest) = row.split_once(" с · ").unwrap();
+                    rest.split_once(" об/мин · ").unwrap().0.parse().unwrap()
+                })
+                .collect();
+            let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
+            let bands: Vec<_> = speeds
+                .iter()
+                .map(|&rpm| i8::from(rpm > 1.01 * mean) - i8::from(rpm < 0.99 * mean))
+                .collect();
+            let groups: Vec<_> = bands
+                .chunk_by(|a, b| a == b)
+                .filter(|band| band[0] != 0)
+                .map(|band| (band[0], band.len()))
+                .collect();
+            assert_eq!(groups, expected_groups);
+            rec.selection = Some(Selection {
+                t_from: 0.531,
+                t_to:   3.610,
+            });
+        }
     }
 
     #[test]

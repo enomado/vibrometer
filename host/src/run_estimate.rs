@@ -367,20 +367,36 @@ pub struct RunRevolution {
     pub saturated_samples: SampleCount,
 }
 
-pub struct RunSaturatedRevolutionSequence {
+pub struct RunRevolutionSequence {
     pub bounds:  Selection,
     revolutions: usize,
+    label:       &'static str,
 }
 
-impl std::fmt::Display for RunSaturatedRevolutionSequence {
+impl RunRevolutionSequence {
+    fn from_revolutions(label: &'static str, sequence: &[RunRevolution]) -> Option<Self> {
+        Some(Self {
+            bounds: Selection {
+                t_from: sequence.first()?.bounds.t_from,
+                t_to:   sequence.last().unwrap().bounds.t_to,
+            },
+            revolutions: sequence.len(),
+            label,
+        })
+    }
+}
+
+impl std::fmt::Display for RunRevolutionSequence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Самая длинная последовательность с насыщением ADS1256 · оборотов {} · {:.6}–{:.6} с",
-            self.revolutions, self.bounds.t_from, self.bounds.t_to,
+            "{} · оборотов {} · {:.6}–{:.6} с",
+            self.label, self.revolutions, self.bounds.t_from, self.bounds.t_to,
         )
     }
 }
+
+pub type RunSaturatedRevolutionSequence = RunRevolutionSequence;
 
 pub struct RunIqMeanAmplitudeRatio(Option<f64>);
 
@@ -394,9 +410,22 @@ impl std::fmt::Display for RunIqMeanAmplitudeRatio {
     }
 }
 
+#[derive(Default)]
+struct RpmExcursions {
+    count:   usize,
+    longest: Option<RunRevolutionSequence>,
+}
+
+#[derive(Default)]
 pub struct RunRpmOutOfBandCounts {
-    below: usize,
-    above: usize,
+    below: RpmExcursions,
+    above: RpmExcursions,
+}
+
+impl RunRpmOutOfBandCounts {
+    pub fn longest_sequences(&self) -> impl Iterator<Item = &RunRevolutionSequence> {
+        self.below.longest.iter().chain(&self.above.longest)
+    }
 }
 
 impl std::fmt::Display for RunRpmOutOfBandCounts {
@@ -405,8 +434,8 @@ impl std::fmt::Display for RunRpmOutOfBandCounts {
             f,
             "Полные обороты вне допуска ±{:.0} % от средней скорости окна · ниже {} · выше {}",
             100.0 * MAX_BALANCE_RPM_CHANGE,
-            self.below,
-            self.above,
+            self.below.count,
+            self.above.count,
         )
     }
 }
@@ -557,13 +586,10 @@ impl RunRevolution {
         let sequence = revolutions
             .rsplit(|revolution| revolution.saturated_samples == SampleCount::ZERO)
             .max_by_key(|sequence| sequence.len())?;
-        Some(RunSaturatedRevolutionSequence {
-            bounds:      Selection {
-                t_from: sequence.first()?.bounds.t_from,
-                t_to:   sequence.last().unwrap().bounds.t_to,
-            },
-            revolutions: sequence.len(),
-        })
+        RunRevolutionSequence::from_revolutions(
+            "Самая длинная последовательность с насыщением ADS1256",
+            sequence,
+        )
     }
 
     /// Средний вектор и список полных оборотов берутся из одной оценки канала.
@@ -576,16 +602,44 @@ impl RunRevolution {
     }
 
     /// Средняя скорость берётся из оценки по этому же списку полных оборотов.
-    /// Границы допуска включены.
+    /// Границы допуска включены. Список содержит смежные обороты в порядке времени.
     pub fn rpm_out_of_band_counts(revolutions: &[Self], mean: Rpm) -> RunRpmOutOfBandCounts {
+        #[derive(PartialEq)]
+        enum RpmBand {
+            Below,
+            Within,
+            Above,
+        }
+
         let mean = mean.as_f64();
         let tolerance = mean * MAX_BALANCE_RPM_CHANGE;
         let (lower, upper) = (mean - tolerance, mean + tolerance);
-        let mut counts = RunRpmOutOfBandCounts { below: 0, above: 0 };
-        for revolution in revolutions {
+        let band = |revolution: &Self| {
             let rpm = revolution.rpm.as_f64();
-            counts.below += usize::from(rpm < lower);
-            counts.above += usize::from(rpm > upper);
+            if rpm < lower {
+                RpmBand::Below
+            } else if rpm > upper {
+                RpmBand::Above
+            } else {
+                RpmBand::Within
+            }
+        };
+        let mut counts = RunRpmOutOfBandCounts::default();
+        for sequence in revolutions.chunk_by(|a, b| band(a) == band(b)) {
+            let (side, label) = match band(&sequence[0]) {
+                RpmBand::Below => (&mut counts.below, "Самый длинный участок ниже допуска скорости"),
+                RpmBand::Above => (&mut counts.above, "Самый длинный участок выше допуска скорости"),
+                RpmBand::Within => continue,
+            };
+            side.count += sequence.len();
+            // При равной длине остаётся первый участок по времени.
+            if side
+                .longest
+                .as_ref()
+                .is_none_or(|longest| sequence.len() > longest.revolutions)
+            {
+                side.longest = RunRevolutionSequence::from_revolutions(label, sequence);
+            }
         }
         counts
     }

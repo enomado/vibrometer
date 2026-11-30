@@ -387,7 +387,17 @@ impl ViewedRunEstimate {
                     focused = Some(revolution.bounds.clone());
                 }
             });
-            ui.label(RunRevolution::rpm_out_of_band_counts(revolutions, run.rpm).to_string());
+            let rpm_excursions = RunRevolution::rpm_out_of_band_counts(revolutions, run.rpm);
+            ui.label(rpm_excursions.to_string());
+            for sequence in rpm_excursions.longest_sequences() {
+                if ui
+                    .link(sequence.to_string())
+                    .on_hover_text("Показать границы участка на графике")
+                    .clicked()
+                {
+                    focused = Some(sequence.bounds.clone());
+                }
+            }
             if let Some(extrema) = RunRevolution::amplitude_extrema(revolutions) {
                 for (label, revolution) in ["Минимум", "Максимум"].into_iter().zip(extrema) {
                     if ui

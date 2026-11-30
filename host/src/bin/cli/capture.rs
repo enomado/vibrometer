@@ -12,6 +12,7 @@ use vibro_receiver::capture_summary::{
     LOSS_BOUNDARY_NOTE,
     NO_KEYPHASOR_INTERVAL,
     SAMPLE_GAPS_TITLE,
+    SelectedJournalSamples,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_OMITTED_JOURNAL_TRANSITIONS,
@@ -39,15 +40,22 @@ pub(super) fn write_summary(
         .capture
         .as_ref()
         .map(|capture| (capture, CaptureSummary::new(capture, &rec.samples)));
-    let selected_ticks = window.map(|window| (window.start, 0.0..(window.end - window.start) as f64));
+    let selected_ticks = window
+        .as_ref()
+        .map(|window| (window.start, 0.0..(window.end - window.start) as f64));
+    let confirmed = summary
+        .as_ref()
+        .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
+    let selected_samples =
+        window.map(|ticks| SelectedJournalSamples::new(&rec.samples, ticks.start..=ticks.end, confirmed));
     if let Some((origin, ticks)) = &selected_ticks {
-        let confirmed = summary
-            .as_ref()
-            .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
         let label = selected_journal_coverage_label(*origin, ticks.clone(), confirmed);
         writeln!(out, "  {label}")?;
     }
-    let Some((capture, summary)) = summary else {
+    if let Some(samples) = &selected_samples {
+        writeln!(out, "  {}", samples.label())?;
+    }
+    let Some((capture, summary)) = &summary else {
         writeln!(
             out,
             "  Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно"
@@ -110,6 +118,11 @@ pub(super) fn write_summary(
         if let Some((origin, ticks)) = &selected_ticks
             && let Some(label) =
                 period.selected_journal_coverage_label(*origin, ticks, &summary.confirmed_journal)
+        {
+            writeln!(out, "    {label}")?;
+        }
+        if let Some(samples) = &selected_samples
+            && let Some(label) = period.selected_journal_sample_counts_label(samples)
         {
             writeln!(out, "    {label}")?;
         }

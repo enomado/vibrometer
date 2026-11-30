@@ -1234,6 +1234,26 @@ fn capture_selected_epoch_journal_coverage_panel() {
 }
 
 #[test]
+fn capture_selected_epoch_journal_sample_counts_panel() {
+    for (mut rec, from, to, expected) in capture_rig::selected_epoch_journal_sample_count_cases() {
+        let window = window_between(from, to);
+        rec.selection = Some(window.clone());
+        let sections = if rec.capture.is_some() {
+            &[SUMMARY_TITLE][..]
+        } else {
+            &[]
+        };
+        let (app, output) = render(parquet_round_trip(&rec), false, sections);
+        let rows: Vec<_> = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|row| row.starts_with("Сэмплы в выделении"))
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+    }
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_panel() {
     let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
@@ -1594,6 +1614,44 @@ fn run_rpm_out_of_band_counts_panel() {
         counts,
         ["Полные обороты вне допуска ±1 % от средней скорости окна · ниже 5 · выше 3"]
     );
+}
+
+#[test]
+fn run_longest_rpm_out_of_band_sequence_on_chart() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_rpm_out_of_band_sequences());
+    let window = rec.selection.clone().unwrap();
+    let duration = seconds(rec.samples.last().unwrap().tick, rec.samples[0].tick);
+    let (mut app, _) = render(rec, false, &[]);
+    let channel = Channel::Ch0;
+    for (side, count, from, to) in [("ниже", 8, 0.561606, 0.724387), ("выше", 7, 2.327438, 2.465150)]
+    {
+        app.chart.open_run(
+            crate::strip::RunPreview {
+                window: window.clone(),
+                channel,
+            },
+            duration,
+        );
+        let label =
+            format!("Самый длинный участок {side} допуска скорости · оборотов {count} · {from:.6}–{to:.6} с");
+        let output = render_app(&mut app, &["Обороты в оценке 1× · CH0 · 151", &label]);
+        assert_shown(&output, &label);
+        let estimate = app.run_estimate.as_ref().unwrap();
+        let bounds = estimate.focused_run_range.as_ref().unwrap();
+        assert!((bounds.t_from - from).abs() < 0.0000005);
+        assert!((bounds.t_to - to).abs() < 0.0000005);
+        assert_eq!(
+            app.chart.locked_cursor_t,
+            Some(bounds.t_from.midpoint(bounds.t_to))
+        );
+        assert_eq!(
+            graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).count(),
+            2
+        );
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, channel);
+    }
 }
 
 #[test]

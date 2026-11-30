@@ -361,6 +361,97 @@ pub fn selected_journal_coverage_label(
     format!("{TITLE} · {seconds:.9} с · {percent:.2} % окна")
 }
 
+pub struct SelectedJournalSamples<'a> {
+    samples:           &'a [Sample],
+    ticks:             Option<RangeInclusive<u64>>,
+    confirmed_journal: &'a [Range<u64>],
+    sorted:            bool,
+}
+
+impl<'a> SelectedJournalSamples<'a> {
+    pub fn new(
+        samples: &'a [Sample],
+        ticks: RangeInclusive<u64>,
+        confirmed_journal: &'a [Range<u64>],
+    ) -> Self {
+        Self {
+            samples,
+            ticks: Some(ticks),
+            confirmed_journal,
+            sorted: samples.is_sorted_by_key(|sample| sample.tick),
+        }
+    }
+
+    pub fn from_selection(
+        samples: &'a [Sample],
+        origin: u64,
+        window: &Selection,
+        confirmed_journal: &'a [Range<u64>],
+    ) -> Self {
+        let absolute_tick = |seconds: f64, round: fn(f64) -> f64| {
+            let offset = seconds * SYSTIMER_HZ;
+            let nearest = offset.round();
+            // Сохраняем точный тик, если положение графика получено из него.
+            let tick = if nearest / SYSTIMER_HZ == seconds {
+                nearest
+            } else {
+                round(offset)
+            };
+            i128::from(origin).saturating_add(tick as i128)
+        };
+        let from = absolute_tick(window.t_from, f64::ceil).max(0);
+        let to = absolute_tick(window.t_to, f64::floor).min(i128::from(u64::MAX));
+        Self {
+            samples,
+            ticks: (window.t_from.is_finite() && window.t_to.is_finite() && from <= to)
+                .then(|| from as u64..=to as u64),
+            confirmed_journal,
+            sorted: samples.is_sorted_by_key(|sample| sample.tick),
+        }
+    }
+
+    fn counts(&self, ticks: &RangeInclusive<u64>) -> (usize, usize) {
+        if ticks.is_empty() {
+            return (0, 0);
+        }
+        let first = *ticks.start();
+        let last = *ticks.end();
+        let confirmed =
+            &self.confirmed_journal[self.confirmed_journal.partition_point(|span| span.end <= first)..];
+        let (total, inside) = if self.sorted {
+            // Выделение включает оба края. У диапазонов журнала правый край исключён.
+            let from = self.samples.partition_point(|sample| sample.tick < first);
+            let to = self.samples.partition_point(|sample| sample.tick <= last);
+            let selected = &self.samples[from..to];
+            let inside = confirmed
+                .iter()
+                .take_while(|span| span.start <= last)
+                .map(|span| samples_in_ticks(selected, span).len())
+                .sum();
+            (selected.len(), inside)
+        } else {
+            let mut total = 0;
+            let mut inside = 0;
+            for sample in self.samples.iter().filter(|sample| ticks.contains(&sample.tick)) {
+                total += 1;
+                let next = confirmed.partition_point(|span| span.end <= sample.tick);
+                inside += usize::from(
+                    confirmed
+                        .get(next)
+                        .is_some_and(|span| span.contains(&sample.tick)),
+                );
+            }
+            (total, inside)
+        };
+        (inside, total - inside)
+    }
+
+    pub fn label(&self) -> String {
+        let (inside, outside) = self.ticks.as_ref().map_or((0, 0), |ticks| self.counts(ticks));
+        format!("Сэмплы в выделении · с подтверждённым журналом {inside} · вне покрытия {outside}")
+    }
+}
+
 /// Дополнение упорядоченных непересекающихся диапазонов `CaptureSummary::confirmed_journal`.
 fn unconfirmed_journal_ranges<'a>(
     ticks: Range<u64>,
@@ -937,9 +1028,7 @@ impl Period<'_> {
         let covered = confirmed_journal_duration(origin, from..to, confirmed_journal);
         let seconds = covered / SYSTIMER_HZ;
         let percent = 100.0 * covered / (to - from);
-        let epoch = self
-            .epoch
-            .map_or_else(|| "эпоха неизвестна".into(), |epoch| format!("эпоха {}", epoch.0));
+        let epoch = self.epoch_label();
         let absolute_tick = |offset: f64| {
             // Складываем целые части без f64, чтобы сохранить дробь на графике и точные тики CLI.
             let whole = offset.floor();
@@ -957,6 +1046,27 @@ impl Period<'_> {
             absolute_tick(from),
             absolute_tick(to),
         ))
+    }
+
+    fn epoch_label(&self) -> String {
+        self.epoch
+            .map_or_else(|| "эпоха неизвестна".into(), |epoch| format!("эпоха {}", epoch.0))
+    }
+
+    pub fn selected_journal_sample_counts_label(
+        &self,
+        selected: &SelectedJournalSamples<'_>,
+    ) -> Option<String> {
+        let [first, last] = self.sample_bounds?;
+        let window = selected.ticks.as_ref()?;
+        let ticks = first.max(*window.start())..=last.min(*window.end());
+        let (inside, outside) = selected.counts(&ticks);
+        (inside + outside > 0).then(|| {
+            format!(
+                "Сэмплы в выделении по эпохе · {} · с подтверждённым журналом {inside} · вне покрытия {outside}",
+                self.epoch_label()
+            )
+        })
     }
 
     pub fn longest_unconfirmed_journal_label(&self, confirmed_journal: &[Range<u64>]) -> String {

@@ -337,6 +337,40 @@ pub(super) fn assert_selected_epoch_journal_coverage_rows<'a>(rows: impl Iterato
     assert_eq!(rows.next(), None);
 }
 
+#[allow(dead_code)] // Общий оракул для CLI и графика.
+pub(super) fn selected_epoch_journal_sample_count_cases()
+-> [(Recording, u64, u64, &'static [&'static str]); 3] {
+    let (mut rec, from, to) = selected_epoch_journal_coverage_fixture();
+    rec.capture.as_mut().unwrap().journal_coverage = Some(BASE..to);
+    let legacy = legacy_recording(&rec);
+    [
+        // Первый отсчёт лежит ровно на левом краю выделения, последний —
+        // на правом краю выделения и уже за пределом журнала [BASE, to).
+        (
+            rec.clone(),
+            from,
+            to,
+            &[
+                "Сэмплы в выделении · с подтверждённым журналом 9 · вне покрытия 5",
+                "Сэмплы в выделении по эпохе · эпоха 1 · с подтверждённым журналом 5 · вне покрытия 4",
+                "Сэмплы в выделении по эпохе · эпоха 2 · с подтверждённым журналом 4 · вне покрытия 1",
+            ],
+        ),
+        (
+            rec,
+            BOUNDARY + 1,
+            BOUNDARY + 15_999,
+            &["Сэмплы в выделении · с подтверждённым журналом 0 · вне покрытия 0"],
+        ),
+        (
+            legacy,
+            from,
+            BOUNDARY - 8000,
+            &["Сэмплы в выделении · с подтверждённым журналом 0 · вне покрытия 9"],
+        ),
+    ]
+}
+
 #[allow(dead_code)] // Общая проверка строк CLI и панели сводки.
 pub(super) fn assert_epoch_journal_coverage_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     const PREFIX: &str = "Подтверждённое покрытие журнала · ";
