@@ -303,6 +303,55 @@ impl<'a> CaptureSummary<'a> {
         })
     }
 
+    pub fn selected_frame_gaps(&self, ticks: &RangeInclusive<u64>) -> Option<SelectedFrameGaps> {
+        if ticks.is_empty() {
+            return None;
+        }
+        let bounds = i128::from(*ticks.start())..=i128::from(*ticks.end());
+        self.selected_frame_gaps_in(&bounds, &bounds)
+    }
+
+    pub fn selected_frame_gaps_from_selection(
+        &self,
+        origin: u64,
+        window: &Selection,
+    ) -> Option<SelectedFrameGaps> {
+        if !window.t_from.is_finite() || !window.t_to.is_finite() || window.t_from > window.t_to {
+            return None;
+        }
+        let from = |round| absolute_selection_tick(origin, window.t_from, round);
+        let to = |round| absolute_selection_tick(origin, window.t_to, round);
+        // Округление внутрь проверяет попадание сэмплов, наружу —
+        // пересечение открытого интервала пропуска даже в окне между тиками.
+        self.selected_frame_gaps_in(
+            &(from(f64::ceil)..=to(f64::floor)),
+            &(from(f64::floor)..=to(f64::ceil)),
+        )
+    }
+
+    fn selected_frame_gaps_in(
+        &self,
+        sample_ticks: &RangeInclusive<i128>,
+        overlap_ticks: &RangeInclusive<i128>,
+    ) -> Option<SelectedFrameGaps> {
+        let gaps = self.capture.frame_gaps.as_deref()?;
+        let mut counts = SelectedFrameGaps::default();
+        for gap in gaps {
+            let before = i128::from(gap.before_tick);
+            let after = i128::from(gap.after_tick);
+            if before >= after {
+                continue;
+            }
+            let missing = u128::from(gap.missing_frames);
+            if sample_ticks.contains(&before) && sample_ticks.contains(&after) {
+                counts.total += missing;
+            } else if before < *overlap_ticks.end() && after > *overlap_ticks.start() {
+                counts.crossing_bounds += missing;
+            }
+        }
+        Some(counts)
+    }
+
     pub fn sample_gaps(&self) -> Result<Vec<SampleGapRow>, CaptureIssue> {
         check_sample_order(self.samples)?;
         let frame_resumes = frame_gap_resumes(self.capture);
@@ -783,7 +832,24 @@ impl FrameGaps<'_> {
 }
 
 pub const UNKNOWN_FRAME_GAPS: &str = "Число пропущенных кадров данных неизвестно";
+pub const UNKNOWN_SELECTED_FRAME_GAPS: &str = "Пропущено кадров TCP в выделении · неизвестно";
 pub const SAMPLE_GAPS_TITLE: &str = "Разрывы между сэмплами";
+
+#[derive(Default)]
+pub struct SelectedFrameGaps {
+    total:           u128,
+    crossing_bounds: u128,
+}
+
+impl fmt::Display for SelectedFrameGaps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Пропущено кадров TCP в выделении · {} · через края (полные счётчики) {}",
+            self.total, self.crossing_bounds
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct IntervalTicks(u64);

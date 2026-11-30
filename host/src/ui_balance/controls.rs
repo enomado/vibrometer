@@ -1,6 +1,7 @@
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::balance::influence::Correction;
+use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::ResidualPrediction;
 use vibro_receiver::balancing::report::{
     AdjacentLineKind,
@@ -429,6 +430,23 @@ pub(super) fn show_prediction_preview(
     let interval = AmplitudeInterval::around(amplitude, prediction.spread);
     ui.label(format!("Интервал амплитуды · {support}{interval} LSB при PGA 1"))
         .on_hover_text("Оценка по разбросу IQ отдельных оборотов начального и пробных пусков.");
+}
+
+pub(super) fn show_ideal_prediction_comparison(
+    ui: &mut egui::Ui,
+    support: Option<usize>,
+    initial_amplitude: f64,
+    prepared: VibroVector,
+    ideal: VibroVector,
+) {
+    let title = support.map_or_else(
+        || "Прогноз 1× для расчётного груза".into(),
+        |support| format!("Прогноз 1× для расчётных грузов · опора {support}"),
+    );
+    let difference = (prepared - ideal).amplitude;
+    let ideal = residual_vector_text(ideal, initial_amplitude);
+    ui.label(format!("{title} · {ideal} · |ΔIQ| {difference:.2} LSB при PGA 1"))
+        .on_hover_text("Модуль разности прогнозов для подготовленных и расчётных грузов.");
 }
 
 pub(super) fn show_predicted_relative_reduction(

@@ -68,6 +68,7 @@ use self::controls::{
     TRANSFER_PREVIEW_STATUS,
     new_session,
     recommended_load,
+    show_ideal_prediction_comparison,
     show_mounting_setup,
     show_predicted_relative_reduction,
     show_prediction_preview,
@@ -1262,12 +1263,13 @@ impl Report {
                             .button(TRANSFER_PREVIEW_LABEL)
                             .on_hover_text("Заменить грузы черновика по прогнозу")
                             .clicked();
-                        let difference = (prediction.residual.vector - ideal).amplitude;
-                        let ideal = residual_vector_text(ideal, vector.amplitude);
-                        ui.label(format!(
-                            "Прогноз 1× для расчётного груза · {ideal} · |ΔIQ| {difference:.2} LSB при PGA 1"
-                        ))
-                        .on_hover_text("Модуль разности прогнозов для введённого и расчётного грузов.");
+                        show_ideal_prediction_comparison(
+                            ui,
+                            None,
+                            vector.amplitude,
+                            prediction.residual.vector,
+                            ideal,
+                        );
                         transfer
                     })
                     .inner;
@@ -8840,6 +8842,54 @@ mod tests {
         assert!(ui.app.balance.two_planes.status.is_none());
         ui.scroll_down("Рассчитать");
         ui
+    }
+
+    #[test]
+    fn correction_preview_vs_ideal_two_planes() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = TwoPlaneRig::new();
+        let mut ui = two_plane_panel(dir.path(), &rig, false, TWO_PLANE_SCATTER);
+        ui.screen_height = 1600.0;
+        ui.click("Прогноз остатка 1×", 0);
+        ui.scroll_down("Прогноз остатка 1×");
+
+        let compare = |output: &egui::FullOutput, expected: [f64; 2]| {
+            for (i, expected) in expected.into_iter().enumerate() {
+                let support = i + 1;
+                let ideal = format!("Прогноз 1× для расчётных грузов · опора {support} · ");
+                assert_shown_amplitudes(output, &ideal, &[0.0]);
+                assert_shown_amplitudes(output, &format!("Прогноз 1× · опора {support} · "), &[expected]);
+                let difference = text_shapes(output)
+                    .find_map(|shape| shape.galley.text().strip_prefix(&ideal))
+                    .and_then(|text| text.split_once(" · |ΔIQ| "))
+                    .and_then(|(_, text)| text.strip_suffix(" LSB при PGA 1"))
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap();
+                if expected == 0.0 {
+                    assert_eq!(difference, 0.0);
+                } else {
+                    assert!(
+                        (difference - expected).abs() < 0.02,
+                        "опора {support} · {difference} против {expected}"
+                    );
+                }
+            }
+        };
+
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_preview_fields(&output, &[(4.0, 20.0), (2.5, 135.0)]);
+        compare(&ui.scroll(PREFILL_PREVIEW_LABEL, -180.0), [0.0; 2]);
+
+        ui.click("Привязать подстановку к позициям · плоскость 1", 0);
+        ui.fill("Число", "4");
+        ui.fill("Первый угол", "-10");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_preview_fields(&output, &[(4.0, 350.0), (2.5, 135.0)]);
+        // Поворот на 30° даёт хорду вектора груза, затем каждый датчик
+        // умножает её длину на свой коэффициент влияния первой плоскости.
+        let chord = 2.0 * 4.0 * 15.0_f64.to_radians().sin();
+        compare(&ui.scroll(PREFILL_PREVIEW_LABEL, -180.0), [150.0 * chord, 55.0 * chord]);
     }
 
     #[test]

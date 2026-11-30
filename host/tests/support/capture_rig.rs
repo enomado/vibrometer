@@ -214,6 +214,58 @@ pub(super) fn assert_epoch_frame_gap_rows<'a>(rows: impl Iterator<Item = &'a str
     );
 }
 
+#[allow(dead_code)] // Общий сценарий для CLI и панели сводки.
+pub(super) fn selected_frame_gap_cases() -> [(Recording, u64, u64, &'static str); 8] {
+    let rec = recording_with_epoch_frame_gaps();
+    let mut legacy = rec.clone();
+    legacy.capture.as_mut().unwrap().frame_gaps = None;
+    let mut no_gaps = rec.clone();
+    no_gaps.capture.as_mut().unwrap().frame_gaps = Some(Vec::new());
+    [
+        (
+            rec.clone(),
+            BASE + 4_000,
+            BOUNDARY,
+            "5 · через края (полные счётчики) 2",
+        ),
+        (
+            rec.clone(),
+            BASE + 8_000,
+            BOUNDARY - 8_000,
+            "0 · через края (полные счётчики) 0",
+        ),
+        (
+            rec.clone(),
+            BOUNDARY - 8_000,
+            BOUNDARY + 16_000,
+            "8 · через края (полные счётчики) 0",
+        ),
+        (
+            rec.clone(),
+            BASE + 4_000,
+            END - 56_000,
+            "8 · через края (полные счётчики) 9",
+        ),
+        (
+            rec.clone(),
+            BOUNDARY + 8_000,
+            BOUNDARY + 8_000,
+            "0 · через края (полные счётчики) 3",
+        ),
+        (rec, BOUNDARY, BOUNDARY, "0 · через края (полные счётчики) 0"),
+        (no_gaps, BASE, END, "0 · через края (полные счётчики) 0"),
+        (legacy, BASE, END, "неизвестно"),
+    ]
+}
+
+#[allow(dead_code)] // Один оракул для CLI и панели сводки.
+pub(super) fn assert_selected_frame_gap_row<'a>(rows: impl Iterator<Item = &'a str>, expected: &str) {
+    let rows: Vec<_> = rows
+        .filter_map(|row| row.strip_prefix("Пропущено кадров TCP в выделении · "))
+        .collect();
+    assert_eq!(rows, [expected]);
+}
+
 pub(super) fn recording_with_epoch_verified_duration() -> Recording {
     let mut rec = recording_with_gain_change();
     let missing_tick = BOUNDARY + 32_000;

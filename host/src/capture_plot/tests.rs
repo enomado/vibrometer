@@ -1372,6 +1372,31 @@ fn capture_selected_journal_loss_counts_panel() {
 }
 
 #[test]
+fn capture_selected_frame_gaps_panel() {
+    for (mut rec, from, to, expected) in capture_rig::selected_frame_gap_cases() {
+        rec.selection = Some(window_between(from, to));
+        let (_, output) = render(parquet_round_trip(&rec), false, &[]);
+        capture_rig::assert_selected_frame_gap_row(
+            text_shapes(&output).map(|shape| shape.galley.text()),
+            expected,
+        );
+        if from == BOUNDARY && to == BOUNDARY {
+            // Доли тика сразу за сэмплом уже лежат внутри следующего разрыва.
+            let offset = (from - BASE) as f64;
+            rec.selection = Some(Selection {
+                t_from: (offset + 0.25) / SYSTIMER_HZ,
+                t_to:   (offset + 0.75) / SYSTIMER_HZ,
+            });
+            let (_, output) = render(parquet_round_trip(&rec), false, &[]);
+            capture_rig::assert_selected_frame_gap_row(
+                text_shapes(&output).map(|shape| shape.galley.text()),
+                "0 · через края (полные счётчики) 3",
+            );
+        }
+    }
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_panel() {
     let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);

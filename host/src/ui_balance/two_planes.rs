@@ -42,6 +42,7 @@ use super::controls::{
     TRANSFER_PREVIEW_STATUS,
     new_session,
     recommended_load,
+    show_ideal_prediction_comparison,
     show_mounting_setup,
     show_predicted_relative_reduction,
     show_prediction_preview,
@@ -733,12 +734,13 @@ impl Report {
         ui: &mut egui::Ui,
         preview: &mut ResidualPreview,
     ) -> Option<(Installed<2>, [TwoPlaneResidualPrediction; 2])> {
+        let recommended = self.calibration.balance.correction.map(recommended_load);
         let mut installed: Installed<2> = Default::default();
         let mut can_prefill = true;
-        for (i, ((mounting, correction), loads)) in preview
+        for (i, ((mounting, recommended), loads)) in preview
             .mounting
             .iter_mut()
-            .zip(self.calibration.balance.correction)
+            .zip(recommended)
             .zip(&mut installed)
             .enumerate()
         {
@@ -750,7 +752,7 @@ impl Report {
                     &format!("Привязать подстановку к позициям · плоскость {plane}"),
                     &format!("Привязать подстановку к шагу массы · плоскость {plane}"),
                 );
-                if let Some(load) = recommended_load(correction) {
+                if let Some(load) = recommended {
                     match mounting.place(load) {
                         Ok(load) => loads.extend(load),
                         Err(error) => {
@@ -785,10 +787,18 @@ impl Report {
                 calibration.balance.influence,
                 weights.each_ref().map(Vec::as_slice),
             )?;
-            Ok((installed, predictions))
+            let [first, second] = recommended;
+            let ideal = calibration.balance.influence.predict_residual(
+                calibration.measurements.initial.map(|run| run.vector),
+                [
+                    first.map(Load::weight).transpose()?,
+                    second.map(Load::weight).transpose()?,
+                ],
+            )?;
+            Ok((installed, predictions, ideal))
         });
         match predicted {
-            Ok((installed, predictions)) => {
+            Ok((installed, predictions, ideal)) => {
                 for (i, (prediction, initial)) in predictions
                     .into_iter()
                     .zip(self.calibration.measurements.initial)
@@ -809,10 +819,25 @@ impl Report {
                 {
                     show_predicted_relative_reduction(ui, Some(i + 1), &initial, prediction.residual);
                 }
-                ui.button(TRANSFER_PREVIEW_LABEL)
+                let transfer = ui
+                    .button(TRANSFER_PREVIEW_LABEL)
                     .on_hover_text("Заменить грузы черновика списками из прогноза")
-                    .clicked()
-                    .then_some((installed, predictions))
+                    .clicked();
+                for (i, ((prediction, initial), ideal)) in predictions
+                    .into_iter()
+                    .zip(self.calibration.measurements.initial)
+                    .zip(ideal)
+                    .enumerate()
+                {
+                    show_ideal_prediction_comparison(
+                        ui,
+                        Some(i + 1),
+                        initial.vector.amplitude,
+                        prediction.residual.vector,
+                        ideal,
+                    );
+                }
+                transfer.then_some((installed, predictions))
             }
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));

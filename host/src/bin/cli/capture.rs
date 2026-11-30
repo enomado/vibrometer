@@ -20,6 +20,7 @@ use vibro_receiver::capture_summary::{
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_OMITTED_JOURNAL_TRANSITIONS,
+    UNKNOWN_SELECTED_FRAME_GAPS,
     UNKNOWN_SELECTED_LOSSES,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
@@ -65,6 +66,13 @@ pub(super) fn write_summary(
         writeln!(out, "  {}", samples.keyphasor_label(&rec.kp_ticks))?;
     }
     if let Some(window) = &window {
+        match summary
+            .as_ref()
+            .and_then(|(_, summary)| summary.selected_frame_gaps(window))
+        {
+            Some(frames) => writeln!(out, "  {frames}")?,
+            None => writeln!(out, "  {UNKNOWN_SELECTED_FRAME_GAPS}")?,
+        }
         match summary
             .as_ref()
             .and_then(|(_, summary)| summary.selected_losses(window))

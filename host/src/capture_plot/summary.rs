@@ -19,6 +19,7 @@ use vibro_receiver::capture_summary::{
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
     UNKNOWN_OMITTED_JOURNAL_TRANSITIONS,
+    UNKNOWN_SELECTED_FRAME_GAPS,
     UNKNOWN_SELECTED_LOSSES,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
@@ -267,6 +268,14 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         ui.label(samples.keyphasor_label(&view.kp_ticks));
     }
     if let Some(window) = current {
+        let frames = summary
+            .as_ref()
+            .and_then(|(_, summary)| summary.selected_frame_gaps_from_selection(view.start_tick(), window));
+        if let Some(frames) = frames {
+            ui.label(frames.to_string());
+        } else {
+            ui.label(UNKNOWN_SELECTED_FRAME_GAPS);
+        }
         let losses = summary
             .as_ref()
             .and_then(|(_, summary)| summary.selected_losses_from_selection(view.start_tick(), window));
