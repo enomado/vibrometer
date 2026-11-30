@@ -199,26 +199,55 @@ impl<'a> CaptureSummary<'a> {
     }
 
     pub fn omitted_journal_transitions_label(&self) -> String {
-        if self.samples.is_empty() {
+        let (Some(first), Some(last)) = (self.samples.first(), self.samples.last()) else {
             return UNKNOWN_OMITTED_JOURNAL_TRANSITIONS.into();
-        }
-        let ticks = &self.recording_ticks;
-        let mut total = 0u128;
-        let mut crossing_bounds = 0u128;
-        for event in &self.capture.events {
-            if let CaptureEvent::JournalGap(gap) = event {
-                let span = gap.first_tick..=gap.last_tick;
-                if contains_event(ticks, &span) {
-                    total += u128::from(gap.omitted_transitions);
-                } else if overlaps_event(ticks, &span) {
-                    // Тики отдельных переходов потеряны. Вся сумма относится к исходному диапазону.
-                    crossing_bounds += u128::from(gap.omitted_transitions);
-                }
-            }
-        }
+        };
+        let (total, crossing_bounds) =
+            count_omitted_journal_transitions(&self.capture.events, first.tick, last.tick);
         format!(
             "Пропущено переходов журнала · учтено в записи {total} · полные счётчики диапазонов через края записи {crossing_bounds}"
         )
+    }
+
+    pub fn selected_omitted_journal_transitions_label(&self, ticks: &RangeInclusive<u64>) -> Option<String> {
+        if ticks.is_empty() {
+            return None;
+        }
+        self.selected_omitted_journal_transitions_in(i128::from(*ticks.start()), i128::from(*ticks.end()))
+    }
+
+    pub fn selected_omitted_journal_transitions_from_selection(
+        &self,
+        origin: u64,
+        window: &Selection,
+    ) -> Option<String> {
+        if !window.t_from.is_finite() || !window.t_to.is_finite() || window.t_from > window.t_to {
+            return None;
+        }
+        self.selected_omitted_journal_transitions_in(
+            absolute_selection_tick(origin, window.t_from, f64::ceil),
+            absolute_selection_tick(origin, window.t_to, f64::floor),
+        )
+    }
+
+    fn selected_omitted_journal_transitions_in(&self, from: i128, to: i128) -> Option<String> {
+        if self.capture.journal_coverage.is_none() && self.capture.events.is_empty() {
+            return None;
+        }
+        let first = i128::from(self.samples.first()?.tick);
+        let last = i128::from(self.samples.last()?.tick);
+        let (total, crossing_bounds) = if from > last || to < first {
+            (0, 0)
+        } else {
+            count_omitted_journal_transitions(
+                &self.capture.events,
+                from.max(first) as u64,
+                to.min(last) as u64,
+            )
+        };
+        Some(format!(
+            "Пропущено переходов журнала в выделении · учтено {total} · полные счётчики диапазонов через края {crossing_bounds}"
+        ))
     }
 
     pub fn losses_by_epoch(&self) -> Option<EpochLosses> {
@@ -1500,6 +1529,8 @@ pub const SELECTED_LOSS_BOUNDARY_NOTE: &str =
     "В скобках указаны полные счётчики интервалов через границы выделения. Их вклад в выделении неизвестен.";
 pub const UNKNOWN_SELECTED_LOSSES: &str = "Число потерь в выделении неизвестно";
 pub const UNKNOWN_OMITTED_JOURNAL_TRANSITIONS: &str = "Пропущено переходов журнала · число неизвестно";
+pub const UNKNOWN_SELECTED_OMITTED_JOURNAL_TRANSITIONS: &str =
+    "Пропущено переходов журнала в выделении · число неизвестно";
 
 pub struct EpochLosses {
     within:      HashMap<*const RangeInclusive<u64>, [LossCount; 5]>,
@@ -1606,4 +1637,26 @@ fn count_losses(events: &[CaptureEvent], from: u64, to: u64) -> [LossCount; 5] {
         }
     }
     counts
+}
+
+/// Те же включённые границы и округление дробных тиков, что и при подсчёте потерь.
+fn count_omitted_journal_transitions(events: &[CaptureEvent], from: u64, to: u64) -> (u128, u128) {
+    let mut total = 0;
+    let mut crossing_bounds = 0;
+    for event in events {
+        if let CaptureEvent::JournalGap(gap) = event
+            && gap.first_tick <= gap.last_tick
+            && gap.last_tick >= from
+            && gap.first_tick <= to
+        {
+            let count = u128::from(gap.omitted_transitions);
+            if gap.first_tick >= from && gap.last_tick <= to {
+                total += count;
+            } else {
+                // Точные тики переходов потеряны. Известна только сумма за весь диапазон.
+                crossing_bounds += count;
+            }
+        }
+    }
+    (total, crossing_bounds)
 }

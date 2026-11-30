@@ -22,6 +22,7 @@ use vibro_receiver::capture_summary::{
     UNKNOWN_OMITTED_JOURNAL_TRANSITIONS,
     UNKNOWN_SELECTED_FRAME_GAPS,
     UNKNOWN_SELECTED_LOSSES,
+    UNKNOWN_SELECTED_OMITTED_JOURNAL_TRANSITIONS,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
@@ -66,6 +67,16 @@ pub(super) fn write_summary(
         writeln!(out, "  {}", samples.keyphasor_label(&rec.kp_ticks))?;
     }
     if let Some(window) = &window {
+        let transitions = summary
+            .as_ref()
+            .and_then(|(_, summary)| summary.selected_omitted_journal_transitions_label(window));
+        writeln!(
+            out,
+            "  {}",
+            transitions
+                .as_deref()
+                .unwrap_or(UNKNOWN_SELECTED_OMITTED_JOURNAL_TRANSITIONS)
+        )?;
         match summary
             .as_ref()
             .and_then(|(_, summary)| summary.selected_frame_gaps(window))

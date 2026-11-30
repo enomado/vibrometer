@@ -1192,17 +1192,18 @@ pub(super) fn capture_longest_unconfirmed_journal_range_cases() -> [(Recording, 
     ]
 }
 
+fn omitted_gap(first_tick: u64, last_tick: u64, omitted_transitions: u64) -> CaptureEvent {
+    CaptureEvent::JournalGap(CaptureJournalGap {
+        first_tick,
+        last_tick,
+        omitted_transitions,
+        losses: CaptureLosses::default(),
+    })
+}
+
 #[allow(dead_code)] // Общие сценарии для сводок в панели и CLI.
 pub(super) fn capture_omitted_journal_transitions_cases() -> [(Recording, &'static str); 4] {
     let clean = recording_with_gain_change();
-    let omitted_gap = |first_tick, last_tick, omitted_transitions| {
-        CaptureEvent::JournalGap(CaptureJournalGap {
-            first_tick,
-            last_tick,
-            omitted_transitions,
-            losses: CaptureLosses::default(),
-        })
-    };
     let internal = omitted_gap(BOUNDARY, BOUNDARY + 4000, 3);
     let mut leading = clean.clone();
     leading.capture.as_mut().unwrap().events = vec![
@@ -1233,6 +1234,65 @@ pub(super) fn capture_omitted_journal_transitions_cases() -> [(Recording, &'stat
         ),
         (legacy_recording(&clean), "число неизвестно"),
     ]
+}
+
+#[allow(dead_code)] // Общие сценарии для сводок в панели и CLI.
+pub(super) fn selected_omitted_journal_transitions_cases() -> [(Recording, u64, u64, &'static str); 6] {
+    let mut rec = recording_with_gain_change();
+    let from = BOUNDARY - 4000;
+    let to = BOUNDARY + 8000;
+    rec.capture.as_mut().unwrap().events.extend([
+        omitted_gap(BASE - 4000, BASE, 11),
+        omitted_gap(from - 4000, from, 7),
+        omitted_gap(from + 2000, BOUNDARY, 3),
+        omitted_gap(BOUNDARY + 2000, BOUNDARY + 4000, 5),
+        omitted_gap(to, to + 4000, 13),
+        omitted_gap(END - 4000, END, 17),
+    ]);
+    [
+        (
+            rec.clone(),
+            from,
+            to,
+            "учтено 8 · полные счётчики диапазонов через края 20",
+        ),
+        (
+            rec.clone(),
+            from - 4000,
+            from,
+            "учтено 7 · полные счётчики диапазонов через края 0",
+        ),
+        (
+            rec.clone(),
+            BOUNDARY + 2000,
+            BOUNDARY + 2000,
+            "учтено 0 · полные счётчики диапазонов через края 5",
+        ),
+        (
+            rec.clone(),
+            BASE + 8000,
+            BASE + 16_000,
+            "учтено 0 · полные счётчики диапазонов через края 0",
+        ),
+        (
+            rec.clone(),
+            BASE - 4000,
+            BASE,
+            "учтено 0 · полные счётчики диапазонов через края 11",
+        ),
+        (legacy_recording(&rec), from, to, "число неизвестно"),
+    ]
+}
+
+#[allow(dead_code)] // Общая проверка строки CLI и приёмника.
+pub(super) fn assert_selected_omitted_journal_transitions_row<'a>(
+    rows: impl Iterator<Item = &'a str>,
+    expected: &str,
+) {
+    let actual: Vec<_> = rows
+        .filter_map(|row| row.strip_prefix("Пропущено переходов журнала в выделении · "))
+        .collect();
+    assert_eq!(actual, [expected]);
 }
 
 #[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.

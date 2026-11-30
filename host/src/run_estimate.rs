@@ -492,6 +492,15 @@ impl std::fmt::Display for RunAmplitudeStep {
     }
 }
 
+/// Наклон линейной аппроксимации амплитуды 1× в LSB/с при PGA 1.
+pub struct RunAmplitudeTrend(f64);
+
+impl std::fmt::Display for RunAmplitudeTrend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Линейный тренд амплитуды 1× · {:+.3} LSB/с при PGA 1", self.0)
+    }
+}
+
 /// Кратчайшее знаковое изменение фазы 1× от первого оборота пары ко второму.
 pub struct RunPhaseStep {
     pub bounds: Selection,
@@ -786,6 +795,28 @@ impl RunRevolution {
     pub fn largest_amplitude_step(revolutions: &[Self]) -> Option<RunAmplitudeStep> {
         let (bounds, change_lsb) = Self::largest_step_by(revolutions, |rev| rev.vector.amplitude)?;
         Some(RunAmplitudeStep { bounds, change_lsb })
+    }
+
+    /// МНК по серединам полных оборотов с одинаковым весом каждого оборота.
+    pub fn amplitude_trend(revolutions: &[Self]) -> Option<RunAmplitudeTrend> {
+        let [first, _, ..] = revolutions else {
+            return None;
+        };
+        let origin = first.bounds.t_from;
+        let points = revolutions.iter().map(|rev| {
+            let midpoint = (rev.bounds.t_from - origin).midpoint(rev.bounds.t_to - origin);
+            (midpoint, rev.vector.amplitude)
+        });
+        let (time_sum, amplitude_sum) = points
+            .clone()
+            .fold((0.0, 0.0), |(t, a), (time, amplitude)| (t + time, a + amplitude));
+        let count = revolutions.len() as f64;
+        let (time_mean, amplitude_mean) = (time_sum / count, amplitude_sum / count);
+        let (covariance, time_variance) = points.fold((0.0, 0.0), |(xy, xx), (time, amplitude)| {
+            let dt = time - time_mean;
+            (xy + dt * (amplitude - amplitude_mean), xx + dt * dt)
+        });
+        (time_variance > 0.0).then(|| RunAmplitudeTrend(covariance / time_variance))
     }
 
     fn largest_step_by(revolutions: &[Self], value: impl Fn(&Self) -> f64) -> Option<(Selection, f64)> {

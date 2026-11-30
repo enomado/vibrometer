@@ -359,6 +359,49 @@ pub(super) fn recording_with_iq_window_edges() -> Recording {
 
 pub(super) const IQ_WINDOW_EDGE_PREFIX: &str = "Средний вектор 1× без ";
 
+#[allow(dead_code)] // Общая синтетика панели оборотов и analyze_phase.
+pub(super) fn recording_with_amplitude_trend(slope_lsb_s: f64) -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.pga = 8;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    rec.selection = Some(Selection {
+        t_from: 0.025,
+        t_to:   0.147,
+    });
+    // Обороты 2–6 длятся по 0,02 с. Амплитуды неполных краёв
+    // выбраны далеко от прямой, чтобы обнаружить их попадание в расчёт.
+    for sample in &mut rec.samples {
+        let tick = sample.tick - BASE;
+        let angle = TAU * (tick % FAST_REV) as f64 / FAST_REV as f64;
+        let amplitude = match tick / FAST_REV {
+            rev @ 2..=6 => 1000.0 + (rev as f64 - 4.0) * 0.02 * slope_lsb_s,
+            0..=1 => 6500.0,
+            _ => 4000.0,
+        };
+        sample.ch1 = AdcCount((f64::from(rec.pga) * amplitude * angle.cos()).round() as i32);
+    }
+    rec
+}
+
+#[allow(dead_code)] // Численный оракул для панели и analyze_phase.
+pub(super) fn assert_amplitude_trend_rows<'a>(rows: impl Iterator<Item = &'a str>, expected: Option<f64>) {
+    let mut slopes = rows.filter_map(|row| row.strip_prefix("Линейный тренд амплитуды 1× · "));
+    if let Some(expected) = expected {
+        let slope = slopes
+            .next()
+            .expect("строка линейного тренда")
+            .strip_suffix(" LSB/с при PGA 1")
+            .unwrap();
+        assert!(slope.starts_with(['+', '-']), "{slope}");
+        let actual = slope.parse::<f64>().unwrap();
+        assert!(
+            (actual - expected).abs() < 1.0,
+            "наклон {actual}, ожидалось {expected}"
+        );
+    }
+    assert_eq!(slopes.next(), None);
+}
+
 #[allow(dead_code)] // Численный оракул для панели и analyze_phase.
 pub(super) fn assert_iq_window_edge_rows<'a>(mut rows: impl Iterator<Item = &'a str>, count: usize) {
     let ((mean_i, mean_q), shortened): ((f64, f64), _) = match count {

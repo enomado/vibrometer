@@ -1397,6 +1397,31 @@ fn capture_selected_frame_gaps_panel() {
 }
 
 #[test]
+fn capture_selected_omitted_journal_transitions_panel() {
+    for (mut rec, from, to, expected) in capture_rig::selected_omitted_journal_transitions_cases() {
+        rec.selection = Some(window_between(from.max(BASE), to));
+        let (_, output) = render(parquet_round_trip(&rec), false, &[]);
+        capture_rig::assert_selected_omitted_journal_transitions_row(
+            text_shapes(&output).map(|shape| shape.galley.text()),
+            expected,
+        );
+        if from == BOUNDARY + 2000 && from == to {
+            // Между целыми тиками выделение всё ещё пересекает свёрнутый диапазон.
+            let offset = (from - BASE) as f64;
+            rec.selection = Some(Selection {
+                t_from: (offset + 0.25) / SYSTIMER_HZ,
+                t_to:   (offset + 0.75) / SYSTIMER_HZ,
+            });
+            let (_, output) = render(parquet_round_trip(&rec), false, &[]);
+            capture_rig::assert_selected_omitted_journal_transitions_row(
+                text_shapes(&output).map(|shape| shape.galley.text()),
+                expected,
+            );
+        }
+    }
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_panel() {
     let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
@@ -2009,6 +2034,28 @@ fn run_iq_window_edge_sensitivity_panel() {
         .map(|shape| shape.galley.text())
         .filter(|row| row.starts_with(steady_rig::IQ_WINDOW_EDGE_PREFIX));
     steady_rig::assert_iq_window_edge_rows(rows, 5);
+}
+
+#[test]
+fn run_revolution_amplitude_trend_panel() {
+    for slope in [4000.0, -4000.0, 0.0] {
+        let rec = parquet_round_trip(&steady_rig::recording_with_amplitude_trend(slope));
+        let window = rec.selection.clone().unwrap();
+        let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+        let (app, output) = render_with_chart(rec, false, &["Обороты в оценке 1×"], |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window,
+                    channel: Channel::Ch1,
+                },
+                duration,
+            );
+        });
+        let (run, _) = app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
+        assert_eq!(run.revolutions, 5);
+        let rows = text_shapes(&output).map(|shape| shape.galley.text());
+        steady_rig::assert_amplitude_trend_rows(rows, Some(slope));
+    }
 }
 
 #[test]

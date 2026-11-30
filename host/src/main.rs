@@ -432,6 +432,9 @@ impl ViewedRunEstimate {
                     }
                 }
             }
+            if let Some(trend) = RunRevolution::amplitude_trend(revolutions) {
+                ui.label(trend.to_string());
+            }
             if let Some(step) = RunRevolution::largest_rpm_step(revolutions)
                 && ui
                     .link(step.to_string())

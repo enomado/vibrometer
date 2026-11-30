@@ -416,6 +416,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                         writeln!(out, "{num:>3}  {label} амплитуды 1× · {}", revolution.amplitude_label())?;
                     }
                 }
+                if let Some(trend) = RunRevolution::amplitude_trend(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {trend}")?;
+                }
                 if let Some(step) = RunRevolution::largest_rpm_step(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {step}")?;
                 }
@@ -1692,6 +1695,36 @@ mod tests {
                 } else {
                     assert_eq!(rows.count(), 0, "{out}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn run_revolution_amplitude_trend_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        for slope in [4000.0, -4000.0, 0.0] {
+            let rec = steady_rig::recording_with_amplitude_trend(slope);
+            write_parquet(&dir.path().join(&rec.filename), &rec);
+            for list in [true, false] {
+                let args = [
+                    "analyze-phase",
+                    "1",
+                    "--dir",
+                    dir.path().to_str().unwrap(),
+                    "--channel",
+                    "ch1",
+                ];
+                let cli = Cli::try_parse_from(args.into_iter().chain(list.then_some("--list-revolutions")))
+                    .unwrap();
+                let mut out = Vec::new();
+                assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+                let out = String::from_utf8(out).unwrap();
+                let rows = out.lines().filter_map(|row| row.strip_prefix("  1  "));
+                assert_eq!(
+                    rows.clone().filter(|row| row.starts_with("оборот ")).count(),
+                    if list { 5 } else { 0 }
+                );
+                steady_rig::assert_amplitude_trend_rows(rows, list.then_some(slope));
             }
         }
     }
