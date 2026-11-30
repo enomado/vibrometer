@@ -57,6 +57,7 @@ pub(super) fn write_summary(
     }
     if let Some(samples) = &selected_samples {
         writeln!(out, "  {}", samples.label())?;
+        writeln!(out, "  {}", samples.keyphasor_label(&rec.kp_ticks))?;
     }
     let Some((capture, summary)) = &summary else {
         writeln!(

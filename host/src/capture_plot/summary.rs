@@ -261,6 +261,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     });
     if let Some(samples) = &selected_samples {
         ui.label(samples.label());
+        ui.label(samples.keyphasor_label(&view.kp_ticks));
     }
     let Some((capture, summary)) = &summary else {
         ui.label(format!(

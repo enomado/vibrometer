@@ -468,6 +468,11 @@ impl ViewedRunEstimate {
                 ui.label(halves.to_string());
                 ui.label(halves.spread_label());
             }
+            if let Some(edges) = RunRevolution::iq_window_edge_sensitivity(revolutions, run.vector) {
+                for edge in edges {
+                    ui.label(edge.to_string());
+                }
+            }
             if let Some(halves) = RunRevolution::half_window_speed(revolutions) {
                 ui.label(halves.to_string());
             }

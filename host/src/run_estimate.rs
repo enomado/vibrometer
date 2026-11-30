@@ -568,14 +568,33 @@ impl std::fmt::Display for RunHalfWindowIq {
             self.revolutions_per_half
         )?;
         for (label, vector) in [("первая", self.first), ("вторая", self.second)] {
-            write!(f, " · {label} {:.6} LSB при PGA 1 @ ", vector.amplitude)?;
-            if vector.amplitude > 0.0 {
-                write!(f, "{:.6}°", vector.phase_deg().rem_euclid(360.0))?;
-            } else {
-                f.write_str("фаза неопределённа")?;
-            }
+            write!(f, " · {label} ")?;
+            write_iq_amplitude_phase(f, vector)?;
         }
         write!(f, " · модуль разности {}", self.distance)
+    }
+}
+
+fn write_iq_amplitude_phase(f: &mut std::fmt::Formatter<'_>, vector: VibroVector) -> std::fmt::Result {
+    write!(f, "{:.6} LSB при PGA 1 @ ", vector.amplitude)?;
+    if vector.amplitude > 0.0 {
+        write!(f, "{:.6}°", vector.phase_deg().rem_euclid(360.0))
+    } else {
+        f.write_str("фаза неопределённа")
+    }
+}
+
+pub struct RunIqWindowEdge {
+    omitted:  &'static str,
+    vector:   VibroVector,
+    distance: IqDistance,
+}
+
+impl std::fmt::Display for RunIqWindowEdge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Средний вектор 1× без {} оборота · ", self.omitted)?;
+        write_iq_amplitude_phase(f, self.vector)?;
+        write!(f, " · модуль изменения IQ {}", self.distance)
     }
 }
 
@@ -714,6 +733,33 @@ impl RunRevolution {
             distance:             IqDistance((second - first).norm()),
             spreads:              [first_spread, second_spread],
         })
+    }
+
+    /// Средний вектор и полные обороты берутся из одной оценки канала.
+    /// После исключения первого или последнего оборота должны остаться хотя бы два.
+    pub fn iq_window_edge_sensitivity(
+        revolutions: &[Self],
+        mean: VibroVector,
+    ) -> Option<[RunIqWindowEdge; 2]> {
+        let [first, middle @ .., last] = revolutions else {
+            return None;
+        };
+        // При двух полных оборотах середина пуста. Для обоих сокращённых окон
+        // переиспользуем одну сумму, добавляя к ней только оставшийся край.
+        let middle_sum = middle
+            .iter()
+            .map(|revolution| revolution.vector.to_complex())
+            .reduce(|sum, vector| sum + vector)?;
+        let count = (revolutions.len() - 1) as f64;
+        let mean = mean.to_complex();
+        Some([("первого", last), ("последнего", first)].map(|(omitted, retained)| {
+            let trimmed_mean = (middle_sum + retained.vector.to_complex()) / count;
+            RunIqWindowEdge {
+                omitted,
+                vector: VibroVector::from_complex(trimmed_mean),
+                distance: IqDistance((trimmed_mean - mean).norm()),
+            }
+        }))
     }
 
     pub fn half_window_speed(revolutions: &[Self]) -> Option<RunHalfWindowSpeed> {

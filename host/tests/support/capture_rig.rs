@@ -406,6 +406,38 @@ pub(super) fn selected_epoch_journal_sample_count_cases()
     ]
 }
 
+#[allow(dead_code)] // Общий оракул для CLI и графика.
+pub(super) fn selected_journal_keyphasor_count_cases() -> [(Recording, u64, u64, &'static str); 3] {
+    let mut rec = recording_with_gain_change();
+    let capture = rec.capture.as_mut().unwrap();
+    capture.journal_coverage = Some(BASE + 32_000..BASE + 144_000);
+    capture.events.push(CaptureEvent::JournalGap(CaptureJournalGap {
+        first_tick:          BASE + 64_000,
+        last_tick:           BASE + 95_999,
+        omitted_transitions: 1,
+        losses:              CaptureLosses::default(),
+    }));
+    // Метки лежат на обоих краях выделения, на обеих границах выгрузки
+    // и по обе стороны каждого края пробела. Часть меток между сэмплами.
+    rec.kp_ticks = [
+        15_999, 16_000, 31_999, 32_000, 63_999, 64_000, 95_999, 96_000, 143_999, 144_000, 144_001,
+    ]
+    .map(|offset| BASE + offset)
+    .into();
+    for sample in &mut rec.samples {
+        if [8_000, 16_000, 48_000, 144_000, 152_000].contains(&(sample.tick - BASE)) {
+            sample.flags = Sample::KEYPHASOR_FLAG;
+        }
+    }
+    let mut legacy = legacy_recording(&rec);
+    legacy.kp_ticks.clear();
+    [
+        (rec.clone(), BASE + 16_000, BASE + 144_000, "4 · вне покрытия 5"),
+        (rec, BASE + 32_000, BASE + 96_000, "3 · вне покрытия 2"),
+        (legacy, BASE + 16_000, BASE + 144_000, "0 · вне покрытия 3"),
+    ]
+}
+
 #[allow(dead_code)] // Общая проверка строк CLI и панели сводки.
 pub(super) fn assert_epoch_journal_coverage_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     const PREFIX: &str = "Подтверждённое покрытие журнала · ";

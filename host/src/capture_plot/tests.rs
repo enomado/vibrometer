@@ -1332,6 +1332,19 @@ fn capture_selected_epoch_journal_sample_counts_panel() {
 }
 
 #[test]
+fn capture_selected_journal_keyphasor_counts_panel() {
+    let prefix = "Метки оборота в выделении · с подтверждённым журналом ";
+    for (mut rec, from, to, expected) in capture_rig::selected_journal_keyphasor_count_cases() {
+        let window = window_between(from, to);
+        rec.selection = Some(window.clone());
+        let (app, output) = render(parquet_round_trip(&rec), false, &[]);
+        let rows = text_shapes(&output).filter_map(|shape| shape.galley.text().strip_prefix(prefix));
+        assert_eq!(rows.collect::<Vec<_>>(), [expected]);
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+    }
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_panel() {
     let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
@@ -1922,6 +1935,28 @@ fn run_half_window_iq_spread_panel() {
         .filter(|row| row.starts_with("Разброс IQ 1× по половинам окна"));
     steady_rig::assert_half_window_iq_spread_row(rows.next().expect("разброс IQ по половинам"));
     assert_eq!(rows.next(), None);
+}
+
+#[test]
+fn run_iq_window_edge_sensitivity_panel() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_iq_window_edges());
+    let window = rec.selection.clone().unwrap();
+    let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+    let (app, output) = render_with_chart(rec, false, &["Обороты в оценке 1×"], |chart| {
+        chart.open_run(
+            crate::strip::RunPreview {
+                window,
+                channel: Channel::Ch1,
+            },
+            duration,
+        );
+    });
+    let (run, _) = app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
+    assert_eq!(run.revolutions, 5);
+    let rows = text_shapes(&output)
+        .map(|shape| shape.galley.text())
+        .filter(|row| row.starts_with(steady_rig::IQ_WINDOW_EDGE_PREFIX));
+    steady_rig::assert_iq_window_edge_rows(rows, 5);
 }
 
 #[test]

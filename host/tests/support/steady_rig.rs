@@ -334,6 +334,62 @@ pub(super) fn assert_half_window_iq_spread_row(row: &str) {
 }
 
 #[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_iq_window_edges() -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.pga = 8;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    rec.selection = Some(Selection {
+        t_from: 0.025,
+        t_to:   0.147,
+    });
+    // Полные обороты 2–6. На неполных краях CH1 отличается от всех полных.
+    for sample in &mut rec.samples {
+        let tick = sample.tick - BASE;
+        let angle = TAU * (tick % FAST_REV) as f64 / FAST_REV as f64;
+        let (i, q) = match tick / FAST_REV {
+            2 => (1000.0, -500.0),
+            3..=5 => (400.0, 100.0),
+            6 => (-300.0, 900.0),
+            _ => (5000.0, 7000.0),
+        };
+        sample.ch1 = AdcCount((f64::from(rec.pga) * (i * angle.cos() + q * angle.sin())).round() as i32);
+    }
+    rec
+}
+
+pub(super) const IQ_WINDOW_EDGE_PREFIX: &str = "Средний вектор 1× без ";
+
+#[allow(dead_code)] // Численный оракул для панели и analyze_phase.
+pub(super) fn assert_iq_window_edge_rows<'a>(mut rows: impl Iterator<Item = &'a str>, count: usize) {
+    let ((mean_i, mean_q), shortened): ((f64, f64), _) = match count {
+        5 => ((380.0, 140.0), [(225.0, 300.0), (550.0, -50.0)]),
+        3 => ((600.0, -100.0), [(400.0, 100.0), (700.0, -200.0)]),
+        2 => {
+            assert_eq!(rows.next(), None);
+            return;
+        }
+        _ => panic!("для {count} оборотов нет оракула"),
+    };
+    for (edge, (i, q)) in ["первого", "последнего"].into_iter().zip(shortened) {
+        let row = rows.next().expect("строка о чувствительности к границе");
+        let (vector, distance) = row
+            .strip_prefix(&format!("{IQ_WINDOW_EDGE_PREFIX}{edge} оборота · "))
+            .unwrap()
+            .split_once(" · модуль изменения IQ ")
+            .unwrap();
+        let (amplitude, phase) = vector.split_once(" LSB при PGA 1 @ ").unwrap();
+        let amplitude: f64 = amplitude.parse().unwrap();
+        let phase: f64 = phase.strip_suffix('°').unwrap().parse().unwrap();
+        assert!((0.0..360.0).contains(&phase), "{row}");
+        let (sin, cos) = phase.to_radians().sin_cos();
+        assert!((amplitude * cos - i).hypot(amplitude * sin - q) < 0.08, "{row}");
+        let distance: f64 = distance.strip_suffix(" LSB при PGA 1").unwrap().parse().unwrap();
+        assert!((distance - (i - mean_i).hypot(q - mean_q)).abs() < 0.08, "{row}");
+    }
+    assert_eq!(rows.next(), None);
+}
+
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
 pub(super) fn recording_with_half_window_speed(odd: bool) -> Recording {
     let mut rec = continuous_plateaus(&[(12, FAST_REV, 1200.0, 0.6), (12, 324_000, 1200.0, 0.6)]);
     rec.filename = "001.parquet".into();

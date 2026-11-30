@@ -86,7 +86,7 @@ struct Cli {
 
     /// Показать 1× каждого полного оборота, расстояние до среднего IQ,
     /// долю амплитуды после усреднения, сравнение IQ, скорости и CV по половинам окна,
-    /// скачок числа сэмплов IQ, число оборотов вне допуска скорости
+    /// чувствительность среднего IQ к краям окна, скачок числа сэмплов IQ, число оборотов вне допуска скорости
     /// и самую длинную последовательность оборотов с насыщением.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
@@ -393,6 +393,13 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                         let ratio =
                             RunRevolution::iq_mean_amplitude_ratio(&analysis.revolutions, row.run.vector);
                         writeln!(out, "{num:>3}  {ratio}")?;
+                        if let Some(edges) =
+                            RunRevolution::iq_window_edge_sensitivity(&analysis.revolutions, row.run.vector)
+                        {
+                            for edge in edges {
+                                writeln!(out, "{num:>3}  {edge}")?;
+                            }
+                        }
                     }
                 }
                 for segment in analysis.rejected_segments {
@@ -1644,6 +1651,49 @@ mod tests {
             }),
             "{out}"
         );
+    }
+
+    #[test]
+    fn run_iq_window_edge_sensitivity_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_iq_window_edges();
+        let path = dir.path().join(&rec.filename);
+        let mut window = rec.selection.clone().unwrap();
+        for (to, count) in [(window.t_to, 5), (0.107, 3), (0.087, 2)] {
+            window.t_to = to;
+            rec.selection = Some(window.clone());
+            write_parquet(&path, &rec);
+            let args = [
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--channel",
+                "ch1",
+                "--min-revs",
+                "2",
+            ];
+            for list in [true, false] {
+                let cli = Cli::try_parse_from(args.into_iter().chain(list.then_some("--list-revolutions")))
+                    .unwrap();
+                let mut out = Vec::new();
+                assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+                let out = String::from_utf8(out).unwrap();
+                let rows = out
+                    .lines()
+                    .filter_map(|row| row.strip_prefix("  1  "))
+                    .filter(|row| row.starts_with(steady_rig::IQ_WINDOW_EDGE_PREFIX));
+                if list {
+                    assert_eq!(
+                        out.lines().filter(|row| row.starts_with("  1  оборот ")).count(),
+                        count
+                    );
+                    steady_rig::assert_iq_window_edge_rows(rows, count);
+                } else {
+                    assert_eq!(rows.count(), 0, "{out}");
+                }
+            }
+        }
     }
 
     #[test]

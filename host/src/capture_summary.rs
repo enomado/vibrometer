@@ -424,6 +424,16 @@ impl<'a> SelectedJournalSamples<'a> {
     }
 
     fn counts(&self, ticks: &RangeInclusive<u64>) -> (usize, usize) {
+        self.count_ticks(self.samples, ticks, self.sorted, |sample| sample.tick)
+    }
+
+    fn count_ticks<T>(
+        &self,
+        values: &[T],
+        ticks: &RangeInclusive<u64>,
+        sorted: bool,
+        tick: impl Fn(&T) -> u64,
+    ) -> (usize, usize) {
         if ticks.is_empty() {
             return (0, 0);
         }
@@ -431,28 +441,28 @@ impl<'a> SelectedJournalSamples<'a> {
         let last = *ticks.end();
         let confirmed =
             &self.confirmed_journal[self.confirmed_journal.partition_point(|span| span.end <= first)..];
-        let (total, inside) = if self.sorted {
+        let (total, inside) = if sorted {
             // Выделение включает оба края. У диапазонов журнала правый край исключён.
-            let from = self.samples.partition_point(|sample| sample.tick < first);
-            let to = self.samples.partition_point(|sample| sample.tick <= last);
-            let selected = &self.samples[from..to];
+            let from = values.partition_point(|value| tick(value) < first);
+            let to = values.partition_point(|value| tick(value) <= last);
+            let selected = &values[from..to];
             let inside = confirmed
                 .iter()
                 .take_while(|span| span.start <= last)
-                .map(|span| samples_in_ticks(selected, span).len())
+                .map(|span| {
+                    let from = selected.partition_point(|value| tick(value) < span.start);
+                    let to = selected.partition_point(|value| tick(value) < span.end);
+                    to - from
+                })
                 .sum();
             (selected.len(), inside)
         } else {
             let mut total = 0;
             let mut inside = 0;
-            for sample in self.samples.iter().filter(|sample| ticks.contains(&sample.tick)) {
+            for tick in values.iter().map(tick).filter(|tick| ticks.contains(tick)) {
                 total += 1;
-                let next = confirmed.partition_point(|span| span.end <= sample.tick);
-                inside += usize::from(
-                    confirmed
-                        .get(next)
-                        .is_some_and(|span| span.contains(&sample.tick)),
-                );
+                let next = confirmed.partition_point(|span| span.end <= tick);
+                inside += usize::from(confirmed.get(next).is_some_and(|span| span.contains(&tick)));
             }
             (total, inside)
         };
@@ -462,6 +472,14 @@ impl<'a> SelectedJournalSamples<'a> {
     pub fn label(&self) -> String {
         let (inside, outside) = self.ticks.as_ref().map_or((0, 0), |ticks| self.counts(ticks));
         format!("Сэмплы в выделении · с подтверждённым журналом {inside} · вне покрытия {outside}")
+    }
+
+    pub fn keyphasor_label(&self, ticks: &[u64]) -> String {
+        let (inside, outside) = self.ticks.as_ref().map_or((0, 0), |window| {
+            let marks = keyphasor_ticks(self.samples, ticks);
+            self.count_ticks(&marks, window, marks.is_sorted(), |&tick| tick)
+        });
+        format!("Метки оборота в выделении · с подтверждённым журналом {inside} · вне покрытия {outside}")
     }
 }
 
