@@ -41,6 +41,7 @@ use super::uncertainty::{
     RunIqIntervals,
 };
 use super::{
+    OnePlaneResidualPrediction,
     ResidualPrediction,
     TwoPlaneBalance,
     TwoPlaneControl,
@@ -153,7 +154,7 @@ fn replay_control<R, T, const N: usize>(
 
 pub struct OnePlaneControlResult {
     pub run:         RunMeasurement,
-    pub expected:    Option<ResidualPrediction>,
+    pub expected:    Option<OnePlaneResidualPrediction>,
     pub trim:        Correction,
     pub uncertainty: CorrectionUncertainty,
 }
@@ -259,8 +260,16 @@ pub fn one_plane_text(
     {
         write_run_iq_intervals(&mut text, "Контрольный пуск", runs, channel, &result.run);
         write_installed_loads(&mut text, installed);
-        write_control_residual(&mut text, None, initial, &result.run, result.expected);
-        if result.expected.is_none() {
+        write_control_residual(
+            &mut text,
+            None,
+            initial,
+            &result.run,
+            result.expected.map(|prediction| prediction.residual),
+        );
+        if let Some(prediction) = result.expected {
+            writeln!(text, "{}", one_plane_prediction_spread_line(prediction)).unwrap();
+        } else {
             writeln!(text, "{PREDICTION_HINT}").unwrap();
         }
         writeln!(text, "Докоррекция · {}°", result.trim).unwrap();
@@ -654,6 +663,15 @@ pub fn plane_contribution_lines(
         let vector = residual_vector_text(vector, initial_amplitude);
         format!("Вклад плоскости {} в 1× · опора {support} · {vector}", plane + 1)
     })
+}
+
+pub fn one_plane_prediction_spread_line(prediction: OnePlaneResidualPrediction) -> String {
+    let contributions = prediction.spread_contributions;
+    let [trial] = contributions.trials;
+    format!(
+        "Разброс прогноза 1× · {:.2} LSB при PGA 1 · начальный пуск {:.2} · пробный пуск {trial:.2}",
+        prediction.residual.spread, contributions.initial,
+    )
 }
 
 pub fn prediction_detail_lines(

@@ -22,9 +22,12 @@ use control_history_rig::{
     PHASE_ROWS,
     TWO_PLANE_PHASE_ROWS,
     adjacent_control_interval,
+    assert_one_plane_prediction_spread,
     assert_two_plane_prediction_phases,
+    one_plane_history_spread_oracle,
     write_adjacent_control,
     write_one_plane_prediction_history,
+    write_one_plane_prediction_spread_history,
     write_phase_history,
     write_two_plane_phase_history,
     write_two_plane_prediction_history,
@@ -493,6 +496,21 @@ fn replay_operator_report_two_planes() {
         }
         assert_eq!(stdout.matches("Докоррекция в плоскости").count(), 2);
         assert_eq!(stdout.matches("Сравнение фаз 1× · пуск 1 → 2").count(), 2);
+    }
+}
+
+#[test]
+fn one_plane_prediction_spread_contributions_operator_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = write_one_plane_prediction_spread_history(dir);
+    for (index, expected) in one_plane_history_spread_oracle().into_iter().enumerate() {
+        session.history.selected = Some(ControlIndex(index));
+        session_rig::write_session(dir, &session);
+        let stdout = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
+        let row = assert_one_plane_prediction_spread(stdout.lines(), expected);
+        let replay = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME]));
+        assert!(replay.lines().any(|line| line == row), "{replay}");
     }
 }
 

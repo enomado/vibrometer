@@ -713,7 +713,8 @@ fn print_one_plane_control(
         let expected = balance
             .predict_control(initial, with_trial, *trial, installed)
             .context("Прогноз контрольного пуска")?;
-        print_control_prediction(format_args!(""), expected, control);
+        print_control_prediction(format_args!(""), expected.residual, control);
+        println!("{}", report::one_plane_prediction_spread_line(expected));
     }
     let comparison = AmplitudeComparison::between(initial, control);
     println!("Изменение 1× · {comparison}");

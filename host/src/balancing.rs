@@ -56,7 +56,6 @@ use self::uncertainty::{
     PredictionSpread,
     propagate,
     residual_prediction_spread_contributions,
-    residual_prediction_spreads,
 };
 
 pub const MAX_BALANCE_RPM_CHANGE: f64 = 0.01;
@@ -126,6 +125,12 @@ pub struct ResidualPrediction {
 }
 
 #[derive(Clone, Copy)]
+pub struct OnePlaneResidualPrediction {
+    pub residual:             ResidualPrediction,
+    pub spread_contributions: PredictionSpread<1>,
+}
+
+#[derive(Clone, Copy)]
 pub struct TwoPlaneResidualPrediction {
     pub residual:             ResidualPrediction,
     /// Вклады грузов на эту опору в порядке плоскостей.
@@ -173,12 +178,19 @@ impl OnePlaneBalance {
         with_trial: &RunMeasurement,
         trial: TrialWeight,
         installed: &[TrialWeight],
-    ) -> Result<ResidualPrediction, BalanceError> {
+    ) -> Result<OnePlaneResidualPrediction, BalanceError> {
         let vector = self
             .influence
             .predict_residual(initial.vector, installed.iter().copied())?;
-        let [spread] = residual_prediction_spreads(&[*initial], &[[*with_trial]], [trial], [installed]);
-        Ok(ResidualPrediction { vector, spread })
+        let [spread_contributions] =
+            residual_prediction_spread_contributions(&[*initial], &[[*with_trial]], [trial], [installed]);
+        Ok(OnePlaneResidualPrediction {
+            residual: ResidualPrediction {
+                vector,
+                spread: spread_contributions.total(),
+            },
+            spread_contributions,
+        })
     }
 
     pub fn trim(

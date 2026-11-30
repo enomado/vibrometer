@@ -335,17 +335,6 @@ impl ResidualComparison {
     }
 }
 
-/// Радиусы разброса прогноза 1× на каждой опоре, в LSB при PGA 1.
-/// Пробные пуски и грузы для прогноза упорядочены по плоскостям.
-pub fn residual_prediction_spreads<const N: usize>(
-    initial: &[RunMeasurement; N],
-    trials: &[[RunMeasurement; N]; N],
-    weights: [TrialWeight; N],
-    installed: [&[TrialWeight]; N],
-) -> [f64; N] {
-    residual_prediction_spread_contributions(initial, trials, weights, installed).map(PredictionSpread::total)
-}
-
 /// Вклады калибровочных пусков в радиус на одной опоре, в LSB при PGA 1.
 #[derive(Clone, Copy)]
 pub struct PredictionSpread<const N: usize> {
@@ -359,6 +348,7 @@ impl<const N: usize> PredictionSpread<N> {
     }
 }
 
+/// Вклады в разброс 1× на каждой опоре. Пробные пуски и грузы упорядочены по плоскостям.
 pub(super) fn residual_prediction_spread_contributions<const N: usize>(
     initial: &[RunMeasurement; N],
     trials: &[[RunMeasurement; N]; N],

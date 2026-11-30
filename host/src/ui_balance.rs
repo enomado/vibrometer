@@ -13,6 +13,7 @@ use vibro_receiver::balancing::report::{
     LOAD_ANGLE_CONVENTION,
     OnePlaneControlResult as ControlResult,
     PREDICTION_HINT,
+    one_plane_prediction_spread_line,
     one_plane_text,
     residual_vector_text,
     trial_response_text,
@@ -36,7 +37,7 @@ use vibro_receiver::balancing::uncertainty::{
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
-    ResidualPrediction,
+    OnePlaneResidualPrediction,
     measure_run,
     measure_run_pair,
     relative_rpm_change,
@@ -1181,7 +1182,7 @@ impl Report {
         &self,
         ui: &mut egui::Ui,
         load: &mut LoadFields,
-    ) -> Option<(Load, ResidualPrediction)> {
+    ) -> Option<(Load, OnePlaneResidualPrediction)> {
         let OnePlaneCalibration {
             initial,
             with_trial,
@@ -1209,8 +1210,9 @@ impl Report {
                     "Начальный 1× · {}",
                     residual_vector_text(vector, vector.amplitude)
                 ));
-                show_prediction_preview(prediction, ui, None, vector.amplitude);
-                show_predicted_relative_reduction(ui, None, initial, prediction);
+                show_prediction_preview(prediction.residual, ui, None, vector.amplitude);
+                ui.label(one_plane_prediction_spread_line(prediction));
+                show_predicted_relative_reduction(ui, None, initial, prediction.residual);
                 ui.button(TRANSFER_PREVIEW_LABEL)
                     .on_hover_text("Заменить грузы черновика грузом из прогноза")
                     .clicked()
@@ -1234,13 +1236,21 @@ impl ShowControlResult for ControlResult {
     fn vectors(&self) -> ControlVectors<'_> {
         ControlVectors {
             measured: &self.run,
-            expected: self.expected,
+            expected: self.expected.map(|prediction| prediction.residual),
         }
     }
 
     fn show_residual(&self, ui: &mut egui::Ui, initial: &RunMeasurement) {
-        show_residual_comparison(ui, None, initial, &self.run, self.expected);
-        if self.expected.is_none() {
+        show_residual_comparison(
+            ui,
+            None,
+            initial,
+            &self.run,
+            self.expected.map(|prediction| prediction.residual),
+        );
+        if let Some(prediction) = self.expected {
+            ui.label(one_plane_prediction_spread_line(prediction));
+        } else {
             ui.small(PREDICTION_HINT);
         }
     }
@@ -1306,6 +1316,7 @@ mod tests {
         TwoPlaneSetup,
     };
     use vibro_receiver::balancing::{
+        ResidualPrediction,
         TwoPlaneMeasurements,
         report,
         whole_recording,
@@ -1344,11 +1355,15 @@ mod tests {
         IQ_DISTANCE_PREFIX,
         ONE_PLANE_PREDICTION_PHASE_ROWS,
         PHASE_ROWS,
+        PREDICTION_SPREAD_PREFIX,
         TWO_PLANE_PHASE_ROWS,
         adjacent_control_interval,
+        assert_one_plane_prediction_spread,
         assert_two_plane_prediction_phases,
+        one_plane_history_spread_oracle,
         write_adjacent_control,
         write_one_plane_prediction_history,
+        write_one_plane_prediction_spread_history,
         write_phase_history,
         write_relative_control_reduction,
         write_two_plane_phase_history,
@@ -5007,7 +5022,7 @@ mod tests {
     }
 
     #[test]
-    fn balance_panel_predicts_candidate_weight_before_a_control_run() {
+    fn one_plane_prediction_spread_contributions_preview() {
         let dir = tempfile::tempdir().unwrap();
         let mut ui = one_plane_preview_panel(dir.path(), 24.0);
         let report = ui.app.balance.report.as_ref().unwrap();
@@ -5044,8 +5059,15 @@ mod tests {
             // Модуль коэффициента начального пуска — расстояние от 1 до r.
             let ratio = grams / PREVIEW_TRIAL.grams;
             let angle = (angle_deg - PREVIEW_TRIAL.angle_deg).to_radians();
-            let radius =
-                initial_iq * (1.0 - ratio * angle.cos()).hypot(ratio * angle.sin()) + trial_iq * ratio;
+            let contributions = [
+                initial_iq * (1.0 - ratio * angle.cos()).hypot(ratio * angle.sin()),
+                trial_iq * ratio,
+            ];
+            let radius = contributions.into_iter().sum();
+            assert_one_plane_prediction_spread(
+                text_shapes(&output).map(|shape| shape.galley.text()),
+                contributions,
+            );
             assert_prediction_interval(&output, interval_prefix, amplitude, radius);
             let row = text_shapes(&output)
                 .find_map(|shape| shape.galley.text().strip_prefix("Прогноз 1× · "))
@@ -5060,6 +5082,7 @@ mod tests {
         let output = ui.frame(Vec::new());
         assert_shown_amplitudes(&output, "Прогноз 1× · ", &[]);
         assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with(interval_prefix)));
+        assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with(PREDICTION_SPREAD_PREFIX)));
         assert!(text_shapes(&output).any(|shape| {
             shape.galley.text() == "масса груза должна быть конечной и больше нуля"
         }));
@@ -5221,7 +5244,7 @@ mod tests {
             let expected = draft.result.expected.unwrap();
             assert_eq!(
                 [residual_vector_text(
-                    expected.vector,
+                    expected.residual.vector,
                     report.calibration.initial.vector.amplitude
                 )],
                 preview.as_slice(),
@@ -6642,6 +6665,39 @@ mod tests {
     }
 
     #[test]
+    fn one_plane_prediction_spread_contributions_panel_matches_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = write_one_plane_prediction_spread_history(dir);
+        let file = SessionFile::Named(SessionName::parse(session_rig::NAME).unwrap());
+        for (index, expected) in one_plane_history_spread_oracle().into_iter().enumerate() {
+            session.history.selected = Some(ControlIndex(index));
+            session_rig::write_session(dir, &session);
+
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .runs()
+                .chain(session.history.runs())
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.open_session(session_rig::NAME);
+
+            let replay = report::replay(dir, &file, Mode::OnePlane).unwrap();
+            let row = assert_one_plane_prediction_spread(replay.lines(), expected);
+            assert_eq!(ui.copy_balance_result(), replay);
+            let calculate = button_pos(&ui.frame(Vec::new()), "Рассчитать", 0);
+            let output = ui.scroll_to(calculate, row);
+            assert!(
+                text_shapes(&output).any(|shape| shape.galley.text() == row),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
     fn relative_control_reduction_panel_matches_report() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -6809,7 +6865,7 @@ mod tests {
         let (entry, selected) = ui.app.balance.history.selected().unwrap();
         assert_eq!(entry.runs.filename, "012.parquet");
         assert_eq!(entry.runs.window.t_from, 0.34);
-        let expected = selected.expected.unwrap().vector;
+        let expected = selected.expected.unwrap().residual.vector;
         assert!((expected.amplitude - session_rig::EXPECTED_AMPLITUDE).abs() < 0.1);
         assert!((expected.phase_deg().rem_euclid(360.0) - session_rig::EXPECTED_PHASE).abs() < 0.1);
         assert_correction(selected.trim, session_rig::TRIM, 20.0);

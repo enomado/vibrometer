@@ -192,6 +192,54 @@ pub(super) const PHASE_ROWS: [&str; 3] = [
 ];
 
 pub(super) const IQ_DISTANCE_PREFIX: &str = "Изменение вектора 1× · ";
+pub(super) const PREDICTION_SPREAD_PREFIX: &str = "Разброс прогноза 1× · ";
+
+pub(super) fn write_one_plane_prediction_spread_history(dir: &Path) -> OnePlaneSession {
+    let mut session = write_one_plane_prediction_history(dir);
+    session.history.entries.truncate(2);
+    session.history.entries[1].installed[0].clear();
+    session_rig::write_session(dir, &session);
+    session
+}
+
+pub(super) fn assert_one_plane_prediction_spread<'a>(
+    rows: impl Iterator<Item = &'a str>,
+    expected: [f64; 2],
+) -> &'a str {
+    let mut rows = rows.filter(|row| row.starts_with(PREDICTION_SPREAD_PREFIX));
+    let row = rows.next().expect("строка разброса прогноза");
+    assert!(rows.next().is_none());
+    let mut fields = row.strip_prefix(PREDICTION_SPREAD_PREFIX).unwrap().split(" · ");
+    let total = fields.next().unwrap().strip_suffix(" LSB при PGA 1").unwrap();
+    let contributions = ["начальный пуск ", "пробный пуск "].map(|prefix| {
+        fields
+            .next()
+            .unwrap()
+            .strip_prefix(prefix)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    });
+    assert!(fields.next().is_none());
+    for (actual, expected) in contributions.into_iter().zip(expected) {
+        assert!((actual - expected).abs() < 0.1, "{actual} ≠ {expected} · {row}");
+        if expected == 0.0 {
+            assert_eq!(actual, 0.0, "{row}");
+        }
+    }
+    let total = total.parse::<f64>().unwrap();
+    assert!(
+        (total - contributions.into_iter().sum::<f64>()).abs() < 0.015,
+        "{row}"
+    );
+    row
+}
+
+// В окне 12 полных оборотов, из них два с отклонениями ±A.
+pub(super) fn one_plane_history_spread_oracle() -> [[f64; 2]; 2] {
+    let scale = (2.0_f64 / 11.0).sqrt();
+    [[0.0, 100.0 * scale], [50.0 * scale, 0.0]]
+}
 
 pub(super) fn write_one_plane_prediction_history(dir: &Path) -> OnePlaneSession {
     let write = |number, [amplitude, phase, scatter]: [f64; 3]| {
