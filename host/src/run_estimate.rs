@@ -472,6 +472,21 @@ impl std::fmt::Display for IqDistance {
     }
 }
 
+pub struct RunIqStep {
+    pub bounds: Selection,
+    distance:   IqDistance,
+}
+
+impl std::fmt::Display for RunIqStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Наибольшее изменение IQ-вектора 1× между соседними оборотами · {} · {:.6}–{:.6} с",
+            self.distance, self.bounds.t_from, self.bounds.t_to,
+        )
+    }
+}
+
 pub struct RunHalfWindowIq {
     revolutions_per_half: usize,
     first:                VibroVector,
@@ -642,6 +657,24 @@ impl RunRevolution {
                 }
             })
             .max_by(|a, b| a.change.as_f64().abs().total_cmp(&b.change.as_f64().abs()))
+    }
+
+    /// Оценка даёт последовательные полные обороты с IQ-векторами при PGA 1.
+    pub fn largest_iq_step(revolutions: &[Self]) -> Option<RunIqStep> {
+        // max_by берёт последний из равных. Обратный обход сохраняет раннюю пару.
+        revolutions
+            .array_windows::<2>()
+            .rev()
+            .map(|[first, second]| {
+                RunIqStep {
+                    bounds:   Selection {
+                        t_from: first.bounds.t_from,
+                        t_to:   second.bounds.t_to,
+                    },
+                    distance: IqDistance((second.vector.to_complex() - first.vector.to_complex()).norm()),
+                }
+            })
+            .max_by(|a, b| a.distance.0.total_cmp(&b.distance.0))
     }
 
     pub fn amplitude_extrema(revolutions: &[Self]) -> Option<[&Self; 2]> {

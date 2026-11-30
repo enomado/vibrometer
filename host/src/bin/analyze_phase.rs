@@ -408,6 +408,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 if let Some(step) = RunRevolution::largest_phase_step(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {step}")?;
                 }
+                if let Some(step) = RunRevolution::largest_iq_step(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {step}")?;
+                }
                 if let Some(halves) = RunRevolution::half_window_iq(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {halves}")?;
                 }
@@ -1325,6 +1328,46 @@ mod tests {
         assert_eq!(step.bounds.t_from, revolutions[0].bounds.t_from);
         assert_eq!(step.bounds.t_to, revolutions[1].bounds.t_to);
         assert_eq!(step.change.as_f64(), -1.0);
+    }
+
+    #[test]
+    fn run_largest_iq_step_cli_reports_phase_reversal_and_earlier_tie() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_largest_iq_step();
+        write_parquet(&dir.path().join(&rec.filename), &rec);
+        let prefix = "  1  Наибольшее изменение IQ-вектора 1× между соседними оборотами · ";
+        for (channel, expected_distance, expected_bounds) in [
+            ("ch0", 2400.0, "0.100000–0.140000 с"),
+            ("ch1", 1200.0, "0.060000–0.100000 с"),
+        ] {
+            let args = [
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--channel",
+                channel,
+            ];
+            let cli = Cli::try_parse_from(args.into_iter().chain(["--list-revolutions"])).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            let mut steps = out.lines().filter_map(|row| row.strip_prefix(prefix));
+            let (distance, bounds) = steps.next().expect(&out).split_once(" LSB при PGA 1 · ").unwrap();
+            assert!(
+                (distance.parse::<f64>().unwrap() - expected_distance).abs() < 1.0,
+                "{out}"
+            );
+            assert_eq!(bounds, expected_bounds, "{out}");
+            assert_eq!(steps.next(), None, "{out}");
+
+            let mut summary = Vec::new();
+            assert_eq!(
+                run(Cli::try_parse_from(args).unwrap(), &mut summary).unwrap(),
+                ExitCode::SUCCESS
+            );
+            assert!(!String::from_utf8(summary).unwrap().contains(prefix));
+        }
     }
 
     #[test]

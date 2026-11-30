@@ -3076,6 +3076,68 @@ mod tests {
     }
 
     #[test]
+    fn run_largest_iq_step_link_marks_earlier_pair_without_changing_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_largest_iq_step();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        let window = rec.selection.unwrap();
+        let channel = Channel::Ch1;
+        ui.app.open_balance_run(ChartRun {
+            filename:        rec.filename,
+            preview:         crate::strip::RunPreview {
+                window: window.clone(),
+                channel,
+            },
+            sample_interval: None,
+        });
+        ui.click("Обороты в оценке 1× · CH1 · 8", 0);
+        let output = ui.frame(Vec::new());
+        let prefix = "Наибольшее изменение IQ-вектора 1× между соседними оборотами · ";
+        let label = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .find(|label| label.starts_with(prefix))
+            .unwrap();
+        let (distance, bounds) = label
+            .strip_prefix(prefix)
+            .unwrap()
+            .split_once(" LSB при PGA 1 · ")
+            .unwrap();
+        assert!((distance.parse::<f64>().unwrap() - 1200.0).abs() < 1.0);
+        assert_eq!(bounds, "0.060000–0.100000 с");
+        let output = ui.click(label, 0);
+
+        let expected = Selection {
+            t_from: 0.06,
+            t_to:   0.10,
+        };
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.focused_run_range.as_ref(), Some(&expected));
+        assert_eq!(
+            ui.app.chart.locked_cursor_t,
+            Some(expected.t_from.midpoint(expected.t_to))
+        );
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, channel);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+        assert_eq!(load_recording(&path, None).selection.as_ref(), Some(&window));
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == egui::Color32::from_rgb(106, 220, 181))
+                })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn evaluated_window_navigation_preserves_the_assigned_window_and_channel() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = steady_rig::recording_with_partial_window_edges();
@@ -6219,6 +6281,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn copy_two_plane_control_loads_to_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = two_plane_rig::session_fixture(dir, Acquisition::MoveSensor(Channel::Ch1));
+        session.history.selected = Some(ControlIndex(1));
+        session.history.entries[0].installed[1] = vec![Load::parse("1.5", "75").unwrap()];
+        let mut draft = session.history.entries[1].runs.clone();
+        for (number, run) in [40, 41]
+            .into_iter()
+            .zip(std::iter::once(&mut draft.first).chain(&mut draft.second))
+        {
+            let filename = format!("{number:03}.parquet");
+            fs::copy(dir.join(&run.filename), dir.join(&filename)).unwrap();
+            run.filename = filename;
+        }
+        let name = "Перенос из истории";
+        let file = dir.join(format!("balance-2planes-session--{name}.json"));
+        let saved_before = serde_json::to_vec(&session).unwrap();
+        fs::write(&file, &saved_before).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .references()
+            .chain(session.history.runs().flat_map(RunRefs::refs))
+            .chain(draft.refs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.screen_height = 1800.0;
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_session(name);
+        let output = ui.frame(Vec::new());
+        let over = button_pos(&output, "Две плоскости", 0) + egui::vec2(200.0, 340.0);
+        for (support, run) in draft.refs().enumerate() {
+            ui.view_run(10 + support, Some(run.window.clone()));
+            ui.click("Назначить", 6 + support);
+        }
+
+        let check_fields = |output: &egui::FullOutput, expected: [&[f64]; 2]| {
+            let labels: Vec<_> = text_shapes(output).map(|shape| shape.galley.text()).collect();
+            for (i, expected) in expected.into_iter().enumerate() {
+                let title = format!("Фактически установленные грузы · плоскость {}", i + 1);
+                let fields: Vec<_> = labels
+                    .iter()
+                    .copied()
+                    .skip_while(|label| *label != title)
+                    .skip(1)
+                    .take_while(|label| *label != "Ещё груз")
+                    .collect();
+                let values: Vec<_> = fields.iter().filter_map(|label| label.parse::<f64>().ok()).collect();
+                assert_eq!(values, expected, "{fields:?}");
+                assert_eq!(fields.contains(&"Без груза"), expected.is_empty(), "{fields:?}");
+            }
+        };
+        ui.scroll_to(over, COPY_HISTORY_LOADS_LABEL);
+        ui.click(COPY_HISTORY_LOADS_LABEL, 0);
+        let output = ui.scroll_at(over, -160.0);
+        check_fields(&output, [&[3.5, 20.0], &[2.0, 135.0]]);
+        ui.click("Рассчитать", 0);
+        ui.scroll_to(over, "Черновик контрольного пуска");
+        let output = ui.scroll_at(over, -140.0);
+        assert!(text_shapes(&output).any(|shape| shape.galley.text().starts_with("Ожидаемый 1×")));
+
+        ui.scroll_to(over, "Контрольный пуск 1");
+        ui.click("Контрольный пуск 1", 0);
+        ui.scroll_at(over, 2000.0);
+        ui.scroll_to(over, COPY_HISTORY_LOADS_LABEL);
+        ui.click(COPY_HISTORY_LOADS_LABEL, 0);
+        let output = ui.scroll_at(over, -160.0);
+        check_fields(&output, [&[], &[1.5, 75.0]]);
+        let output = ui.scroll_to(over, PREDICTION_HINT);
+        assert!(text_shapes(&output).any(|shape| shape.galley.text() == "Черновик контрольного пуска"));
+        assert_eq!(fs::read(&file).unwrap(), saved_before);
+
+        ui.scroll_at(over, 2000.0);
+        ui.scroll_to(over, "Добавить контрольный пуск");
+        ui.click("Добавить контрольный пуск", 0);
+        ui.scroll_at(over, 2000.0);
+        ui.scroll_to(over, "Обновить сеанс");
+        ui.click("Обновить сеанс", 0);
+        let saved: TwoPlaneSession = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let [first, second, added] = saved.history.entries.as_slice() else {
+            panic!("ожидались два прежних и один новый контрольный пуск");
+        };
+        assert_eq!(
+            serde_json::to_value([first, second]).unwrap(),
+            serde_json::to_value(session.history.entries).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&added.runs).unwrap(),
+            serde_json::to_value(&draft).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&added.installed).unwrap(),
+            serde_json::to_value(&first.installed).unwrap()
+        );
     }
 
     #[test]

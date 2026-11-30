@@ -50,6 +50,7 @@ use super::sessions::{
     Picker,
 };
 use super::{
+    COPY_HISTORY_LOADS_LABEL,
     COPY_RESULT_LABEL,
     PanelRun,
     RunAction,
@@ -462,8 +463,15 @@ impl Panel {
             return;
         }
         if self.control.is_ready(self.acquisition) {
+            let mut copied_loads = false;
+            if let Some((entry, _)) = self.history.selected()
+                && ui.small_button(COPY_HISTORY_LOADS_LABEL).clicked()
+            {
+                self.installed.fill(&entry.installed);
+                copied_loads = true;
+            }
             let action = self.installed.ui(ui);
-            if action.changed()
+            if (copied_loads || action.changed())
                 && let Some(control) = self.report.as_mut().and_then(|report| report.control.as_mut())
             {
                 control.result.expected = None;

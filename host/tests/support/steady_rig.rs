@@ -214,6 +214,29 @@ pub(super) fn recording_with_largest_phase_step() -> Recording {
 }
 
 #[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_largest_iq_step() -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.selection = Some(PARTIAL_WINDOW_CASES[0].0.clone());
+    rec.pga = 8;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    // Полные обороты 2–9. На CH0 вектор разворачивается на 180° при той же
+    // амплитуде. На CH1 переходы 0 → вектор и вектор → 0 дают точное равенство.
+    for sample in &mut rec.samples {
+        let tick = sample.tick - BASE;
+        let revolution = tick / FAST_REV;
+        let angle = TAU * (tick % FAST_REV) as f64 / FAST_REV as f64;
+        let code = (1200.0 * f64::from(rec.pga) * angle.cos()).round() as i32;
+        sample.ch0 = AdcCount(match revolution {
+            2..=5 => code,
+            6..=9 => -code,
+            _ => 5 * code,
+        });
+        sample.ch1 = AdcCount(if revolution == 4 { code } else { 0 });
+    }
+    rec
+}
+
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
 pub(super) fn recording_with_half_window_iq(odd: bool) -> Recording {
     let mut rec = recording_with_partial_window_edges();
     rec.selection = Some(Selection {
