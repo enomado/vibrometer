@@ -538,13 +538,17 @@ impl SteadyWindow {
             .max_by_key(|window| window.measurements[0].revolutions)
     }
 
-    /// При одинаковом качестве диапазона берём самое длинное и более раннее окно.
-    pub fn best_rpm_match(windows: &[Self], reference: Rpm) -> Option<&Self> {
+    /// При равной пригодности диапазона оборотов предпочитаем окно без насыщения
+    /// на всех используемых каналах. Затем учитываем длину и время начала окна.
+    pub fn best_rpm_match<'a>(windows: &'a [Self], reference: Rpm, channels: &[Channel]) -> Option<&'a Self> {
         let limits = RunLimits::default().with_reference_rpm(reference);
-        windows
-            .iter()
-            .rev()
-            .max_by_key(|window| limits.window_rank(window.measurements[0].speed()))
+        windows.iter().rev().max_by_key(|window| {
+            let (rpm_in_range, revolutions) = limits.window_rank(window.measurements[0].speed());
+            let unsaturated = channels
+                .iter()
+                .all(|&channel| window.measurement(channel).saturated_samples == SampleCount::ZERO);
+            (rpm_in_range, unsaturated, revolutions)
+        })
     }
 }
 
@@ -580,7 +584,7 @@ pub struct SteadyWindowSearch {
 /// Длина измеряется числом полных оборотов. При равенстве берётся раннее окно.
 /// При подборе по оборотам средний RPM каждого кандидата в допуске.
 /// Для автовыбора между ними используется [`SteadyWindow::best_rpm_match`].
-/// Для записи без журнала возвращается один результат автовыбора по всей записи.
+/// Для записи без журнала и подбора оборотов возвращается одно самое длинное окно.
 pub fn find_steady_windows(rec: &Recording, limits: RunLimits) -> Result<Vec<SteadyWindow>, RunError> {
     let search = find_steady_windows_with_diagnostics(rec, limits)?;
     if search.windows.is_empty() {
@@ -602,18 +606,38 @@ pub fn find_steady_windows_with_diagnostics(
     limits: RunLimits,
 ) -> Result<SteadyWindowSearch, RunError> {
     let channels = [Channel::Ch0, Channel::Ch1];
-    let Some(capture) = &rec.capture else {
-        let (measurements, bounds) = measure_recording(rec, None, limits, channels)?;
-        return Ok(SteadyWindowSearch {
-            windows: vec![SteadyWindow { bounds, measurements }],
-            ..Default::default()
-        });
-    };
     let start = rec.samples.first().ok_or(RunError::EmptyRecording)?.tick;
     let full_window = CaptureWindow {
         recording_start_tick: start,
         from: start as f64,
         to: rec.samples.last().unwrap().tick as f64,
+    };
+    let Some(capture) = &rec.capture else {
+        if limits.reference_rpm.is_none() {
+            let (measurements, bounds) = measure_recording(rec, None, limits, channels)?;
+            return Ok(SteadyWindowSearch {
+                windows: vec![SteadyWindow { bounds, measurements }],
+                ..Default::default()
+            });
+        }
+        let (settings, integrity) = validate_capture(rec, full_window.from, full_window.to)
+            .expect("для записи без журнала берутся параметры записи");
+        let points = recording_run_points(rec, None, full_window, settings.pga)?;
+        let windows = RunWindow::steady_plateaus(&points, limits);
+        if windows.is_empty() {
+            return Err(limits.no_steady_window_with_nearest(RunWindow::nearest_steady_rpm(&points, limits)));
+        }
+        return Ok(SteadyWindowSearch {
+            windows: windows
+                .iter()
+                .map(|window| {
+                    let (measurements, bounds) =
+                        window.measure_in_bounds(rec, start, channels, integrity, settings);
+                    SteadyWindow { bounds, measurements }
+                })
+                .collect(),
+            ..Default::default()
+        });
     };
     let mut search = SteadyWindowSearch::default();
     // Считаем фактически пригодные для IQ обороты и на коротких участках.
@@ -646,8 +670,13 @@ pub fn find_steady_windows_with_diagnostics(
             });
         } else {
             for window in windows {
-                let (measurements, bounds) =
-                    window.measure_verified(rec, start, channels, segment.settings);
+                let (measurements, bounds) = window.measure_in_bounds(
+                    rec,
+                    start,
+                    channels,
+                    CaptureIntegrity::Verified,
+                    segment.settings,
+                );
                 search.windows.push(SteadyWindow { bounds, measurements });
             }
         }
@@ -766,40 +795,7 @@ fn measure_recording_impl<const N: usize, D>(
             issue,
         }
     })?;
-    if settings.pga == 0 {
-        return Err(RunError::ZeroPga);
-    }
-    let ticks = keyphasor_ticks(&rec.samples, &rec.kp_ticks);
-    if ticks.len() < 3 {
-        return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
-    }
-    check_mark_order(&ticks)?;
-    let points = if let (Some(selection), Some(capture)) = (selection, &rec.capture) {
-        let segments = verified_segments(&rec.samples, capture).map_err(|issue| {
-            RunError::Capture {
-                window: capture_window,
-                issue,
-            }
-        })?;
-        // Проверка всего окна уже исключила пересечение разрыва. Край
-        // выделения может лежать между крайним сэмплом участка и разрывом,
-        // поэтому ищем участок по пересечению с его сэмплами.
-        let segment = segments
-            .into_iter()
-            .find(|segment| segment.intersects(from, to))
-            .ok_or_else(|| {
-                RunError::NoFullRevolutionInWindow {
-                    window: selection.clone(),
-                }
-            })?;
-        let ticks = segment.keyphasor_ticks(&ticks);
-        if ticks.len() < 3 {
-            return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
-        }
-        run_points(segment.samples, ticks, start, settings.pga)
-    } else {
-        run_points(&rec.samples, &ticks, start, settings.pga)
-    };
+    let points = recording_run_points(rec, selection, capture_window, settings.pga)?;
     let window = match selection {
         Some(selection) => RunWindow::select(&points, selection, limits)?,
         None => {
@@ -816,6 +812,49 @@ fn measure_recording_impl<const N: usize, D>(
     };
     let measurements = window.measure_channels(rec, channels, integrity, capture_window, settings);
     Ok((measurements, bounds, details(&measurements, window.points)))
+}
+
+fn recording_run_points(
+    rec: &Recording,
+    selection: Option<&Selection>,
+    capture_window: CaptureWindow,
+    pga: u8,
+) -> Result<Vec<OrderPoint>, RunError> {
+    if pga == 0 {
+        return Err(RunError::ZeroPga);
+    }
+    let ticks = keyphasor_ticks(&rec.samples, &rec.kp_ticks);
+    if ticks.len() < 3 {
+        return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
+    }
+    check_mark_order(&ticks)?;
+    let start = capture_window.recording_start_tick;
+    if let (Some(selection), Some(capture)) = (selection, &rec.capture) {
+        let segments = verified_segments(&rec.samples, capture).map_err(|issue| {
+            RunError::Capture {
+                window: capture_window,
+                issue,
+            }
+        })?;
+        // Проверка всего окна уже исключила пересечение разрыва. Край
+        // выделения может лежать между крайним сэмплом участка и разрывом,
+        // поэтому ищем участок по пересечению с его сэмплами.
+        let segment = segments
+            .into_iter()
+            .find(|segment| segment.intersects(capture_window.from, capture_window.to))
+            .ok_or_else(|| {
+                RunError::NoFullRevolutionInWindow {
+                    window: selection.clone(),
+                }
+            })?;
+        let ticks = segment.keyphasor_ticks(&ticks);
+        if ticks.len() < 3 {
+            return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
+        }
+        Ok(run_points(segment.samples, ticks, start, pga))
+    } else {
+        Ok(run_points(&rec.samples, &ticks, start, pga))
+    }
 }
 
 fn measure_longest_verified<const N: usize, D>(
@@ -851,8 +890,13 @@ fn measure_longest_verified<const N: usize, D>(
                 if rank.0 {
                     *min_revs = window.speed.n + 1;
                 }
-                let (measurements, bounds) =
-                    window.measure_verified(rec, start, channels, segment.settings);
+                let (measurements, bounds) = window.measure_in_bounds(
+                    rec,
+                    start,
+                    channels,
+                    CaptureIntegrity::Verified,
+                    segment.settings,
+                );
                 best = Some((
                     rank,
                     (measurements, bounds, details(&measurements, window.points)),
@@ -1164,22 +1208,17 @@ impl<'a> RunWindow<'a> {
         }
     }
 
-    fn measure_verified<const N: usize>(
+    fn measure_in_bounds<const N: usize>(
         &self,
         rec: &Recording,
         start: u64,
         channels: [Channel; N],
+        integrity: CaptureIntegrity,
         settings: CaptureSettings,
     ) -> ([RunMeasurement; N], Selection) {
         let bounds = self.bounds();
         let capture_window = selection_capture_window(start, &bounds);
-        let measurements = self.measure_channels(
-            rec,
-            channels,
-            CaptureIntegrity::Verified,
-            capture_window,
-            settings,
-        );
+        let measurements = self.measure_channels(rec, channels, integrity, capture_window, settings);
         (measurements, bounds)
     }
 
@@ -1642,6 +1681,87 @@ mod tests {
     }
 
     #[test]
+    fn prefer_unsaturated_rpm_match() {
+        let mut rec = steady_rig::recording_with_saturated_long_rpm_match();
+        let reference = Rpm::new(3000.0);
+        let limits = RunLimits::default().with_reference_rpm(reference);
+        let windows = find_steady_windows(&rec, limits).unwrap();
+        let [long, short] = windows.as_slice() else {
+            panic!("ожидались два плато, найдено {}", windows.len());
+        };
+        for window in &windows {
+            let run = window.measurement(Channel::Ch0);
+            assert!((run.rpm.as_f64() - 3000.0).abs() < 0.01);
+            assert!(limits.accepts_rpm_range(run.speed()));
+            assert_eq!(run.saturated_samples, SampleCount::ZERO);
+        }
+        assert_eq!(long.measurement(Channel::Ch0).revolutions, 10);
+        assert_eq!(short.measurement(Channel::Ch0).revolutions, 6);
+        assert_eq!(long.measurement(Channel::Ch1).saturated_samples, SampleCount(2));
+        assert_eq!(
+            short.measurement(Channel::Ch1).saturated_samples,
+            SampleCount::ZERO
+        );
+        let choose = |channels| SteadyWindow::best_rpm_match(&windows, reference, channels).unwrap();
+        assert_eq!(choose(&[Channel::Ch0][..]).bounds, long.bounds);
+        assert_eq!(choose(&[Channel::Ch1]).bounds, short.bounds);
+        assert_eq!(choose(&[Channel::Ch0, Channel::Ch1]).bounds, short.bounds);
+
+        // По одной насыщенной опоре в каждом окне: выигрывает длинное окно,
+        // а счётчик предупреждения остаётся привязан к его второй опоре.
+        rec.samples.last_mut().unwrap().ch0 = AdcCount(8_388_607);
+        let fallback = find_steady_windows(&rec, limits).unwrap();
+        assert_eq!(
+            fallback[1].measurement(Channel::Ch0).saturated_samples,
+            SampleCount(1)
+        );
+        let best = SteadyWindow::best_rpm_match(&fallback, reference, &[Channel::Ch0, Channel::Ch1]).unwrap();
+        assert_eq!(best.bounds, long.bounds);
+        assert_eq!(
+            best.measurement(Channel::Ch1).saturation_warning().as_deref(),
+            Some("Насыщение ADS1256 · число предельных отсчётов 2")
+        );
+
+        // Для ch1 тоже оставляем длинное окно, если оба дают предупреждение.
+        rec.samples.last_mut().unwrap().ch1 = AdcCount(8_388_607);
+        let fallback = find_steady_windows(&rec, limits).unwrap();
+        assert_eq!(
+            fallback[1].measurement(Channel::Ch1).saturated_samples,
+            SampleCount(1)
+        );
+        let best = SteadyWindow::best_rpm_match(&fallback, reference, &[Channel::Ch1]).unwrap();
+        assert_eq!(best.bounds, long.bounds);
+        assert!(best.measurement(Channel::Ch1).saturation_warning().is_some());
+    }
+
+    #[test]
+    fn prefer_unsaturated_rpm_match_without_capture_journal() {
+        let mut rec = steady_rig::recording_with_repeated_fast_plateaus();
+        rec.capture = None;
+        rec.samples.last_mut().unwrap().ch1 = AdcCount(-8_388_608);
+        let reference = Rpm::new(3000.0);
+        let limits = RunLimits::default().with_reference_rpm(reference);
+        let windows = find_steady_windows(&rec, limits).unwrap();
+        let [short, long] = windows.as_slice() else {
+            panic!("ожидались два плато, найдено {}", windows.len());
+        };
+        assert!(short.measurement(Channel::Ch0).revolutions < long.measurement(Channel::Ch0).revolutions);
+        assert_eq!(long.measurement(Channel::Ch1).saturated_samples, SampleCount(1));
+        assert_eq!(
+            SteadyWindow::best_rpm_match(&windows, reference, &[Channel::Ch0])
+                .unwrap()
+                .bounds,
+            long.bounds
+        );
+        let used = SteadyWindow::best_rpm_match(&windows, reference, &[Channel::Ch1]).unwrap();
+        assert_eq!(used.bounds, short.bounds);
+        assert_eq!(
+            used.measurement(Channel::Ch1).capture_integrity,
+            CaptureIntegrity::Unknown
+        );
+    }
+
+    #[test]
     fn prefer_rpm_range_in_tolerance_over_longer_plateau() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("two-rpm-ranges.parquet");
@@ -1649,7 +1769,8 @@ mod tests {
             &path,
             &steady_rig::recording_with_speed_excursion_and_short_plateau(),
         );
-        let rec = load_recording(&path, None);
+        let mut rec = load_recording(&path, None);
+        rec.samples.last_mut().unwrap().ch0 = AdcCount(8_388_607);
         let reference = Rpm::new(3000.0);
         let limits = RunLimits::default().with_reference_rpm(reference);
         let windows = find_steady_windows(&rec, limits).unwrap();
@@ -1663,9 +1784,13 @@ mod tests {
         assert!((2970.0..=3030.0).contains(&long_run.rpm.as_f64()));
         assert!(long_run.rpm_min.as_f64() < 2970.0);
         assert!(short_run.rpm_min.as_f64() >= 2970.0 && short_run.rpm_max.as_f64() <= 3030.0);
+        assert_eq!(long_run.saturated_samples, SampleCount::ZERO);
+        assert_eq!(short_run.saturated_samples, SampleCount(1));
 
         assert_eq!(
-            SteadyWindow::best_rpm_match(&windows, reference).unwrap().bounds,
+            SteadyWindow::best_rpm_match(&windows, reference, &[Channel::Ch0])
+                .unwrap()
+                .bounds,
             short.bounds
         );
         let ([auto], bounds) = measure_recording(&rec, None, limits, [Channel::Ch0]).unwrap();
@@ -1697,7 +1822,9 @@ mod tests {
             measure_recording_with_revolutions(&rec, None, limits, Channel::Ch0).unwrap();
         assert_eq!(bounds, long.bounds);
         assert_eq!(
-            SteadyWindow::best_rpm_match(&windows, reference).unwrap().bounds,
+            SteadyWindow::best_rpm_match(&windows, reference, &[Channel::Ch0])
+                .unwrap()
+                .bounds,
             bounds
         );
         assert!((2970.0..=3030.0).contains(&auto.rpm.as_f64()));

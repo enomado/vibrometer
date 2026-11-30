@@ -368,6 +368,19 @@ pub(super) fn recording_with_matching_plateaus() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий подбора используется в тестах панели и CLI.
+pub(super) fn recording_with_saturated_long_rpm_match() -> Recording {
+    let mut rec = recording_with_matching_plateaus();
+    for sample in &mut rec.samples {
+        sample.ch1 = match sample.tick {
+            tick if tick == BASE + FAST_REV => AdcCount(8_388_607),
+            FAST_END => AdcCount(-8_388_608),
+            _ => sample.ch0,
+        };
+    }
+    rec
+}
+
 fn continuous_plateaus(plateaus: &[(u64, u64, f64, f64)]) -> Recording {
     let mut start = BASE;
     let spans: Vec<_> = plateaus

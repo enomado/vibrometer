@@ -2444,6 +2444,70 @@ fn balance_cli_lists_matching_windows_and_marks_only_the_used_window() {
 }
 
 #[test]
+fn prefer_unsaturated_rpm_match_for_cli_trial_and_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut initial = steady_rig::recording_with_two_plateaus();
+    initial.selection = Some(steady_rig::plateau_windows()[0].clone());
+    for sample in &mut initial.samples {
+        sample.ch0.0 /= 2;
+        sample.ch1 = sample.ch0;
+    }
+    write_parquet(&dir.join("010.parquet"), &initial);
+    let mut trial = steady_rig::recording_with_saturated_long_rpm_match();
+    write_parquet(&dir.join("011.parquet"), &trial);
+    write_parquet(&dir.join("012.parquet"), &trial);
+
+    let run = |channel, list| {
+        let mut args = vec!["--channel", channel, "--control", "12", "--match-rpm"];
+        if list {
+            args.push("--list-windows");
+        }
+        assert_success(one_plane_cli(dir, "11", &args))
+    };
+    for (channel, plain_bounds, listed_bounds) in [
+        ("ch0", "0.02–0.22", "0.020–0.220"),
+        ("ch1", "0.56–0.68", "0.560–0.680"),
+    ] {
+        for list in [false, true] {
+            let stdout = run(channel, list);
+            assert!(stdout.contains(&format!("011 · окно {plain_bounds} с")), "{stdout}");
+            assert!(
+                stdout.contains(&format!("012 · контрольный пуск · окно {plain_bounds} с")),
+                "{stdout}"
+            );
+            assert!(!stdout.contains("ВНИМАНИЕ · 011.parquet · опора 1 · окно"), "{stdout}");
+            assert!(!stdout.contains("ВНИМАНИЕ · 012.parquet · опора 1 · окно"), "{stdout}");
+            if list {
+                let marked = stdout
+                    .lines()
+                    .filter(|line| line.ends_with(" · использовано"))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    marked,
+                    ["011", "012"].map(|run| {
+                        format!(
+                            "{run} · подходящее окно {listed_bounds} с · от начальных оборотов +0.00 % · использовано"
+                        )
+                    }),
+                    "{stdout}"
+                );
+            }
+        }
+    }
+
+    trial.samples.last_mut().unwrap().ch1.0 = -8_388_608;
+    write_parquet(&dir.join("011.parquet"), &trial);
+    let stdout = run("ch1", false);
+    assert!(stdout.contains("011 · окно 0.02–0.22 с"), "{stdout}");
+    assert!(
+        stdout.contains("ВНИМАНИЕ · 011.parquet · опора 1 · окно 0.020–0.220 с · Насыщение ADS1256"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("012 · контрольный пуск · окно 0.56–0.68 с"), "{stdout}");
+}
+
+#[test]
 fn matched_windows_cli_show_range_warning() {
     let dir = tempfile::tempdir().unwrap();
     let mut initial = steady_rig::recording_with_two_plateaus();

@@ -183,6 +183,15 @@ enum RunChannels {
     Pair,
 }
 
+impl RunChannels {
+    fn as_slice(&self) -> &[Channel] {
+        match self {
+            Self::Single(channel) => std::slice::from_ref(channel),
+            Self::Pair => &[Channel::Ch0, Channel::Ch1],
+        }
+    }
+}
+
 enum RunVectors {
     Single(RunMeasurement),
     Pair([RunMeasurement; 2]),
@@ -921,8 +930,9 @@ fn run_row(
                 slot.rpm_matches = None;
                 match current.match_initial_rpm(&rows.source, reference) {
                     Ok(search) => {
-                        let best = SteadyWindow::best_rpm_match(&search.windows, reference)
-                            .expect("поиск вернул хотя бы одно окно");
+                        let best =
+                            SteadyWindow::best_rpm_match(&search.windows, reference, channels.as_slice())
+                                .expect("поиск вернул хотя бы одно окно");
                         chosen = Some(best.bounds.clone());
                         slot.rpm_matches = Some(search);
                     }
@@ -3354,6 +3364,39 @@ mod tests {
             ui.app.balance.with_trial.assigned.unwrap().window,
             excursion.bounds
         );
+    }
+
+    #[test]
+    fn prefer_unsaturated_rpm_match_in_balance_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = steady_rig::recording_with_two_plateaus();
+        let trial = steady_rig::recording_with_saturated_long_rpm_match();
+        let [long, _] = steady_rig::plateau_windows();
+        let short = Selection {
+            t_from: 0.560,
+            t_to:   0.680,
+        };
+        let mut shared = Shared::new();
+        for rec in [initial, trial] {
+            let path = dir.path().join(&rec.filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(long.clone()));
+        ui.click("Балансировка", 0);
+        ui.click("Назначить", 0);
+        ui.view_run(1, None);
+        for (channel, expected) in [("ch0", &long), ("ch1", &short)] {
+            if channel == "ch1" {
+                ui.click(channel, 0);
+            }
+            ui.click("⋯", 0);
+            ui.click("Подобрать по оборотам", 0);
+            let slot = &ui.app.balance.with_trial;
+            assert_eq!(&slot.assigned.as_ref().unwrap().window, expected);
+            assert_eq!(ui.app.chart.visible_selection(), Some(expected));
+        }
     }
 
     #[test]

@@ -268,19 +268,17 @@ fn read_run<const N: usize>(
     let limits = RunLimits::default();
     let measured = if let (None, Some(search)) = (&rec.selection, rpm_match) {
         let limits = limits.with_reference_rpm(search.reference);
-        if search.list_windows {
-            find_steady_windows(&rec, limits).map(|windows| {
-                let used = SteadyWindow::best_rpm_match(&windows, search.reference)
-                    .expect("поиск вернул хотя бы одно окно");
+        find_steady_windows(&rec, limits).map(|windows| {
+            let used = SteadyWindow::best_rpm_match(&windows, search.reference, &channels)
+                .expect("поиск вернул хотя бы одно окно");
+            if search.list_windows {
                 print_matched_windows(num, &windows, used, &channels, search.reference);
-                (
-                    channels.map(|channel| *used.measurement(channel)),
-                    used.bounds.clone(),
-                )
-            })
-        } else {
-            measure_recording(&rec, None, limits, channels)
-        }
+            }
+            (
+                channels.map(|channel| *used.measurement(channel)),
+                used.bounds.clone(),
+            )
+        })
     } else {
         let window = rec.selection.clone().unwrap_or_else(|| whole_recording(&rec));
         measure_recording(&rec, Some(&window), limits, channels).map(|(runs, _)| (runs, window))
