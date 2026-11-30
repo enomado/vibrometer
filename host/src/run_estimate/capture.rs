@@ -45,6 +45,21 @@ impl fmt::Display for CaptureIntegrity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureSettings {
+    pub pga:         u8,
+    pub sample_rate: SampleRateHz,
+}
+
+impl From<&ReceivedPeriod> for CaptureSettings {
+    fn from(period: &ReceivedPeriod) -> Self {
+        Self {
+            pga:         period.pga,
+            sample_rate: period.sample_rate,
+        }
+    }
+}
+
 /// Границы, переданные проверке захвата. Выделение на графике может
 /// начинаться между тиками, а полные обороты занимают только часть окна.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -273,9 +288,15 @@ pub(super) fn validate_capture(
     rec: &Recording,
     from: f64,
     to: f64,
-) -> Result<(u8, CaptureIntegrity), CaptureIssue> {
+) -> Result<(CaptureSettings, CaptureIntegrity), CaptureIssue> {
     let Some(capture) = &rec.capture else {
-        return Ok((rec.pga, CaptureIntegrity::Unknown));
+        return Ok((
+            CaptureSettings {
+                pga:         rec.pga,
+                sample_rate: rec.sample_rate,
+            },
+            CaptureIntegrity::Unknown,
+        ));
     };
 
     // Крайние сэмплы приняты. Разрыв находится строго между ними.
@@ -334,7 +355,7 @@ pub(super) fn validate_capture(
             });
         }
     }
-    Ok((period.pga, CaptureIntegrity::Verified))
+    Ok((period.into(), CaptureIntegrity::Verified))
 }
 
 fn max_sample_step(sample_rate: SampleRateHz) -> Option<f64> {
@@ -386,11 +407,10 @@ pub fn samples_in_ticks<'a>(samples: &'a [Sample], ticks: &Range<u64>) -> &'a [S
 }
 
 pub(super) struct CaptureSegment<'a> {
-    pub samples:             &'a [Sample],
-    pub pga:                 u8,
-    sample_rate:             SampleRateHz,
-    epoch:                   Option<CaptureEpoch>,
-    period_start:            u64,
+    pub samples: &'a [Sample],
+    pub settings: CaptureSettings,
+    epoch: Option<CaptureEpoch>,
+    period_start: u64,
     starts_after_sample_gap: bool,
 }
 
@@ -455,8 +475,7 @@ fn verified_segments_with_cuts<'a>(
             for (index, samples) in sample_chunks(samples, period.sample_rate).enumerate() {
                 segments.push(CaptureSegment {
                     samples,
-                    pga: period.pga,
-                    sample_rate: period.sample_rate,
+                    settings: period.into(),
                     epoch: period.epoch,
                     period_start: bounds.start,
                     starts_after_sample_gap: index > 0,
@@ -570,8 +589,8 @@ pub fn verified_capture_ranges_with_settings(
             let range = VerifiedCaptureRange {
                 ticks,
                 sample_count: segment.samples.len(),
-                sample_rate: segment.sample_rate,
-                pga: segment.pga,
+                sample_rate: segment.settings.sample_rate,
+                pga: segment.settings.pga,
                 start_reasons,
             };
             previous = Some(segment);

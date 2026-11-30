@@ -48,6 +48,7 @@ use self::capture::{
     CaptureIntegrity,
     CaptureIssue,
     CaptureSegment,
+    CaptureSettings,
     CaptureWindow,
     validate_capture,
     verified_segments,
@@ -220,6 +221,7 @@ impl std::fmt::Display for RunSpeed {
 pub struct RunMeasurement {
     pub vector:            VibroVector,
     pub capture_integrity: CaptureIntegrity,
+    pub capture_settings:  CaptureSettings,
     pub capture_window:    CaptureWindow,
     pub partial_edges:     PartialWindowEdges,
     /// Число предельных кодов выбранного канала во всём окне захвата, включая его края.
@@ -406,7 +408,17 @@ impl RunMeasurement {
     }
 
     pub fn capture_report(&self) -> String {
-        format!("{} · {}", self.capture_integrity, self.capture_window)
+        let source = match self.capture_integrity {
+            CaptureIntegrity::Verified => "настройки периода захвата",
+            CaptureIntegrity::Unknown => "параметры записи без журнала захвата",
+        };
+        format!(
+            "{} · {} · PGA {} · номинальная частота АЦП {} Гц ({source})",
+            self.capture_integrity,
+            self.capture_window,
+            self.capture_settings.pga,
+            self.capture_settings.sample_rate.as_u16(),
+        )
     }
 
     pub fn saturation_warning(&self) -> Option<String> {
@@ -556,7 +568,7 @@ pub fn find_steady_windows_with_diagnostics(
         let windows = RunWindow::steady_plateaus(points, limits);
         if windows.is_empty() {
             let found = continuous_run_points(points).map(<[_]>::len).max().unwrap_or(0);
-            let reason = if segment.pga == 0 {
+            let reason = if segment.settings.pga == 0 {
                 RunError::ZeroPga
             } else if found < limits.min_revs {
                 RunError::TooFewRevolutions {
@@ -581,7 +593,8 @@ pub fn find_steady_windows_with_diagnostics(
             });
         } else {
             for window in windows {
-                let (measurements, bounds) = window.measure_verified(&rec.samples, start, channels);
+                let (measurements, bounds) =
+                    window.measure_verified(&rec.samples, start, channels, segment.settings);
                 search.windows.push(SteadyWindow { bounds, measurements });
             }
         }
@@ -694,13 +707,13 @@ fn measure_recording_impl<const N: usize, D>(
     {
         return measure_longest_verified(rec, capture, capture_window, limits, channels, details);
     }
-    let (pga, integrity) = validate_capture(rec, from, to).map_err(|issue| {
+    let (settings, integrity) = validate_capture(rec, from, to).map_err(|issue| {
         RunError::Capture {
             window: capture_window,
             issue,
         }
     })?;
-    if pga == 0 {
+    if settings.pga == 0 {
         return Err(RunError::ZeroPga);
     }
     let ticks = keyphasor_ticks(&rec.samples, &rec.kp_ticks);
@@ -730,9 +743,9 @@ fn measure_recording_impl<const N: usize, D>(
         if ticks.len() < 3 {
             return Err(RunError::TooFewKeyphasorMarks { found: ticks.len() });
         }
-        run_points(segment.samples, ticks, start, segment.pga)
+        run_points(segment.samples, ticks, start, settings.pga)
     } else {
-        run_points(&rec.samples, &ticks, start, pga)
+        run_points(&rec.samples, &ticks, start, settings.pga)
     };
     let window = match selection {
         Some(selection) => RunWindow::select(&points, selection, limits)?,
@@ -748,7 +761,7 @@ fn measure_recording_impl<const N: usize, D>(
     } else {
         capture_window
     };
-    let measurements = window.measure_channels(&rec.samples, channels, integrity, capture_window);
+    let measurements = window.measure_channels(&rec.samples, channels, integrity, capture_window, settings);
     Ok((measurements, bounds, details(&measurements, window.points)))
 }
 
@@ -768,7 +781,7 @@ fn measure_longest_verified<const N: usize, D>(
         capture,
         full_window,
         limits.min_revs,
-        |_, points, min_revs| {
+        |segment, points, min_revs| {
             if let Some(window) = RunWindow::preferred_steady(
                 points,
                 RunLimits {
@@ -785,7 +798,8 @@ fn measure_longest_verified<const N: usize, D>(
                 if rank.0 {
                     *min_revs = window.speed.n + 1;
                 }
-                let (measurements, bounds) = window.measure_verified(&rec.samples, start, channels);
+                let (measurements, bounds) =
+                    window.measure_verified(&rec.samples, start, channels, segment.settings);
                 best = Some((
                     rank,
                     (measurements, bounds, details(&measurements, window.points)),
@@ -825,8 +839,8 @@ fn visit_verified_run_points(
         // хватить оборотов для окна.
         // PLL получает метки только этого участка, поэтому пропущенная
         // метка между участками не растягивает оценку периода следующего.
-        let points = if segment.pga != 0 && ticks.len().saturating_sub(2) >= min_revs {
-            run_points(segment.samples, ticks, start, segment.pga)
+        let points = if segment.settings.pga != 0 && ticks.len().saturating_sub(2) >= min_revs {
+            run_points(segment.samples, ticks, start, segment.settings.pga)
         } else {
             Vec::new()
         };
@@ -1102,11 +1116,17 @@ impl<'a> RunWindow<'a> {
         samples: &[Sample],
         start: u64,
         channels: [Channel; N],
+        settings: CaptureSettings,
     ) -> ([RunMeasurement; N], Selection) {
         let bounds = self.bounds();
         let capture_window = selection_capture_window(start, &bounds);
-        let measurements =
-            self.measure_channels(samples, channels, CaptureIntegrity::Verified, capture_window);
+        let measurements = self.measure_channels(
+            samples,
+            channels,
+            CaptureIntegrity::Verified,
+            capture_window,
+            settings,
+        );
         (measurements, bounds)
     }
 
@@ -1116,6 +1136,7 @@ impl<'a> RunWindow<'a> {
         channels: [Channel; N],
         capture_integrity: CaptureIntegrity,
         capture_window: CaptureWindow,
+        capture_settings: CaptureSettings,
     ) -> [RunMeasurement; N] {
         // Проверка захвата гарантирует порядок тиков. В старых файлах
         // поиск по всему срезу сохраняет подсчёт и без этой гарантии.
@@ -1152,6 +1173,7 @@ impl<'a> RunWindow<'a> {
                 channel,
                 capture_integrity,
                 capture_window,
+                capture_settings,
                 SampleCount(saturated_samples),
                 adc_headroom.expect("оценка по полным оборотам содержит отсчёты в окне захвата"),
                 speed,
@@ -1164,6 +1186,7 @@ impl<'a> RunWindow<'a> {
         channel: Channel,
         capture_integrity: CaptureIntegrity,
         capture_window: CaptureWindow,
+        capture_settings: CaptureSettings,
         saturated_samples: SampleCount,
         adc_headroom: AdcHeadroom,
         speed: RunSpeed,
@@ -1200,6 +1223,7 @@ impl<'a> RunWindow<'a> {
             vector: VibroVector::from_complex(mean),
             capture_integrity,
             capture_window,
+            capture_settings,
             partial_edges: PartialWindowEdges::between(capture_window, &self.bounds()),
             saturated_samples,
             adc_headroom,

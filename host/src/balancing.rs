@@ -405,6 +405,7 @@ mod tests {
     use crate::run_estimate::capture::{
         CaptureIntegrity,
         CaptureIssue,
+        CaptureSettings,
         CaptureWindow,
     };
     use crate::run_estimate::{
@@ -416,6 +417,10 @@ mod tests {
         RunMeasurement {
             vector: VibroVector::new(amplitude, 0.0),
             capture_integrity: CaptureIntegrity::Unknown,
+            capture_settings: CaptureSettings {
+                pga:         1,
+                sample_rate: vibro_types::SampleRateHz(1000),
+            },
             capture_window: capture_window(BASE, BASE + 20 * REV),
             partial_edges: PartialWindowEdges::default(),
             saturated_samples: vibro_types::SampleCount::ZERO,

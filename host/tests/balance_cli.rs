@@ -40,7 +40,10 @@ use vibro_receiver::balancing::session::{
     Acquisition,
     ControlIndex,
     Entry,
+    Load,
     Mode,
+    OnePlaneSession,
+    OnePlaneSetup,
     RunRef,
     RunRefs,
     SessionFile,
@@ -58,6 +61,10 @@ use vibro_receiver::recording_file::{
     Recording,
     Selection,
     write_parquet,
+};
+use vibro_receiver::run_estimate::capture::{
+    CaptureIntegrity,
+    CaptureSettings,
 };
 use vibro_receiver::run_estimate::{
     RunLimits,
@@ -156,6 +163,79 @@ fn replay_operator_report_one_plane() {
     assert!(stdout.contains("Контрольный пуск · 012.parquet"));
     assert!(stdout.contains("Установлено · нет сведений о грузах"));
     assert!(!stdout.contains("Сравнение 1×"));
+}
+
+#[test]
+fn balance_run_capture_settings_in_operator_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut trial = recording_with_gain_change();
+    trial.filename = "011.parquet".into();
+    trial.selection = Some(window_between(BASE + REV, BOUNDARY - 8000));
+    let mut initial = legacy_recording(&trial);
+    initial.filename = "010.parquet".into();
+    for sample in &mut initial.samples {
+        sample.ch0.0 /= 2;
+    }
+    let late = window_between(BOUNDARY, trial.samples.last().unwrap().tick);
+    let setup = OnePlaneSetup {
+        initial:    RunRef::capture(&initial, initial.selection.as_ref()).unwrap(),
+        with_trial: RunRef::capture(&trial, Some(&late)).unwrap(),
+        control:    None,
+        channel:    Channel::Ch0,
+        trial:      Load::parse("3", "60").unwrap(),
+    };
+    for rec in [initial, trial] {
+        write_parquet(&dir.join(&rec.filename), &rec);
+    }
+    let calibration = setup
+        .calibrate(None, |run| run.measure_parquet(dir, setup.channel))
+        .unwrap();
+    assert_eq!(
+        calibration.with_trial.capture_integrity,
+        CaptureIntegrity::Verified
+    );
+    assert_eq!(
+        calibration.with_trial.capture_settings,
+        CaptureSettings {
+            pga:         8,
+            sample_rate: SampleRateHz(1000),
+        }
+    );
+    assert!((calibration.with_trial.vector.amplitude - 1200.0).abs() < 0.1);
+    assert_eq!(calibration.initial.capture_integrity, CaptureIntegrity::Unknown);
+    assert_eq!(
+        calibration.initial.capture_settings,
+        CaptureSettings {
+            pga:         2,
+            sample_rate: SampleRateHz(2000),
+        }
+    );
+    let session = OnePlaneSession {
+        setup,
+        influence: calibration.balance.influence.components(),
+        history: Default::default(),
+    };
+    session_rig::write_session(dir, &session);
+
+    let report = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
+    for (role, run, summary) in [
+        (
+            "Начальный пуск",
+            &session.setup.initial,
+            "PGA 2 · номинальная частота АЦП 2000 Гц (параметры записи без журнала захвата)",
+        ),
+        (
+            "Пробный пуск",
+            &session.setup.with_trial,
+            "PGA 8 · номинальная частота АЦП 1000 Гц (настройки периода захвата)",
+        ),
+    ] {
+        let source = format!("{role} · {}", run.source_label(session.setup.channel));
+        let mut lines = report.lines();
+        assert!(lines.any(|line| line == source), "{report}");
+        assert!(lines.next().unwrap().ends_with(summary), "{report}");
+    }
 }
 
 #[test]

@@ -2277,7 +2277,7 @@ mod tests {
     }
 
     #[test]
-    fn opens_trial_window_from_named_session_without_saving_it_to_parquet() {
+    fn balance_run_capture_settings_in_open_session_and_trial_chart_link() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let mut trial = recording_with_gain_change();
@@ -2332,6 +2332,18 @@ mod tests {
             .insert(run.filename.clone(), "Пробный груз".into());
         ui.click("Балансировка", 0);
         ui.open_session("Ротор А");
+        ui.view_run(0, Some(original.clone()));
+        let panel = ui.frame(Vec::new());
+        let settings: Vec<_> = text_shapes(&panel)
+            .map(|shape| shape.galley.text())
+            .filter(|text| text.contains("номинальная частота АЦП"))
+            .collect();
+        for summary in [
+            "PGA 2 · номинальная частота АЦП 2000 Гц (параметры записи без журнала захвата)",
+            "PGA 8 · номинальная частота АЦП 1000 Гц (настройки периода захвата)",
+        ] {
+            assert_eq!(settings.iter().filter(|text| text.ends_with(summary)).count(), 1, "{settings:?}");
+        }
         let expected = run.measure(dir, &ui.app.shared, Channel::Ch1).unwrap();
         assert!((expected.vector.amplitude - 600.0).abs() < 0.1);
         assert!((expected.vector.phase_deg() - 0.6_f64.to_degrees()).abs() < 0.1);
