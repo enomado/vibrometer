@@ -7875,6 +7875,60 @@ mod tests {
     }
 
     #[test]
+    fn two_plane_predicted_relative_reduction() {
+        let rig = TwoPlaneRig::new();
+        let second = Mass {
+            grams:     3.0,
+            angle_deg: 150.0,
+        };
+        let first = Mass { grams: 0.0, ..INSTALLED[0] };
+        for second_scatter in [60.0, 1200.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let scatter = [[50.0, second_scatter], [60.0, 50.0], [80.0, 70.0], [0.0; 2]];
+            let mut ui = two_plane_panel(dir.path(), &rig, false, scatter);
+            ui.scroll_down("Рассчитать");
+            ui.click("Прогноз остатка 1×", 0);
+            ui.scroll_down("Прогноз остатка 1×");
+            ui.click("Убрать груз", 0);
+            ui.fill("Масса", "3");
+            ui.fill("Угол", "150");
+            let output = ui.scroll("Убрать груз", -145.0);
+            assert!(text_shapes(&output).all(|shape| {
+                !shape.galley.text().starts_with("Черновик контрольного пуска")
+            }));
+
+            // Два оборота с отклонениями ±A среди 12 полных оборотов на каждой опоре.
+            let iq = scatter.map(|row| row.map(|a| a * (2.0_f64 / 11.0).sqrt()));
+            let spreads = two_plane_spreads([first, second], iq);
+            for (i, (initial, predicted)) in [(434.63, 598.28), (465.52, 302.01)].into_iter().enumerate() {
+                let prefix = format!("Ожидаемое относительное снижение 1× · опора {} · ", i + 1);
+                let actual = text_shapes(&output)
+                    .find_map(|shape| shape.galley.text().strip_prefix(&prefix))
+                    .unwrap_or_else(|| panic!("нет поля {prefix}"));
+                let initial_spread = iq[0][i];
+                assert_eq!(initial_spread >= initial, i == 1 && second_scatter == 1200.0);
+                if initial_spread >= initial {
+                    assert_eq!(
+                        actual,
+                        "диапазон не определён (нижняя граница начальной амплитуды равна нулю)"
+                    );
+                    continue;
+                }
+                let (lower, upper) = actual.strip_suffix(" %").unwrap().split_once('–').unwrap();
+                let lower: f64 = lower.parse().unwrap();
+                let upper: f64 = upper.parse().unwrap();
+                let expected_min = 100.0 * (1.0 - (predicted + spreads[i]) / (initial - initial_spread));
+                let expected_max = 100.0 * (1.0 - (predicted - spreads[i]) / (initial + initial_spread));
+                assert!((lower - expected_min).abs() < 0.05, "{actual}");
+                assert!((upper - expected_max).abs() < 0.05, "{actual}");
+                assert!(lower < upper, "{actual}");
+                assert_eq!(upper < 0.0, i == 0, "{actual}");
+                assert_eq!(lower > 0.0, i == 1, "{actual}");
+            }
+        }
+    }
+
+    #[test]
     fn prefill_recommended_load_preview_two_planes() {
         for moved_sensor in [false, true] {
             let dir = tempfile::tempdir().unwrap();

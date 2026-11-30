@@ -29,6 +29,7 @@ use vibro_receiver::balancing::session::{
     check_distinct,
     installed_weights,
 };
+use vibro_receiver::balancing::uncertainty::AmplitudeComparison;
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
 
@@ -759,6 +760,19 @@ impl Report {
                     {
                         ui.small(line);
                     }
+                }
+                for (i, (prediction, initial)) in predictions
+                    .into_iter()
+                    .zip(self.calibration.measurements.initial)
+                    .enumerate()
+                {
+                    let support = i + 1;
+                    let comparison = AmplitudeComparison::against_prediction(&initial, prediction.residual);
+                    let range = comparison.relative_reduction_range();
+                    ui.label(format!("Ожидаемое относительное снижение 1× · опора {support} · {range}"))
+                        .on_hover_text(
+                            "Границы рассчитаны по крайним амплитудам начального пуска и прогноза. Отрицательное снижение соответствует росту.",
+                        );
                 }
                 ui.button(TRANSFER_PREVIEW_LABEL)
                     .on_hover_text("Заменить грузы черновика списками из прогноза")

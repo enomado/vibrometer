@@ -1571,6 +1571,33 @@ fn run_half_window_iq_panel() {
 }
 
 #[test]
+fn run_iq_mean_amplitude_ratio_panel() {
+    let prefix = "Доля амплитуды 1× после комплексного усреднения · ";
+    for (scales, channel, expected) in [
+        ([3, -3], Channel::Ch0, "100.00 %"),
+        ([3, -3], Channel::Ch1, "0.00 %"),
+        ([3, -1], Channel::Ch1, "50.00 %"),
+        (
+            [0, 0],
+            Channel::Ch1,
+            "не определена (средняя амплитуда оборотов равна нулю)",
+        ),
+    ] {
+        let rec = parquet_round_trip(&steady_rig::recording_with_iq_mean_amplitude_ratio(scales));
+        let window = rec.selection.clone().unwrap();
+        let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+        let (app, output) = render_with_chart(rec, false, &["Обороты в оценке 1×"], |chart| {
+            chart.open_run(crate::strip::RunPreview { window, channel }, duration);
+        });
+        let (run, _) = app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
+        assert_eq!(run.revolutions, 8);
+        let mut ratios = text_shapes(&output).filter_map(|shape| shape.galley.text().strip_prefix(prefix));
+        assert_eq!(ratios.next(), Some(expected));
+        assert_eq!(ratios.next(), None);
+    }
+}
+
+#[test]
 fn revolution_iq_distance_navigation() {
     let rec = parquet_round_trip(&steady_rig::recording_with_revolution_iq_outlier());
     let selection = rec.selection.clone().unwrap();

@@ -84,7 +84,7 @@ struct Cli {
     list_windows: bool,
 
     /// Показать 1× каждого полного оборота, расстояние до среднего IQ,
-    /// сравнение половин окна и число оборотов вне допуска скорости.
+    /// долю амплитуды после усреднения, сравнение половин окна и число оборотов вне допуска скорости.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
 
@@ -380,6 +380,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                         let counts =
                             RunRevolution::rpm_out_of_band_counts(&analysis.revolutions, row.run.rpm);
                         writeln!(out, "{num:>3}  {counts}")?;
+                        let ratio =
+                            RunRevolution::iq_mean_amplitude_ratio(&analysis.revolutions, row.run.vector);
+                        writeln!(out, "{num:>3}  {ratio}")?;
                     }
                 }
                 for segment in analysis.rejected_segments {
@@ -1267,6 +1270,51 @@ mod tests {
                     if odd { 9 } else { 8 }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn run_iq_mean_amplitude_ratio_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "  1  Доля амплитуды 1× после комплексного усреднения · ";
+        for (scales, channel, expected) in [
+            ([3, -3], "ch0", "100.00 %"),
+            ([3, -3], "ch1", "0.00 %"),
+            ([3, -1], "ch1", "50.00 %"),
+            (
+                [0, 0],
+                "ch1",
+                "не определена (средняя амплитуда оборотов равна нулю)",
+            ),
+        ] {
+            let rec = steady_rig::recording_with_iq_mean_amplitude_ratio(scales);
+            write_parquet(&dir.path().join(&rec.filename), &rec);
+            let args = [
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--channel",
+                channel,
+            ];
+            let cli = Cli::try_parse_from(args.into_iter().chain(["--list-revolutions"])).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(
+                out.lines().filter(|row| row.starts_with("  1  оборот ")).count(),
+                8
+            );
+            let mut ratios = out.lines().filter_map(|row| row.strip_prefix(prefix));
+            assert_eq!(ratios.next(), Some(expected), "{out}");
+            assert_eq!(ratios.next(), None, "{out}");
+
+            let mut summary = Vec::new();
+            assert_eq!(
+                run(Cli::try_parse_from(args).unwrap(), &mut summary).unwrap(),
+                ExitCode::SUCCESS
+            );
+            assert!(!String::from_utf8(summary).unwrap().contains(prefix));
         }
     }
 

@@ -85,34 +85,44 @@ impl fmt::Display for AmplitudeInterval {
     }
 }
 
-/// Сравнение амплитуд 1× в LSB при PGA 1 по разбросу IQ отдельных оборотов.
+/// Сравнение начальной амплитуды 1× с измерением или прогнозом по разбросу IQ.
 pub struct AmplitudeComparison {
     initial: AmplitudeInterval,
-    control: AmplitudeInterval,
+    after:   AmplitudeInterval,
 }
 
 impl AmplitudeComparison {
     pub fn between(initial: &RunMeasurement, control: &RunMeasurement) -> Self {
+        Self::with_residual(initial, control.vector.amplitude, control.iq_std)
+    }
+
+    pub fn against_prediction(initial: &RunMeasurement, prediction: ResidualPrediction) -> Self {
+        Self::with_residual(initial, prediction.vector.amplitude, prediction.spread)
+    }
+
+    fn with_residual(initial: &RunMeasurement, amplitude: f64, spread: f64) -> Self {
         Self {
             initial: AmplitudeInterval::around(initial.vector.amplitude, initial.iq_std),
-            control: AmplitudeInterval::around(control.vector.amplitude, control.iq_std),
+            after:   AmplitudeInterval::around(amplitude, spread),
         }
     }
 
     pub fn is_decrease(&self) -> bool {
-        self.control.upper < self.initial.lower
+        self.after.upper < self.initial.lower
     }
 
     pub fn relative_reduction_label(&self, support_label: &str) -> String {
+        format!("Относительное снижение 1× · {support_label}{}", self.relative_reduction_range())
+    }
+
+    pub fn relative_reduction_range(&self) -> String {
         if self.initial.lower == 0.0 {
-            return format!(
-                "Относительное снижение 1× · {support_label}диапазон не определён (нижняя граница начальной амплитуды равна нулю)"
-            );
+            return "диапазон не определён (нижняя граница начальной амплитуды равна нулю)".into();
         }
-        // 1 − Aконтр/Aнач убывает по контрольной амплитуде и растёт по начальной.
-        let lower_percent = 100.0 * (1.0 - self.control.upper / self.initial.lower);
-        let upper_percent = 100.0 * (1.0 - self.control.lower / self.initial.upper);
-        format!("Относительное снижение 1× · {support_label}{lower_percent:.2}–{upper_percent:.2} %")
+        // 1 − Aпосле/Aнач убывает по остаточной амплитуде и растёт по начальной.
+        let lower_percent = 100.0 * (1.0 - self.after.upper / self.initial.lower);
+        let upper_percent = 100.0 * (1.0 - self.after.lower / self.initial.upper);
+        format!("{lower_percent:.2}–{upper_percent:.2} %")
     }
 }
 
@@ -120,12 +130,12 @@ impl fmt::Display for AmplitudeComparison {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let verdict = if self.is_decrease() {
             "снижение различимо"
-        } else if self.initial.upper < self.control.lower {
+        } else if self.initial.upper < self.after.lower {
             "рост различим"
         } else {
             "интервалы перекрываются"
         };
-        write!(f, "{verdict} · {} → {} LSB при PGA 1", self.initial, self.control)
+        write!(f, "{verdict} · {} → {} LSB при PGA 1", self.initial, self.after)
     }
 }
 

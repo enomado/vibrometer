@@ -223,6 +223,23 @@ pub(super) fn recording_with_half_window_iq(odd: bool) -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_iq_mean_amplitude_ratio(ch1_scales: [i32; 2]) -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.selection = Some(PARTIAL_WINDOW_CASES[0].0.clone());
+    // В окно входят полные обороты 2–9. Неполные края содержат другие векторы.
+    for sample in &mut rec.samples {
+        let (ch0_scale, ch1_scale) = match (sample.tick - BASE) / FAST_REV {
+            2..=5 => (1, ch1_scales[0]),
+            6..=9 => (3, ch1_scales[1]),
+            _ => (-5, 7),
+        };
+        sample.ch1 = AdcCount(sample.ch0.0 * ch1_scale);
+        sample.ch0.0 *= ch0_scale;
+    }
+    rec
+}
+
 #[allow(dead_code)] // Численный оракул для панели и analyze_phase.
 pub(super) fn assert_half_window_iq_row(row: &str, constant: bool) {
     let mut parts = row.split(" · ");

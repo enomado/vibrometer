@@ -343,6 +343,18 @@ pub struct RunRevolution {
     pub saturated_samples: SampleCount,
 }
 
+pub struct RunIqMeanAmplitudeRatio(Option<f64>);
+
+impl std::fmt::Display for RunIqMeanAmplitudeRatio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Доля амплитуды 1× после комплексного усреднения · ")?;
+        match self.0 {
+            Some(ratio) => write!(f, "{:.2} %", 100.0 * ratio),
+            None => f.write_str("не определена (средняя амплитуда оборотов равна нулю)"),
+        }
+    }
+}
+
 pub struct RunRpmOutOfBandCounts {
     below: usize,
     above: usize,
@@ -432,6 +444,15 @@ impl std::fmt::Display for RunHalfWindowIq {
 }
 
 impl RunRevolution {
+    /// Средний вектор и список полных оборотов берутся из одной оценки канала.
+    pub fn iq_mean_amplitude_ratio(revolutions: &[Self], mean: VibroVector) -> RunIqMeanAmplitudeRatio {
+        let amplitude_sum: f64 = revolutions.iter().map(|rev| rev.vector.amplitude).sum();
+        RunIqMeanAmplitudeRatio((amplitude_sum > 0.0).then(|| {
+            let mean_amplitude = amplitude_sum / revolutions.len() as f64;
+            mean.amplitude / mean_amplitude
+        }))
+    }
+
     /// Средняя скорость берётся из оценки по этому же списку полных оборотов.
     /// Границы допуска включены.
     pub fn rpm_out_of_band_counts(revolutions: &[Self], mean: Rpm) -> RunRpmOutOfBandCounts {
