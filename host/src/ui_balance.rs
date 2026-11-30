@@ -62,6 +62,7 @@ use self::controls::{
     DraftControl,
     History,
     InstalledFields,
+    MassStep,
     MountingPositions,
     PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
@@ -356,11 +357,22 @@ impl From<&Load> for LoadFields {
     }
 }
 
-#[derive(Default)]
 struct ResidualPreview {
     open:      bool,
-    load:      LoadFields,
+    load:      Option<LoadFields>,
     positions: MountingPositions,
+    mass_step: MassStep,
+}
+
+impl Default for ResidualPreview {
+    fn default() -> Self {
+        Self {
+            open:      false,
+            load:      Some(LoadFields::default()),
+            positions: MountingPositions::default(),
+            mass_step: MassStep::default(),
+        }
+    }
 }
 
 struct Report {
@@ -1146,9 +1158,8 @@ impl Report {
         ui.label(balance.uncertainty.to_string());
         ui.small("Снимите пробный груз и установите корректирующий перед контрольным пуском.");
         let transferred = if preview.open
-            && let Some((load, prediction)) = self.show_residual_preview(ui, preview)
+            && let Some((installed, prediction)) = self.show_residual_preview(ui, preview)
         {
-            let installed = [vec![load]];
             fields.fill(&installed);
             if let Some(draft) = &mut self.control {
                 draft.installed = Some(installed);
@@ -1181,7 +1192,7 @@ impl Report {
         &self,
         ui: &mut egui::Ui,
         preview: &mut ResidualPreview,
-    ) -> Option<(Load, OnePlaneResidualPrediction)> {
+    ) -> Option<(Installed<1>, OnePlaneResidualPrediction)> {
         let OnePlaneCalibration {
             initial,
             with_trial,
@@ -1191,12 +1202,16 @@ impl Report {
         preview
             .positions
             .show(ui, "Привязать подстановку к позициям установки");
-        let load = &mut preview.load;
+        preview.mass_step.show(ui, "Привязать подстановку к шагу массы");
         if let Some(recommended) = recommended_load(balance.correction) {
-            match preview.positions.place(recommended) {
+            match preview
+                .positions
+                .place(recommended)
+                .and_then(|load| preview.mass_step.snap(load))
+            {
                 Ok(recommended) => {
                     if ui.button(PREFILL_PREVIEW_LABEL).clicked() {
-                        *load = LoadFields::from(&recommended);
+                        preview.load = recommended.as_ref().map(LoadFields::from);
                     }
                 }
                 Err(error) => {
@@ -1205,13 +1220,26 @@ impl Report {
                 }
             }
         }
-        trial_fields(ui, "Доступный груз", &mut load.mass, &mut load.angle);
-        ui.small("При оборотах начального пуска и радиусе установки пробного груза.");
-        if load.mass.trim().is_empty() || load.angle.trim().is_empty() {
-            return None;
+        if let Some(fields) = &mut preview.load {
+            trial_fields(ui, "Доступный груз", &mut fields.mass, &mut fields.angle);
+        } else if ui
+            .horizontal_wrapped(|ui| {
+                ui.label("Без груза (0 г)");
+                ui.small_button("Указать груз").clicked()
+            })
+            .inner
+        {
+            preview.load = Some(LoadFields::default());
         }
-        let predicted = Load::parse(&load.mass, &load.angle).and_then(|load| {
-            let prediction = balance.predict_control(initial, with_trial, *trial, &[load.weight()?])?;
+        ui.small("При оборотах начального пуска и радиусе установки пробного груза.");
+        let load = match &preview.load {
+            Some(fields) if fields.mass.trim().is_empty() || fields.angle.trim().is_empty() => return None,
+            Some(fields) => Load::parse(&fields.mass, &fields.angle).map(Some),
+            None => Ok(None),
+        };
+        let predicted = load.and_then(|load| {
+            let weight = load.map(Load::weight).transpose()?;
+            let prediction = balance.predict_control(initial, with_trial, *trial, weight.as_slice())?;
             Ok((load, prediction))
         });
         match predicted {
@@ -1225,9 +1253,9 @@ impl Report {
                 ui.label(one_plane_prediction_spread_line(prediction));
                 show_predicted_relative_reduction(ui, None, initial, prediction.residual);
                 ui.button(TRANSFER_PREVIEW_LABEL)
-                    .on_hover_text("Заменить грузы черновика грузом из прогноза")
+                    .on_hover_text("Заменить грузы черновика по прогнозу")
                     .clicked()
-                    .then_some((load, prediction))
+                    .then(|| ([load.into_iter().collect()], prediction))
             }
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
@@ -5312,20 +5340,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn correction_preview_mounting_angles_one_plane() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ui = one_plane_preview_panel(dir.path(), 24.0);
+    fn one_plane_panel_with_preview_draft(dir: &Path, control_load: Mass) -> Harness {
+        let mut ui = one_plane_preview_panel(dir, 24.0);
         ui.screen_height = 1200.0;
-        let masses = [
-            PREVIEW_UNBALANCE,
-            Mass {
-                grams:     4.0,
-                angle_deg: 349.5,
-            },
-        ];
-        let path = dir.path().join("012.parquet");
-        write_parquet(&path, &PREVIEW_RIG.recording(&masses, 8, "012.parquet"));
+        let masses = [PREVIEW_UNBALANCE, control_load];
+        let path = dir.join("012.parquet");
+        let control = phase_aligned_recording(8, "012.parquet", 5, |psi| {
+            [PREVIEW_RIG.displacement(&masses, psi), 0.0]
+        });
+        write_parquet(&path, &control);
         ui.app
             .shared
             .lock()
@@ -5345,6 +5368,17 @@ mod tests {
             .installed
             .fill(&[vec![Load::parse("3.5", "25").unwrap()]]);
         ui.click("Рассчитать", 0);
+        ui
+    }
+
+    #[test]
+    fn correction_preview_mounting_angles_one_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = Mass {
+            grams:     4.0,
+            angle_deg: 349.5,
+        };
+        let mut ui = one_plane_panel_with_preview_draft(dir.path(), load);
         let before = ui.copy_balance_result();
 
         ui.click("Прогноз остатка 1×", 0);
@@ -5362,7 +5396,7 @@ mod tests {
             [("Первый угол", "290", 20.0_f64), ("290", "-10,5", 349.5)].map(|(field, input, angle)| {
                 ui.fill(field, input);
                 let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
-                let load = &ui.app.balance.preview.load;
+                let load = ui.app.balance.preview.load.as_ref().unwrap();
                 let load = Load::parse(&load.mass, &load.angle).unwrap();
                 assert_eq!(load.angle_deg, AngleDeg::new(angle));
                 let report = ui.app.balance.report.as_ref().unwrap();
@@ -5393,6 +5427,74 @@ mod tests {
         assert!((prediction.vector.amplitude - amplitude).abs() < 0.1);
         assert!((prediction.spread - radius).abs() < 0.1);
         assert!((draft.result.run.vector.amplitude - amplitude).abs() < 0.1);
+    }
+
+    #[test]
+    fn correction_preview_mass_step_one_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapped = Mass {
+            grams:     4.5,
+            angle_deg: 349.5,
+        };
+        let mut ui = one_plane_panel_with_preview_draft(dir.path(), snapped);
+        let before = ui.copy_balance_result();
+        ui.click("Прогноз остатка 1×", 0);
+        ui.click("Привязать подстановку к позициям установки", 0);
+        ui.fill("Число", "4");
+        ui.fill("Первый угол", "-10,5");
+        ui.click("Привязать подстановку к шагу массы", 0);
+        ui.fill("Шаг массы", "1,5");
+
+        let check_preview = |output: &egui::FullOutput, grams| {
+            let masses = [PREVIEW_UNBALANCE, Mass { grams, ..snapped }];
+            let x = PREVIEW_RIG.displacement(&masses, 0.0);
+            let y = PREVIEW_RIG.displacement(&masses, TAU / 4.0);
+            let amplitude = x.hypot(y);
+            assert_shown_amplitudes(output, "Прогноз 1× · ", &[amplitude]);
+            if grams > 0.0 {
+                assert_preview_fields(output, &[(grams, snapped.angle_deg)]);
+            }
+            (x, y)
+        };
+
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        let (x, y) = check_preview(&output, snapped.grams);
+        ui.fill("1,5", "0");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert!(text_shapes(&output).any(|s| s.galley.text() == "Введите конечный шаг массы больше нуля"));
+        check_preview(&output, snapped.grams);
+        assert_eq!(ui.copy_balance_result(), before);
+        ui.scroll("Прогноз остатка 1×", -120.0);
+        ui.click(TRANSFER_PREVIEW_LABEL, 0);
+        let draft = ui.app.balance.report.as_ref().unwrap().control.as_ref().unwrap();
+        let installed = ui.app.balance.installed.parse().unwrap();
+        for loads in [&installed, draft.installed.as_ref().unwrap()] {
+            let [load] = loads[0].as_slice() else {
+                panic!("ожидался один груз")
+            };
+            assert_eq!(load.mass_g, MassGrams::new(snapped.grams));
+            assert_eq!(load.angle_deg, AngleDeg::new(snapped.angle_deg));
+        }
+        for vector in [
+            draft.result.expected.unwrap().residual.vector,
+            draft.result.run.vector,
+        ] {
+            assert!((vector.amplitude - x.hypot(y)).abs() < 0.1);
+            assert!((vector.phase_deg() - y.atan2(x).to_degrees()).abs() < 0.1);
+        }
+
+        ui.click("Привязать подстановку к шагу массы", 0);
+        check_preview(&ui.click(PREFILL_PREVIEW_LABEL, 0), 4.0);
+        ui.click("Привязать подстановку к шагу массы", 0);
+        ui.fill("0", "10");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert!(text_shapes(&output).any(|s| s.galley.text() == "Без груза (0 г)"));
+        check_preview(&output, 0.0);
+        ui.click(TRANSFER_PREVIEW_LABEL, 0);
+        assert!(ui.app.balance.installed.parse().unwrap()[0].is_empty());
+        let draft = ui.app.balance.report.as_ref().unwrap().control.as_ref().unwrap();
+        assert!(draft.installed.as_ref().unwrap()[0].is_empty());
+        assert!((draft.result.expected.unwrap().residual.vector.amplitude - 600.0).abs() < 0.1);
     }
 
     #[test]
@@ -8598,12 +8700,26 @@ mod tests {
         }
     }
 
+    fn two_plane_panel_with_preview_draft(dir: &Path, rig: &TwoPlaneRig, installed: [Mass; 2]) -> Harness {
+        let mut ui = two_plane_panel(dir, rig, false, TWO_PLANE_SCATTER);
+        ui.screen_height = 1600.0;
+        let control = rig.run(installed.map(Some), false, 36, TWO_PLANE_SCATTER[3]);
+        let control = &control[0];
+        let path = dir.join(&control.filename);
+        write_parquet(&path, control);
+        ui.app.shared.lock().unwrap().recordings[3] = load_recording(&path, None);
+        ui.view_run(3, control.selection.clone());
+        ui.click("Назначить", 3);
+        ui.click("Рассчитать", 0);
+        assert!(ui.app.balance.two_planes.status.is_none());
+        ui.scroll_down("Рассчитать");
+        ui
+    }
+
     #[test]
     fn correction_preview_mounting_angles_two_planes() {
         let dir = tempfile::tempdir().unwrap();
         let rig = TwoPlaneRig::new();
-        let mut ui = two_plane_panel(dir.path(), &rig, false, TWO_PLANE_SCATTER);
-        ui.screen_height = 1600.0;
         let installed = [
             Mass {
                 grams:     4.0,
@@ -8614,16 +8730,7 @@ mod tests {
                 angle_deg: 160.0,
             },
         ];
-        let control = rig.run(installed.map(Some), false, 36, TWO_PLANE_SCATTER[3]);
-        let control = &control[0];
-        let path = dir.path().join(&control.filename);
-        write_parquet(&path, control);
-        ui.app.shared.lock().unwrap().recordings[3] = load_recording(&path, None);
-        ui.view_run(3, control.selection.clone());
-        ui.click("Назначить", 3);
-        ui.click("Рассчитать", 0);
-        assert!(ui.app.balance.two_planes.status.is_none());
-        ui.scroll_down("Рассчитать");
+        let mut ui = two_plane_panel_with_preview_draft(dir.path(), &rig, installed);
         let before = ui.copy_balance_result();
 
         let check_preview = |output: &egui::FullOutput, loads: [Mass; 2], vectors: [(f64, f64); 2]| {
@@ -8684,6 +8791,91 @@ mod tests {
             let line = format!("Установлено в плоскости {plane} · {mass} г @ {angle}°");
             assert!(after.lines().any(|actual| actual == line), "{after}");
         }
+        let expected: Vec<_> = after
+            .lines()
+            .filter_map(|line| line.strip_prefix("Ожидаемый 1× · "))
+            .collect();
+        assert_eq!(expected, preview);
+    }
+
+    #[test]
+    fn correction_preview_mass_step_two_planes() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = TwoPlaneRig::new();
+        let snapped = [
+            Mass {
+                grams:     4.5,
+                angle_deg: 350.0,
+            },
+            Mass {
+                grams:     2.0,
+                angle_deg: 160.0,
+            },
+        ];
+        let mut ui = two_plane_panel_with_preview_draft(dir.path(), &rig, snapped);
+        let before = ui.copy_balance_result();
+        ui.click("Прогноз остатка 1×", 0);
+        ui.scroll("Прогноз остатка 1×", -300.0);
+        ui.click("Привязать подстановку к позициям · плоскость 1", 0);
+        ui.fill("Число", "4");
+        ui.fill("Первый угол", "-10");
+        ui.click("Привязать подстановку к позициям · плоскость 2", 0);
+        ui.fill("Число", "6");
+        ui.fill("Первый угол", "40");
+        ui.click("Привязать подстановку к шагу массы · плоскость 1", 0);
+        ui.fill("Шаг массы", "1,5");
+
+        let check_preview = |output: &egui::FullOutput, loads: [Mass; 2]| {
+            assert_preview_fields(output, &loads.map(|load| (load.grams, load.angle_deg)));
+            // Синтезируем сигнал с обоими грузами и измеряем его независимо от матрицы прогноза.
+            let recordings = rig.run(loads.map(Some), false, 36, [0.0; 2]);
+            let recording = &recordings[0];
+            let measured = measure_run_pair(recording, recording.selection.as_ref().unwrap()).unwrap();
+            let iq = TWO_PLANE_SCATTER.map(|row| row.map(|a| a * (2.0_f64 / 11.0).sqrt()));
+            let spreads = two_plane_spreads(loads, [iq[0], iq[1], iq[2], [0.0; 2]]);
+            for (i, (measured, spread)) in measured.into_iter().zip(spreads).enumerate() {
+                let support = i + 1;
+                let prefix = format!("Прогноз 1× · опора {support} · ");
+                let vector = measured.vector;
+                assert_shown_amplitudes(output, &prefix, &[vector.amplitude]);
+                let row = text_shapes(output)
+                    .find_map(|s| s.galley.text().strip_prefix(&prefix))
+                    .unwrap();
+                assert_prediction_phase(row, vector.phase_deg(), vector.amplitude, spread);
+            }
+        };
+
+        let mixed = [
+            snapped[0],
+            Mass {
+                grams: 2.5,
+                ..snapped[1]
+            },
+        ];
+        check_preview(&ui.click(PREFILL_PREVIEW_LABEL, 0), mixed);
+        ui.click("Привязать подстановку к шагу массы · плоскость 2", 0);
+        ui.fill("Шаг массы", "0");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert!(text_shapes(&output).any(|s| {
+            s.galley.text() == "Плоскость 2 · Введите конечный шаг массы больше нуля"
+        }));
+        check_preview(&output, mixed);
+        ui.fill("0", "2");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        check_preview(&output, snapped);
+        let preview = previewed_residuals(&output);
+        assert_eq!(ui.copy_balance_result(), before);
+
+        ui.click(TRANSFER_PREVIEW_LABEL, 0);
+        let after = ui.copy_balance_result();
+        assert!(
+            after.contains("Установлено в плоскости 1 · 4.50 г @ 350.0°"),
+            "{after}"
+        );
+        assert!(
+            after.contains("Установлено в плоскости 2 · 2.00 г @ 160.0°"),
+            "{after}"
+        );
         let expected: Vec<_> = after
             .lines()
             .filter_map(|line| line.strip_prefix("Ожидаемый 1× · "))

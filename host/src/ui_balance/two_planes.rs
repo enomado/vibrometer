@@ -36,6 +36,7 @@ use super::controls::{
     DraftControl,
     History,
     InstalledFields,
+    MassStep,
     MountingPositions,
     PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
@@ -191,6 +192,7 @@ struct ResidualPreview {
     open:      bool,
     loads:     InstalledFields<2>,
     positions: [MountingPositions; 2],
+    mass_step: [MassStep; 2],
 }
 
 #[derive(Default)]
@@ -729,9 +731,10 @@ impl Report {
     ) -> Option<(Installed<2>, [TwoPlaneResidualPrediction; 2])> {
         let mut installed: Installed<2> = Default::default();
         let mut can_prefill = true;
-        for (i, ((positions, correction), loads)) in preview
+        for (i, (((positions, mass_step), correction), loads)) in preview
             .positions
             .iter_mut()
+            .zip(&mut preview.mass_step)
             .zip(self.calibration.balance.correction)
             .zip(&mut installed)
             .enumerate()
@@ -742,9 +745,13 @@ impl Report {
                     ui,
                     &format!("Привязать подстановку к позициям · плоскость {plane}"),
                 );
+                mass_step.show(
+                    ui,
+                    &format!("Привязать подстановку к шагу массы · плоскость {plane}"),
+                );
                 if let Some(load) = recommended_load(correction) {
-                    match positions.place(load) {
-                        Ok(load) => loads.push(load),
+                    match positions.place(load).and_then(|load| mass_step.snap(load)) {
+                        Ok(load) => loads.extend(load),
                         Err(error) => {
                             can_prefill = false;
                             ui.colored_label(

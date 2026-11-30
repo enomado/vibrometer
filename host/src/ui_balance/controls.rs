@@ -33,7 +33,10 @@ use vibro_receiver::balancing::uncertainty::{
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
-use vibro_types::AngleDeg;
+use vibro_types::{
+    AngleDeg,
+    MassGrams,
+};
 
 use super::{
     LoadFields,
@@ -330,6 +333,46 @@ impl MountingPositions {
         let position = (from_first / step).round() % count;
         load.angle_deg = AngleDeg::new((first + position * step).rem_euclid(360.0));
         Ok(load)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MassStep {
+    enabled: bool,
+    grams:   String,
+}
+
+impl MassStep {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, label: &str) {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.enabled, label);
+            if self.enabled {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.grams)
+                        .desired_width(65.0)
+                        .hint_text("Шаг массы"),
+                );
+                ui.label("г");
+            }
+        });
+    }
+
+    pub(super) fn snap(&self, mut load: Load) -> anyhow::Result<Option<Load>> {
+        if !self.enabled {
+            return Ok(Some(load));
+        }
+        let message = "Введите конечный шаг массы больше нуля";
+        let step: f64 = self.grams.trim().replace(',', ".").parse().context(message)?;
+        anyhow::ensure!(step.is_finite() && step > 0.0, "{message}");
+
+        let mass = load.mass_g.as_f64();
+        // Сравниваем расстояния до соседних кратных без деления на малый шаг.
+        let below = mass % step;
+        let above = step - below;
+        let snapped = if below < above { mass - below } else { mass + above };
+        anyhow::ensure!(snapped.is_finite(), "Кратная масса груза должна быть конечной");
+        load.mass_g = MassGrams::new(snapped);
+        Ok((snapped > 0.0).then_some(load))
     }
 }
 
