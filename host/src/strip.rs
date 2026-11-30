@@ -1184,6 +1184,7 @@ mod tests {
         let mut shared = Shared::new();
         shared.recordings.push(Recording {
             samples,
+            ticks_reconstructed: false,
             sample_rate: SampleRateHz(2_000),
             pga: 1,
             capture: None,

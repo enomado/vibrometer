@@ -68,6 +68,7 @@ pub(super) fn recording(pga: u8, name: &str, offset: usize, signal: impl Fn(f64)
         .collect();
     Recording {
         samples,
+        ticks_reconstructed: false,
         sample_rate: SampleRateHz(2000),
         pga,
         capture: None,

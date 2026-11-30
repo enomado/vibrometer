@@ -512,12 +512,14 @@ pub struct VerifiedCaptureRange {
 
 impl VerifiedCaptureRange {
     pub fn actual_sample_rate(&self) -> Option<Hertz> {
-        let elapsed_ticks = self.ticks.end() - self.ticks.start();
-        // Тики сэмплов строго возрастают, поэтому при нулевой длительности
-        // в участке один отсчёт и нет ни одного измеренного интервала.
-        (elapsed_ticks != 0)
-            .then(|| Hertz::new((self.sample_count - 1) as f64 * SYSTIMER_HZ / elapsed_ticks as f64))
+        sample_rate_from_ticks(*self.ticks.start(), *self.ticks.end(), self.sample_count)
     }
+}
+
+/// Частота по числу интервалов между строго возрастающими тиками сэмплов.
+pub(super) fn sample_rate_from_ticks(first: u64, last: u64, sample_count: usize) -> Option<Hertz> {
+    let elapsed_ticks = last - first;
+    (elapsed_ticks != 0).then(|| Hertz::new((sample_count - 1) as f64 * SYSTIMER_HZ / elapsed_ticks as f64))
 }
 
 /// Тики первого и последнего сэмплов каждого участка поиска стационарных окон.

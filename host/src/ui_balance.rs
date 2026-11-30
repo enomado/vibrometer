@@ -252,6 +252,7 @@ impl RunSlot {
                 ui.horizontal_wrapped(|ui| {
                     show_run(ui, "Готов", run);
                     ui.small(run.capture_report());
+                    ui.small(run.evaluated_window_report());
                     ui.small(run.partial_edges.to_string());
                 });
                 let RunChannels::Single(channel) = channels else {
@@ -270,6 +271,7 @@ impl RunSlot {
                 ui.horizontal_wrapped(|ui| {
                     show_run(ui, second_label, second);
                     ui.small(second.capture_report());
+                    ui.small(second.evaluated_window_report());
                     ui.small(second.partial_edges.to_string());
                 });
                 show_saturation_warning(ui, "Опора 2", assigned, Channel::Ch1, second);
@@ -1256,6 +1258,7 @@ mod tests {
         legacy_recording,
         recording_with_gain_change,
         recording_with_gain_change_and_lost_mark,
+        recording_with_run_sample_rate,
         recording_with_saturated_plateau,
         window_between,
     };
@@ -2298,12 +2301,13 @@ mod tests {
     }
 
     #[test]
-    fn balance_run_capture_settings_in_open_session_and_trial_chart_link() {
+    fn balance_run_actual_sample_rate_in_open_session_and_trial_chart_link() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        let mut trial = recording_with_gain_change();
+        let (mut trial, late) = recording_with_run_sample_rate();
         let mut initial = legacy_recording(&trial);
         initial.filename = "010.parquet".into();
+        initial.ticks_reconstructed = true;
         for sample in &mut initial.samples {
             sample.ch1.0 /= 2;
         }
@@ -2311,7 +2315,7 @@ mod tests {
         // Выделение записи относится к первому периоду, а назначение — ко второму.
         let original = window_between(BASE + REV, BOUNDARY - 8000);
         trial.selection = Some(original.clone());
-        let run = RunRef::capture(&trial, Some(&window_between(BOUNDARY + REV, END))).unwrap();
+        let run = RunRef::capture(&trial, Some(&late)).unwrap();
         let initial_run = RunRef::capture(&initial, None).unwrap();
         let weight = Load::parse("3", "60").unwrap();
         let channel = Channel::Ch1;
@@ -2360,8 +2364,8 @@ mod tests {
             .filter(|text| text.contains("номинальная частота АЦП"))
             .collect();
         for summary in [
-            "PGA 2 · номинальная частота АЦП 2000 Гц (параметры записи без журнала захвата)",
-            "PGA 8 · номинальная частота АЦП 1000 Гц (настройки периода захвата)",
+            "PGA 2 · номинальная частота АЦП 2000 Гц (параметры записи без журнала захвата) · шкала времени восстановлена по номиналу",
+            "PGA 8 · номинальная частота АЦП 1000 Гц (настройки периода захвата) · фактическая частота сэмплов 998.764 Гц",
         ] {
             assert_eq!(settings.iter().filter(|text| text.ends_with(summary)).count(), 1, "{settings:?}");
         }
@@ -3473,7 +3477,7 @@ mod tests {
     }
 
     #[test]
-    fn run_partial_window_edges_follow_balance_assignment() {
+    fn run_window_evaluated_fraction_follows_balance_assignment() {
         let dir = tempfile::tempdir().unwrap();
         let rec = steady_rig::recording_with_partial_window_edges();
         let path = dir.path().join(&rec.filename);
@@ -3483,22 +3487,25 @@ mod tests {
         let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
         let [(partial, partial_label), _, (exact, exact_label)] = steady_rig::PARTIAL_WINDOW_CASES;
         ui.app.sections.chart = false;
-        let check = |output: &egui::FullOutput, expected| {
+        let check = |output: &egui::FullOutput, edges, evaluated| {
             let rows: Vec<_> = text_shapes(output)
                 .map(|shape| shape.galley.text())
-                .filter(|text| text.starts_with("Вне оценки 1×"))
+                .filter(|text| text.starts_with("Вне оценки 1×") || text.starts_with("В оценке 1×"))
                 .collect();
-            assert_eq!(rows, [expected]);
+            assert_eq!(rows, [evaluated, edges]);
         };
+        // В обоих случаях полные обороты занимают участок 0,040–0,200 с.
+        let partial_duration = "В оценке 1× · 0.160000 с · 85.11 % окна";
+        let exact_duration = "В оценке 1× · 0.160000 с · 100.00 % окна";
         ui.click("Балансировка", 0);
         ui.click("Две плоскости", 0);
         ui.view_run(0, Some(partial));
         ui.click("Назначить", 0);
-        check(&ui.frame(Vec::new()), partial_label);
+        check(&ui.frame(Vec::new()), partial_label, partial_duration);
         ui.view_run(0, Some(exact));
-        check(&ui.frame(Vec::new()), partial_label);
+        check(&ui.frame(Vec::new()), partial_label, partial_duration);
         ui.click("Назначить", 0);
-        check(&ui.frame(Vec::new()), exact_label);
+        check(&ui.frame(Vec::new()), exact_label, exact_duration);
     }
 
     #[test]

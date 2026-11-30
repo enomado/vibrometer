@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use arrow::array::{
+    ArrayRef,
     Int32Array,
     RecordBatchReader as _,
     UInt8Array,
@@ -117,46 +118,53 @@ pub struct RecordingCapture {
 /// Запись одного оборота (между двумя keyphasor-фронтами) или непрерывный буфер.
 #[derive(Clone)]
 pub struct Recording {
-    pub samples:     Vec<Sample>,
+    pub samples:             Vec<Sample>,
+    /// В Parquet не было колонки `tick`, шкала восстановлена по частоте из метаданных.
+    pub ticks_reconstructed: bool,
     /// Частота первого сэмпла. Смены настроек перечислены в capture.periods.
-    pub sample_rate: SampleRateHz,
+    pub sample_rate:         SampleRateHz,
     /// PGA первого сэмпла (для старых файлов — общее значение из метаданных).
-    pub pga:         u8,
+    pub pga:                 u8,
     /// Старые Parquet не содержат сведений о периодах и журнале захвата.
-    pub capture:     Option<RecordingCapture>,
+    pub capture:             Option<RecordingCapture>,
     /// Keyphasor-тики, попавшие в эту запись.
-    pub kp_ticks:    Vec<u64>,
+    pub kp_ticks:            Vec<u64>,
     /// Имя файла (без пути), например "019.parquet".
-    pub filename:    String,
+    pub filename:            String,
     /// Пользовательское выделение диапазона (секунды).
-    pub selection:   Option<Selection>,
+    pub selection:           Option<Selection>,
 }
 
 /// Записать сэмплы и метаданные в Parquet по указанному пути.
 pub fn write_parquet(path: &Path, rec: &Recording) {
-    let schema = Arc::new(Schema::new(vec![
+    let mut fields = vec![
         Field::new("ch0", DataType::Int32, false),
         Field::new("ch1", DataType::Int32, false),
         Field::new("flags", DataType::UInt8, false),
-        Field::new("tick", DataType::UInt64, false),
-    ]));
+    ];
 
     let ch0: Int32Array = rec.samples.iter().map(|s| s.ch0.as_i32()).collect();
     let ch1: Int32Array = rec.samples.iter().map(|s| s.ch1.as_i32()).collect();
     let flags: UInt8Array = rec.samples.iter().map(|s| s.flags).collect();
-    let ticks: UInt64Array = rec.samples.iter().map(|s| s.tick).collect();
-
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(ch0), Arc::new(ch1), Arc::new(flags), Arc::new(ticks)],
-    )
-    .unwrap();
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(ch0), Arc::new(ch1), Arc::new(flags)];
 
     let mut meta = vec![
         KeyValue::new("sample_rate".into(), rec.sample_rate.0.to_string()),
         KeyValue::new("pga".into(), rec.pga.to_string()),
         KeyValue::new("kp_ticks".into(), serde_json::to_string(&rec.kp_ticks).unwrap()),
     ];
+    // Обновление выделения в старом Parquet сохраняет источник шкалы времени.
+    if rec.ticks_reconstructed {
+        if let Some(first) = rec.samples.first() {
+            meta.push(KeyValue::new("start_tick".into(), first.tick.to_string()));
+        }
+    } else {
+        fields.push(Field::new("tick", DataType::UInt64, false));
+        let ticks: UInt64Array = rec.samples.iter().map(|s| s.tick).collect();
+        columns.push(Arc::new(ticks));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
     if let Some(ref sel) = rec.selection {
         meta.push(KeyValue::new(
             "selection".into(),
@@ -267,6 +275,7 @@ fn read_recording(path: &Path, default_rate: Option<SampleRateHz>) -> anyhow::Re
         .into_owned();
     Ok(Recording {
         samples,
+        ticks_reconstructed: tick_column.is_none(),
         sample_rate,
         pga,
         capture,

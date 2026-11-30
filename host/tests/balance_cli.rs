@@ -11,6 +11,7 @@ use capture_rig::{
     REV,
     legacy_recording,
     recording_with_gain_change,
+    recording_with_run_sample_rate,
     recording_with_saturated_plateau,
     window_between,
 };
@@ -166,18 +167,18 @@ fn replay_operator_report_one_plane() {
 }
 
 #[test]
-fn balance_run_capture_settings_in_operator_report() {
+fn balance_run_actual_sample_rate_in_operator_report() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let mut trial = recording_with_gain_change();
+    let (mut trial, late) = recording_with_run_sample_rate();
     trial.filename = "011.parquet".into();
     trial.selection = Some(window_between(BASE + REV, BOUNDARY - 8000));
     let mut initial = legacy_recording(&trial);
     initial.filename = "010.parquet".into();
+    initial.ticks_reconstructed = true;
     for sample in &mut initial.samples {
         sample.ch0.0 /= 2;
     }
-    let late = window_between(BOUNDARY, trial.samples.last().unwrap().tick);
     let setup = OnePlaneSetup {
         initial:    RunRef::capture(&initial, initial.selection.as_ref()).unwrap(),
         with_trial: RunRef::capture(&trial, Some(&late)).unwrap(),
@@ -223,12 +224,13 @@ fn balance_run_capture_settings_in_operator_report() {
         (
             "Начальный пуск",
             &session.setup.initial,
-            "PGA 2 · номинальная частота АЦП 2000 Гц (параметры записи без журнала захвата)",
+            "PGA 2 · номинальная частота АЦП 2000 Гц (параметры записи без журнала захвата) · шкала времени восстановлена по номиналу",
         ),
         (
             "Пробный пуск",
             &session.setup.with_trial,
-            "PGA 8 · номинальная частота АЦП 1000 Гц (настройки периода захвата)",
+            // 202 интервала за 3 236 000 тиков при 16 МГц.
+            "PGA 8 · номинальная частота АЦП 1000 Гц (настройки периода захвата) · фактическая частота сэмплов 998.764 Гц",
         ),
     ] {
         let source = format!("{role} · {}", run.source_label(session.setup.channel));

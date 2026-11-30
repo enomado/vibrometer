@@ -431,6 +431,7 @@ fn recording_with_plateaus(plateaus: &[(RangeInclusive<u64>, u64, f64, f64)]) ->
         .collect();
     Recording {
         samples,
+        ticks_reconstructed: false,
         kp_ticks,
         pga: 1,
         sample_rate,

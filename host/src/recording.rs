@@ -502,6 +502,7 @@ fn flush_recordings(shared: &mut Shared, force: bool) {
             .expect("для принятых сэмплов сохранены настройки пакета");
         let rec = Recording {
             samples: pending.samples,
+            ticks_reconstructed: false,
             sample_rate: first.sample_rate,
             pga: first.pga,
             capture: Some(capture),
@@ -599,6 +600,7 @@ mod tests {
             // Двоичные дроби позволяют сравнить восстановленные границы без округления JSON.
             let selection_bound = |revs: f64| ((marker_offset + revs * period) * 1024.0).round() / 1024.0;
             let rec = Recording {
+                ticks_reconstructed: false,
                 samples: (0..=offset + revs * samples_per_rev + 1)
                     .map(|i| {
                         let theta = TAU * (i as f64 - offset as f64 - 0.5) / samples_per_rev as f64;

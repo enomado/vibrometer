@@ -15,6 +15,7 @@ use vibro_protocol::Sample;
 use vibro_types::{
     AdcCount,
     AngleRad,
+    Hertz,
     Rpm,
     SampleCount,
 };
@@ -50,6 +51,7 @@ use self::capture::{
     CaptureSegment,
     CaptureSettings,
     CaptureWindow,
+    sample_rate_from_ticks,
     validate_capture,
     verified_segments,
 };
@@ -223,6 +225,7 @@ pub struct RunMeasurement {
     pub capture_integrity: CaptureIntegrity,
     pub capture_settings:  CaptureSettings,
     pub capture_window:    CaptureWindow,
+    pub(crate) window_sample_rate: WindowSampleRate,
     pub partial_edges:     PartialWindowEdges,
     /// Число предельных кодов выбранного канала во всём окне захвата, включая его края.
     pub saturated_samples: SampleCount,
@@ -250,6 +253,39 @@ pub struct RunMeasurement {
 pub struct PartialWindowEdges {
     leading_ticks:  f64,
     trailing_ticks: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WindowSampleRate {
+    Measured(Hertz),
+    Reconstructed,
+    Unknown,
+}
+
+impl WindowSampleRate {
+    fn measure(samples: &[Sample], window: CaptureWindow, integrity: CaptureIntegrity) -> Option<Hertz> {
+        if integrity == CaptureIntegrity::Verified {
+            return sample_rate_from_ticks(samples.first()?.tick, samples.last()?.tick, samples.len());
+        }
+        // Без журнала прежний расчёт 1× может принять окно с неупорядоченными тиками.
+        // Частота определена только для возрастающей последовательности отсчётов.
+        let mut within = samples
+            .iter()
+            .filter(|sample| (window.from..=window.to).contains(&(sample.tick as f64)));
+        let first = within.next()?.tick;
+        let (last, count) = within.try_fold((first, 1), |(prev, count), sample| {
+            (sample.tick > prev).then_some((sample.tick, count + 1))
+        })?;
+        sample_rate_from_ticks(first, last, count)
+    }
+
+    fn report(self) -> String {
+        match self {
+            Self::Measured(rate) => format!("фактическая частота сэмплов {rate} Гц"),
+            Self::Reconstructed => "шкала времени восстановлена по номиналу".into(),
+            Self::Unknown => "фактическая частота сэмплов неизвестна".into(),
+        }
+    }
 }
 
 impl PartialWindowEdges {
@@ -379,6 +415,18 @@ impl std::fmt::Display for RunRevolution {
 }
 
 impl RunMeasurement {
+    pub fn evaluated_window_report(&self) -> String {
+        let window_ticks = self.capture_window.to - self.capture_window.from;
+        // Полные обороты смежны, поэтому из длительности окна вычитаются только края.
+        let evaluated_ticks =
+            window_ticks - self.partial_edges.leading_ticks - self.partial_edges.trailing_ticks;
+        format!(
+            "В оценке 1× · {:.6} с · {:.2} % окна",
+            evaluated_ticks / SYSTIMER_HZ,
+            100.0 * evaluated_ticks / window_ticks,
+        )
+    }
+
     pub fn speed_report(&self) -> String {
         self.speed().to_string()
     }
@@ -413,11 +461,12 @@ impl RunMeasurement {
             CaptureIntegrity::Unknown => "параметры записи без журнала захвата",
         };
         format!(
-            "{} · {} · PGA {} · номинальная частота АЦП {} Гц ({source})",
+            "{} · {} · PGA {} · номинальная частота АЦП {} Гц ({source}) · {}",
             self.capture_integrity,
             self.capture_window,
             self.capture_settings.pga,
             self.capture_settings.sample_rate.as_u16(),
+            self.window_sample_rate.report(),
         )
     }
 
@@ -594,7 +643,7 @@ pub fn find_steady_windows_with_diagnostics(
         } else {
             for window in windows {
                 let (measurements, bounds) =
-                    window.measure_verified(&rec.samples, start, channels, segment.settings);
+                    window.measure_verified(rec, start, channels, segment.settings);
                 search.windows.push(SteadyWindow { bounds, measurements });
             }
         }
@@ -761,7 +810,7 @@ fn measure_recording_impl<const N: usize, D>(
     } else {
         capture_window
     };
-    let measurements = window.measure_channels(&rec.samples, channels, integrity, capture_window, settings);
+    let measurements = window.measure_channels(rec, channels, integrity, capture_window, settings);
     Ok((measurements, bounds, details(&measurements, window.points)))
 }
 
@@ -799,7 +848,7 @@ fn measure_longest_verified<const N: usize, D>(
                     *min_revs = window.speed.n + 1;
                 }
                 let (measurements, bounds) =
-                    window.measure_verified(&rec.samples, start, channels, segment.settings);
+                    window.measure_verified(rec, start, channels, segment.settings);
                 best = Some((
                     rank,
                     (measurements, bounds, details(&measurements, window.points)),
@@ -1113,7 +1162,7 @@ impl<'a> RunWindow<'a> {
 
     fn measure_verified<const N: usize>(
         &self,
-        samples: &[Sample],
+        rec: &Recording,
         start: u64,
         channels: [Channel; N],
         settings: CaptureSettings,
@@ -1121,7 +1170,7 @@ impl<'a> RunWindow<'a> {
         let bounds = self.bounds();
         let capture_window = selection_capture_window(start, &bounds);
         let measurements = self.measure_channels(
-            samples,
+            rec,
             channels,
             CaptureIntegrity::Verified,
             capture_window,
@@ -1132,12 +1181,13 @@ impl<'a> RunWindow<'a> {
 
     fn measure_channels<const N: usize>(
         &self,
-        samples: &[Sample],
+        rec: &Recording,
         channels: [Channel; N],
         capture_integrity: CaptureIntegrity,
         capture_window: CaptureWindow,
         capture_settings: CaptureSettings,
     ) -> [RunMeasurement; N] {
+        let samples = &rec.samples[..];
         // Проверка захвата гарантирует порядок тиков. В старых файлах
         // поиск по всему срезу сохраняет подсчёт и без этой гарантии.
         let samples = match capture_integrity {
@@ -1147,6 +1197,12 @@ impl<'a> RunWindow<'a> {
                 &samples[from..to]
             }
             CaptureIntegrity::Unknown => samples,
+        };
+        let window_sample_rate = if rec.ticks_reconstructed {
+            WindowSampleRate::Reconstructed
+        } else {
+            WindowSampleRate::measure(samples, capture_window, capture_integrity)
+                .map_or(WindowSampleRate::Unknown, WindowSampleRate::Measured)
         };
         let speed = self.speed_summary();
         channels.map(|channel| {
@@ -1174,6 +1230,7 @@ impl<'a> RunWindow<'a> {
                 capture_integrity,
                 capture_window,
                 capture_settings,
+                window_sample_rate,
                 SampleCount(saturated_samples),
                 adc_headroom.expect("оценка по полным оборотам содержит отсчёты в окне захвата"),
                 speed,
@@ -1187,6 +1244,7 @@ impl<'a> RunWindow<'a> {
         capture_integrity: CaptureIntegrity,
         capture_window: CaptureWindow,
         capture_settings: CaptureSettings,
+        window_sample_rate: WindowSampleRate,
         saturated_samples: SampleCount,
         adc_headroom: AdcHeadroom,
         speed: RunSpeed,
@@ -1224,6 +1282,7 @@ impl<'a> RunWindow<'a> {
             capture_integrity,
             capture_window,
             capture_settings,
+            window_sample_rate,
             partial_edges: PartialWindowEdges::between(capture_window, &self.bounds()),
             saturated_samples,
             adc_headroom,
@@ -1655,6 +1714,7 @@ mod tests {
             .collect();
         let rec = Recording {
             samples,
+            ticks_reconstructed: false,
             kp_ticks: (0..=13 * REV_TICKS).step_by(REV_TICKS as usize).collect(),
             pga: 1,
             sample_rate: SampleRateHz(2000),
@@ -1727,6 +1787,7 @@ mod tests {
         let limits = RunLimits::default();
         let rec = Recording {
             samples,
+            ticks_reconstructed: false,
             kp_ticks: ticks,
             pga,
             sample_rate: SampleRateHz(8000),

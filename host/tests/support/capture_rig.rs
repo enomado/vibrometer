@@ -63,6 +63,7 @@ pub(super) fn recording_with_gain_change() -> Recording {
         .collect();
     Recording {
         samples,
+        ticks_reconstructed: false,
         kp_ticks: (BASE..=END).step_by(REV as usize).collect(),
         pga: periods[0].pga,
         sample_rate: periods[0].sample_rate,
@@ -76,6 +77,19 @@ pub(super) fn recording_with_gain_change() -> Recording {
         filename: "gain-change.parquet".into(),
         selection: None,
     }
+}
+
+#[allow(dead_code)] // Общий численный сценарий для панели и balance.
+pub(super) fn recording_with_run_sample_rate() -> (Recording, Selection) {
+    let mut rec = recording_with_gain_change();
+    // Полные обороты занимают BOUNDARY + REV … BOUNDARY + 11 * REV.
+    // По одному отсчёту на каждом краю добавляют два интервала. Последний
+    // из них удлинён на 4000 тиков, следующий отсчёт остаётся за окном.
+    let last = BOUNDARY + 11 * REV + 16_000;
+    let index = rec.samples.binary_search_by_key(&last, |sample| sample.tick).unwrap();
+    rec.samples[index].tick += 4_000;
+    let late = window_between(BOUNDARY + REV - 17_000, last + 9_000);
+    (rec, late)
 }
 
 pub(super) fn recording_with_epoch_losses() -> Recording {

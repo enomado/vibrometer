@@ -294,6 +294,7 @@ impl ViewedRunEstimate {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {warning}"));
                 }
                 ui.label(run.capture_report());
+                ui.label(run.evaluated_window_report());
                 ui.label(run.partial_edges.to_string());
                 clicked.then_some(tick)
             }
@@ -1743,6 +1744,7 @@ mod tests {
             write_parquet(
                 &dir.path().join(&filename),
                 &Recording {
+                    ticks_reconstructed: false,
                     samples: (0..3)
                         .map(|i| Sample {
                             tick: start + i * step,

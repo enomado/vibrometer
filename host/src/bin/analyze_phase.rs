@@ -180,12 +180,13 @@ impl fmt::Display for AnalysisRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} · {} · полные обороты {:.3}–{:.3} с · {} · {} · {}",
+            "{} · {} · полные обороты {:.3}–{:.3} с · {} · {} · {} · {}",
             self.run,
             RunIqIntervals::from_measurement(&self.run),
             self.bounds.t_from,
             self.bounds.t_to,
             self.run.capture_report(),
+            self.run.evaluated_window_report(),
             self.run.partial_edges,
             self.run.adc_headroom
         )?;
@@ -497,11 +498,15 @@ mod tests {
     }
 
     #[test]
-    fn run_partial_window_edges_cli() {
+    fn run_window_evaluated_fraction_cli() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = steady_rig::recording_with_partial_window_edges();
         let path = dir.path().join(&rec.filename);
-        for (selection, expected) in steady_rig::PARTIAL_WINDOW_CASES {
+        // Во всех случаях 8 оборотов занимают 0,160 с внутри выбранного окна.
+        for ((selection, edges), percent) in steady_rig::PARTIAL_WINDOW_CASES
+            .into_iter()
+            .zip(["85.11", "100.00", "100.00"])
+        {
             rec.selection = Some(selection);
             write_parquet(&path, &rec);
             let cli = Cli::try_parse_from([
@@ -520,7 +525,11 @@ mod tests {
                 .find(|line| line.contains("полные обороты"))
                 .unwrap();
             assert!(row.contains("полные обороты 0.040–0.200 с"), "{row}");
-            assert!(row.contains(expected), "{row}");
+            assert!(row.contains(edges), "{row}");
+            assert!(
+                row.contains(&format!("В оценке 1× · 0.160000 с · {percent} % окна")),
+                "{row}"
+            );
         }
     }
 
@@ -1253,6 +1262,7 @@ mod tests {
             let limits = RunLimits::default();
             let measured = analyze(&path, limits, Channel::Ch0, Measure, None).unwrap().rows;
             let result = measured[0].run;
+            assert!(result.capture_report().ends_with("шкала времени восстановлена по номиналу"));
             let bounds = &measured[0].bounds;
             assert_eq!(result.revolutions, 15);
             assert!((result.rpm.as_f64() - 3000.0).abs() < 0.01, "rpm={}", result.rpm);
@@ -1270,6 +1280,12 @@ mod tests {
             assert_eq!(&windows[0].bounds, bounds);
             assert_eq!(windows[0].run.vector, result.vector);
             assert_eq!(windows[0].run.iq_std, result.iq_std);
+
+            let rec = load_recording(&path).unwrap();
+            write_parquet(&path, &rec);
+            let resaved = load_recording(&path).unwrap();
+            assert!(resaved.ticks_reconstructed);
+            assert_eq!(resaved.samples[0].tick, start_tick);
         }
     }
 }
