@@ -385,6 +385,14 @@ impl ViewedRunEstimate {
             {
                 focused = Some(step.bounds);
             }
+            if let Some(step) = RunRevolution::largest_amplitude_step(revolutions)
+                && ui
+                    .link(step.to_string())
+                    .on_hover_text("Показать пару оборотов на графике")
+                    .clicked()
+            {
+                focused = Some(step.bounds);
+            }
             if let Some(step) = RunRevolution::largest_phase_step(revolutions)
                 && ui
                     .link(step.to_string())

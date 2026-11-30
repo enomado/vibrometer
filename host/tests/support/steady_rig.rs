@@ -240,6 +240,20 @@ pub(super) fn recording_with_iq_mean_amplitude_ratio(ch1_scales: [i32; 2]) -> Re
     rec
 }
 
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_largest_amplitude_step() -> Recording {
+    // На 0,12 с CH0 растёт с 1200 до 3600 LSB, CH1 падает с 2400 до нуля.
+    // На неполных краях перепады больше. Все амплитуды указаны при PGA 1.
+    let mut rec = recording_with_iq_mean_amplitude_ratio([2, 0]);
+    rec.pga = 4;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    for sample in &mut rec.samples {
+        sample.ch0.0 *= i32::from(rec.pga);
+        sample.ch1.0 *= i32::from(rec.pga);
+    }
+    rec
+}
+
 #[allow(dead_code)] // Численный оракул для панели и analyze_phase.
 pub(super) fn assert_half_window_iq_row(row: &str, constant: bool) {
     let mut parts = row.split(" · ");

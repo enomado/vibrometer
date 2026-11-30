@@ -396,6 +396,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 if let Some(step) = RunRevolution::largest_rpm_step(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {step}")?;
                 }
+                if let Some(step) = RunRevolution::largest_amplitude_step(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {step}")?;
+                }
                 if let Some(step) = RunRevolution::largest_phase_step(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {step}")?;
                 }
@@ -1180,6 +1183,63 @@ mod tests {
         assert_eq!(step.bounds.t_from, revolutions[0].bounds.t_from);
         assert_eq!(step.bounds.t_to, revolutions[1].bounds.t_to);
         assert_eq!(step.change, Rpm::new(-10.0));
+    }
+
+    #[test]
+    fn run_largest_amplitude_step_cli_reports_both_signs_at_pga_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_largest_amplitude_step();
+        write_parquet(&dir.path().join(&rec.filename), &rec);
+        let prefix = "  1  Наибольшее изменение амплитуды 1× между соседними оборотами · ";
+        for (channel, expected, sign) in [("ch0", 2400.0, '+'), ("ch1", -2400.0, '-')] {
+            let args = [
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--channel",
+                channel,
+            ];
+            let cli = Cli::try_parse_from(args.into_iter().chain(["--list-revolutions"])).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            let mut steps = out.lines().filter_map(|line| line.strip_prefix(prefix));
+            let (change, bounds) = steps.next().expect(&out).split_once(" LSB при PGA 1 · ").unwrap();
+            assert_eq!(bounds, "0.100000–0.140000 с");
+            assert!(change.starts_with(sign) && (change.parse::<f64>().unwrap() - expected).abs() < 1.0);
+            assert_eq!(steps.next(), None);
+            for (from, to) in [("0.100000", "0.120000"), ("0.120000", "0.140000")] {
+                assert!(out.contains(&format!("  1  оборот {from}–{to} с · 3000.000 об/мин")));
+            }
+
+            let mut summary = Vec::new();
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(run(cli, &mut summary).unwrap(), ExitCode::SUCCESS);
+            assert!(!String::from_utf8(summary).unwrap().contains(prefix));
+        }
+    }
+
+    #[test]
+    fn run_largest_amplitude_step_prefers_earlier_opposite_change_at_tie() {
+        let rec = steady_rig::recording_with_largest_amplitude_step();
+        let (_, _, mut revolutions) = measure_recording_with_revolutions(
+            &rec,
+            rec.selection.as_ref(),
+            RunLimits::default(),
+            Channel::Ch0,
+        )
+        .unwrap();
+        let revolutions = &mut revolutions[..4];
+        for (revolution, amplitude) in revolutions.iter_mut().zip([100.0, 0.0, 100.0, 125.0]) {
+            revolution.vector.amplitude = amplitude;
+        }
+        assert!(RunRevolution::largest_amplitude_step(&[]).is_none());
+        assert!(RunRevolution::largest_amplitude_step(&revolutions[..1]).is_none());
+        let step = RunRevolution::largest_amplitude_step(revolutions).unwrap();
+        assert_eq!(step.bounds.t_from, revolutions[0].bounds.t_from);
+        assert_eq!(step.bounds.t_to, revolutions[1].bounds.t_to);
+        assert!(step.to_string().contains(" · -100.000000 LSB при PGA 1 · "));
     }
 
     #[test]

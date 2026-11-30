@@ -2958,6 +2958,69 @@ mod tests {
     }
 
     #[test]
+    fn run_largest_amplitude_step_link_marks_pair_in_the_original_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_largest_amplitude_step();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        let window = rec.selection.unwrap();
+        let channel = Channel::Ch1;
+        ui.app.open_balance_run(ChartRun {
+            filename:        rec.filename,
+            preview:         crate::strip::RunPreview {
+                window: window.clone(),
+                channel,
+            },
+            sample_interval: None,
+        });
+        ui.click("Обороты в оценке 1× · CH1 · 8", 0);
+        let output = ui.frame(Vec::new());
+        let prefix = "Наибольшее изменение амплитуды 1× между соседними оборотами · ";
+        let label = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .find(|label| label.starts_with(prefix))
+            .unwrap();
+        let (change, bounds) = label
+            .strip_prefix(prefix)
+            .unwrap()
+            .split_once(" LSB при PGA 1 · ")
+            .unwrap();
+        assert_eq!(bounds, "0.100000–0.140000 с");
+        assert!(change.starts_with('-') && (change.parse::<f64>().unwrap() + 2400.0).abs() < 1.0);
+        ui.click(label, 0);
+
+        let output = ui.frame(Vec::new());
+        let expected = Selection {
+            t_from: 0.10,
+            t_to:   0.14,
+        };
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.focused_run_range.as_ref(), Some(&expected));
+        assert_eq!(
+            ui.app.chart.locked_cursor_t,
+            Some(expected.t_from.midpoint(expected.t_to))
+        );
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, channel);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+        assert_eq!(load_recording(&path, None).selection.as_ref(), Some(&window));
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == egui::Color32::from_rgb(106, 220, 181))
+                })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn run_largest_phase_step_link_marks_the_pair_crossing_zero() {
         let dir = tempfile::tempdir().unwrap();
         let rec = steady_rig::recording_with_largest_phase_step();

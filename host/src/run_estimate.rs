@@ -390,6 +390,22 @@ impl std::fmt::Display for RunRpmStep {
     }
 }
 
+/// Изменение амплитуды 1× от первого оборота пары ко второму в LSB при PGA 1.
+pub struct RunAmplitudeStep {
+    pub bounds: Selection,
+    change_lsb: f64,
+}
+
+impl std::fmt::Display for RunAmplitudeStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Наибольшее изменение амплитуды 1× между соседними оборотами · {:+.6} LSB при PGA 1 · {:.6}–{:.6} с",
+            self.change_lsb, self.bounds.t_from, self.bounds.t_to,
+        )
+    }
+}
+
 /// Кратчайшее знаковое изменение фазы 1× от первого оборота пары ко второму.
 pub struct RunPhaseStep {
     pub bounds: Selection,
@@ -495,20 +511,34 @@ impl RunRevolution {
 
     /// Полные обороты оценки передаются в порядке времени.
     pub fn largest_rpm_step(revolutions: &[Self]) -> Option<RunRpmStep> {
+        let (bounds, change) = Self::largest_step_by(revolutions, |rev| rev.rpm.as_f64())?;
+        Some(RunRpmStep {
+            bounds,
+            change: Rpm::new(change),
+        })
+    }
+
+    /// Амплитуды уже приведены к PGA 1 при расчёте векторов полных оборотов.
+    pub fn largest_amplitude_step(revolutions: &[Self]) -> Option<RunAmplitudeStep> {
+        let (bounds, change_lsb) = Self::largest_step_by(revolutions, |rev| rev.vector.amplitude)?;
+        Some(RunAmplitudeStep { bounds, change_lsb })
+    }
+
+    fn largest_step_by(revolutions: &[Self], value: impl Fn(&Self) -> f64) -> Option<(Selection, f64)> {
         // max_by выбирает последний из равных. Обратный обход сохраняет раннюю пару.
         revolutions
             .array_windows::<2>()
             .rev()
             .map(|[first, second]| {
-                RunRpmStep {
-                    bounds: Selection {
+                (
+                    Selection {
                         t_from: first.bounds.t_from,
                         t_to:   second.bounds.t_to,
                     },
-                    change: Rpm::new(second.rpm.as_f64() - first.rpm.as_f64()),
-                }
+                    value(second) - value(first),
+                )
             })
-            .max_by(|a, b| a.change.as_f64().abs().total_cmp(&b.change.as_f64().abs()))
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
     }
 
     /// Обороты с неопределённой фазой исключают обе соседние пары.
