@@ -154,7 +154,9 @@ fn replay_operator_report_one_plane() {
     let stdout = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
     assert!(stdout.contains("Контрольный пуск · 013.parquet · 0.360–0.580 с · ch1"));
     assert!(stdout.contains("Сравнение фаз 1× · пуск 1 → 2"));
-    assert!(!stdout.contains("012.parquet"));
+    let (details, history) = stdout.split_once(report::CONTROL_HISTORY_TITLE).unwrap();
+    assert!(!details.contains("012.parquet"));
+    assert!(history.contains("012.parquet · 0.340–0.560 с · ch1"));
 
     // В прежнем формате контрольный пуск хранится в setup, а грузы неизвестны.
     session.setup.control = Some(session.history.entries.remove(0).runs);
@@ -164,6 +166,7 @@ fn replay_operator_report_one_plane() {
     assert!(stdout.contains("Контрольный пуск · 012.parquet"));
     assert!(stdout.contains("Установлено · нет сведений о грузах"));
     assert!(!stdout.contains("Сравнение 1×"));
+    assert!(!stdout.contains(report::CONTROL_HISTORY_TITLE));
 }
 
 #[test]

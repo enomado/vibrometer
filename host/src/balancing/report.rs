@@ -13,6 +13,7 @@ use vibro_analysis::math::complex::VibroVector;
 
 use super::session::{
     ControlIndex,
+    Entry,
     Installed,
     Mode,
     OnePlaneCalibration,
@@ -48,6 +49,7 @@ use crate::run_estimate::RunMeasurement;
 pub const LOAD_ANGLE_CONVENTION: &str = "Углы грузов отсчитываются от метки оборота против вращения.";
 pub const PREDICTION_HINT: &str = "Для прогноза укажите установленные грузы и нажмите «Рассчитать».";
 pub const CALIBRATION_LABELS: [&str; 3] = ["Начальный", "Пробный 1", "Пробный 2"];
+pub const CONTROL_HISTORY_TITLE: &str = "История контрольных пусков";
 
 pub fn replay(dir: &Path, file: &SessionFile, mode: Mode) -> anyhow::Result<String> {
     let source = file.calibration_source(mode);
@@ -65,6 +67,8 @@ pub fn replay(dir: &Path, file: &SessionFile, mode: Mode) -> anyhow::Result<Stri
             replay_control(
                 &history,
                 setup.control.as_ref(),
+                [calibration.initial],
+                |run| [(run, setup.channel)],
                 measure,
                 |[run], installed| OnePlaneControlResult::evaluate(&calibration, run, installed),
                 |control| one_plane_text(&setup, &calibration, &source, control),
@@ -83,6 +87,8 @@ pub fn replay(dir: &Path, file: &SessionFile, mode: Mode) -> anyhow::Result<Stri
             replay_control(
                 &history,
                 setup.control.as_ref(),
+                calibration.measurements.initial,
+                |runs| runs.sources(setup.acquisition),
                 |runs| runs.measure(setup.acquisition, recording),
                 |runs, installed| TwoPlaneControlResult::evaluate(&calibration, runs, installed),
                 |control| two_plane_text(&setup, &calibration, &source, control),
@@ -94,13 +100,23 @@ pub fn replay(dir: &Path, file: &SessionFile, mode: Mode) -> anyhow::Result<Stri
 fn replay_control<R, T, const N: usize>(
     history: &SavedHistory<R, Installed<N>>,
     legacy: Option<&R>,
+    initial: [RunMeasurement; N],
+    sources: impl Fn(&R) -> [(&RunRef, Channel); N],
     measure: impl Fn(&R) -> anyhow::Result<[RunMeasurement; N]>,
     evaluate: impl Fn([RunMeasurement; N], Option<&Installed<N>>) -> anyhow::Result<T>,
     render: impl FnOnce(Option<ReportControl<'_, R, T, N>>) -> String,
 ) -> anyhow::Result<String> {
     if let Some((index, entry)) = history.selected_entry()? {
         let label = || format!("Контрольный пуск {}", index.0 + 1);
-        let current = measure(&entry.runs).with_context(label)?;
+        let measurements = history
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                measure(&entry.runs).with_context(|| format!("Контрольный пуск {}", index + 1))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let current = measurements[index.0];
         let installed = Some(&entry.installed);
         let result = evaluate(current, installed).with_context(label)?;
         let mut text = render(Some(ReportControl {
@@ -108,16 +124,15 @@ fn replay_control<R, T, const N: usize>(
             installed,
             result: &result,
         }));
-        // В отчёт выбранного пуска входит сравнение с его непосредственным предшественником.
-        let previous = index
-            .0
-            .checked_sub(1)
-            .map(|previous| {
-                measure(&history.entries[previous].runs)
-                    .with_context(|| format!("Контрольный пуск {}", previous + 1))
-            })
-            .transpose()?;
+        let previous = index.0.checked_sub(1).map(|previous| measurements[previous]);
         write_adjacent_comparison(&mut text, index, previous, current);
+        write_control_history(
+            &mut text,
+            index,
+            history.entries.iter().zip(measurements),
+            sources,
+            initial,
+        );
         Ok(text)
     } else if let Some(runs) = legacy {
         let result = measure(runs)
@@ -505,6 +520,46 @@ pub fn installed_load_lines<const N: usize>(installed: &Installed<N>) -> impl It
         };
         format!("{label} · {values}")
     })
+}
+
+pub fn write_control_history<'a, R: 'a, const N: usize>(
+    text: &mut String,
+    selected: ControlIndex,
+    entries: impl IntoIterator<Item = (&'a Entry<R, Installed<N>>, [RunMeasurement; N])>,
+    sources: impl Fn(&'a R) -> [(&'a RunRef, Channel); N],
+    initial: [RunMeasurement; N],
+) {
+    writeln!(text, "\n{CONTROL_HISTORY_TITLE}").unwrap();
+    for (index, (entry, measurements)) in entries.into_iter().enumerate() {
+        let selected_label = if index == selected.0 {
+            " · выбран"
+        } else {
+            ""
+        };
+        writeln!(text, "Контрольный пуск {}{selected_label}", index + 1).unwrap();
+        for (support, (((source, channel), measured), initial)) in sources(&entry.runs)
+            .into_iter()
+            .zip(measurements)
+            .zip(initial)
+            .enumerate()
+        {
+            let support = if N > 1 {
+                format!("Опора {} · ", support + 1)
+            } else {
+                String::new()
+            };
+            let residual = residual_vector_text(measured.vector, initial.vector.amplitude);
+            writeln!(
+                text,
+                "  {support}{} · остаток 1× {residual}",
+                source.source_label(channel)
+            )
+            .unwrap();
+        }
+        for line in installed_load_lines(&entry.installed) {
+            writeln!(text, "  {line}").unwrap();
+        }
+    }
 }
 
 fn write_installed_loads<const N: usize>(text: &mut String, installed: Option<&Installed<N>>) {

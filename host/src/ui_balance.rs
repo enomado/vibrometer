@@ -1095,7 +1095,12 @@ impl Report {
             &sessions.calibration_source(Mode::OnePlane),
             control,
         );
-        history.write_adjacent_comparison(&mut text, |control| [control.run]);
+        history.write_report(
+            &mut text,
+            [self.calibration.initial],
+            |run| [(run, self.setup.channel)],
+            |control| [control.run],
+        );
         text
     }
 
@@ -1512,6 +1517,10 @@ mod tests {
                 _ => None,
             }
         })
+    }
+
+    fn operator_report_details(text: &str) -> &str {
+        text.split(report::CONTROL_HISTORY_TITLE).next().unwrap()
     }
 
     fn assert_correction(correction: Correction, mass_g: f64, angle_deg: f64) {
@@ -5357,7 +5366,7 @@ mod tests {
             ],
         );
         assert_copied_residual(&copied, "Остаток 1× · ", 30.0);
-        assert!(!copied.contains("017.parquet"));
+        assert!(!operator_report_details(&copied).contains("017.parquet"));
         let output = ui.scroll_down("Рассчитать");
         let comparisons = assert_copied_comparisons(&copied, &output, 1);
         assert_copied_control_prediction(&copied, &output, 1);
@@ -5397,7 +5406,7 @@ mod tests {
         assert_copied_control_prediction(&copied, &output, 1);
         assert_copied_residual(&copied, "Ожидаемый 1× · ", 75.0);
         assert_copied_residual(&copied, "Расхождение 1× · ", bias);
-        assert!(!copied.contains("016.parquet"));
+        assert!(!operator_report_details(&copied).contains("016.parquet"));
 
         fs::remove_file(dir.join("012.parquet")).unwrap();
         ui.open_legacy(LEGACY_ONE_PLANE);
@@ -5726,6 +5735,131 @@ mod tests {
     }
 
     #[test]
+    fn copy_one_plane_control_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = session_rig::write_fixture(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        ui.scroll_down("Рассчитать");
+        ui.click("Контрольный пуск 2", 0);
+        ui.scroll("Контрольный пуск 2", 500.0);
+
+        let file = dir.join(session_rig::FILE);
+        let saved_before = fs::read(&file).unwrap();
+        let copied = ui.copy_balance_result();
+        assert_control_history_summary(
+            &copied,
+            &[
+                ("Контрольный пуск 1", None),
+                ("012.parquet · 0.340–0.560 с · ch1 · остаток 1× ", Some(92.38)),
+                ("Установлено · 2.00 г @ -10.0° + 2.00 г @ 50.0°", None),
+                ("Контрольный пуск 2 · выбран", None),
+                ("013.parquet · 0.360–0.580 с · ch1 · остаток 1× ", Some(600.0)),
+                ("Установлено · без груза", None),
+            ],
+        );
+        assert_eq!(ui.app.balance.history.snapshot().selected.map(|index| index.0), Some(1));
+        assert_eq!(fs::read(&file).unwrap(), saved_before);
+        ui.click("Обновить сеанс", 0);
+        ui.open_session(session_rig::NAME);
+        assert_eq!(ui.copy_balance_result(), copied);
+    }
+
+    #[test]
+    fn copy_two_plane_control_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = two_plane_rig::session_fixture(dir, Acquisition::MoveSensor(Channel::Ch1));
+        // Порядок добавления отличается от порядка имён файлов.
+        session.history.entries.swap(0, 1);
+        let name = "Ротор Б";
+        let file = dir.join(format!("balance-2planes-session--{name}.json"));
+        let saved_before = serde_json::to_vec(&session).unwrap();
+        fs::write(&file, &saved_before).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .references()
+            .chain(session.history.runs().flat_map(RunRefs::refs))
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.screen_height = 850.0;
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_session(name);
+        let output = ui.frame(Vec::new());
+        let over = button_pos(&output, "Две плоскости", 0) + egui::vec2(200.0, 340.0);
+        ui.scroll_to(over, "Контрольный пуск 2");
+        ui.click("Контрольный пуск 2", 0);
+        ui.scroll_to(over, "Докоррекция в плоскости 2");
+
+        let copied = ui.copy_balance_result();
+        assert_control_history_summary(
+            &copied,
+            &[
+                ("Контрольный пуск 1", None),
+                (
+                    "Опора 1 · 038.parquet · 0.300–0.560 с · ch1 · остаток 1× ",
+                    Some(45.0),
+                ),
+                (
+                    "Опора 2 · 039.parquet · 0.340–0.560 с · ch1 · остаток 1× ",
+                    Some(80.92),
+                ),
+                ("Установлено в плоскости 1 · 3.50 г @ 20.0°", None),
+                ("Установлено в плоскости 2 · 2.00 г @ 135.0°", None),
+                ("Контрольный пуск 2 · выбран", None),
+                (
+                    "Опора 1 · 036.parquet · 0.300–0.560 с · ch1 · остаток 1× ",
+                    Some(564.42),
+                ),
+                (
+                    "Опора 2 · 037.parquet · 0.340–0.560 с · ch1 · остаток 1× ",
+                    Some(255.27),
+                ),
+                ("Установлено в плоскости 1 · без груза", None),
+                ("Установлено в плоскости 2 · 2.00 г @ 135.0°", None),
+            ],
+        );
+        assert_eq!(fs::read(&file).unwrap(), saved_before);
+        assert_copied_lines(
+            &copied,
+            &["Контрольный пуск · опора 1 · 036.parquet · 0.300–0.560 с · ch1"],
+        );
+        assert_eq!(ui.copy_balance_result(), copied);
+    }
+
+    fn assert_control_history_summary(text: &str, expected: &[(&str, Option<f64>)]) {
+        let (_, history) = text
+            .split_once(&format!("\n\n{}\n", report::CONTROL_HISTORY_TITLE))
+            .expect("в отчёте есть история контрольных пусков");
+        assert_eq!(history.lines().count(), expected.len(), "{history}");
+        for (line, &(prefix, amplitude)) in history.lines().map(str::trim_start).zip(expected) {
+            if let Some(amplitude) = amplitude {
+                let (value, _) = line
+                    .strip_prefix(prefix)
+                    .unwrap()
+                    .split_once(" LSB при PGA 1")
+                    .unwrap();
+                let value: f64 = value.parse().unwrap();
+                assert!((value - amplitude).abs() < 0.1, "{line}");
+            } else {
+                assert_eq!(line, prefix);
+            }
+        }
+    }
+
+    #[test]
     fn one_plane_result_scroll_navigation() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -5768,7 +5902,10 @@ mod tests {
             ],
         );
         assert_copied_residual(&copied, "Остаток 1× · ", 600.0);
-        assert!(!copied.contains("012.parquet"), "{copied}");
+        assert!(
+            !operator_report_details(&copied).contains("012.parquet"),
+            "{copied}"
+        );
     }
 
     #[test]
@@ -6025,7 +6162,7 @@ mod tests {
         assert_eq!(copied.matches("Вне оценки 1×").count(), 3, "{copied}");
         assert_eq!(copied.matches("В оценке 1×").count(), 3, "{copied}");
         assert!(
-            !copied.contains(&session.history.entries[0].runs.filename),
+            !operator_report_details(&copied).contains(&session.history.entries[0].runs.filename),
             "{copied}"
         );
     }
@@ -8028,7 +8165,8 @@ mod tests {
         assert_copied_two_plane_trim(&copied, [0.2, 0.1]);
         assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 23.23);
         assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 20.38);
-        assert!(!copied.contains("036.parquet") && !copied.contains("037.parquet"));
+        let details = operator_report_details(&copied);
+        assert!(!details.contains("036.parquet") && !details.contains("037.parquet"));
         let output = ui.scroll(COPY_RESULT_LABEL, -680.0);
         let comparisons = assert_copied_comparisons(&copied, &output, 2);
         assert_copied_control_prediction(&copied, &output, 2);
@@ -8078,7 +8216,8 @@ mod tests {
         for (old, new) in comparisons.into_iter().zip(selected) {
             assert_ne!(old, new);
         }
-        assert!(!copied.contains("038.parquet") && !copied.contains("039.parquet"));
+        let details = operator_report_details(&copied);
+        assert!(!details.contains("038.parquet") && !details.contains("039.parquet"));
         ui.scroll("Копировать результат", -400.0);
 
         // Имитируем изменение выделений записей после сохранения сеанса.

@@ -599,7 +599,12 @@ impl Report {
             &sessions.calibration_source(Mode::TwoPlanes),
             control,
         );
-        history.write_adjacent_comparison(&mut text, |control| control.measured.runs);
+        history.write_report(
+            &mut text,
+            self.calibration.measurements.initial,
+            |runs| runs.sources(self.setup.acquisition),
+            |control| control.measured.runs,
+        );
         text
     }
 

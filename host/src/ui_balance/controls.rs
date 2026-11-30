@@ -12,12 +12,14 @@ use vibro_receiver::balancing::report::{
     residual_text,
     residual_vector_text,
     write_adjacent_comparison,
+    write_control_history,
 };
 use vibro_receiver::balancing::session::{
     ControlIndex,
     Entry,
     Installed,
     Load,
+    RunRef,
     SavedHistory,
 };
 use vibro_receiver::balancing::uncertainty::{
@@ -25,6 +27,7 @@ use vibro_receiver::balancing::uncertainty::{
     AmplitudeInterval,
     disk_phase_half_width,
 };
+use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
 
 use super::{
@@ -204,13 +207,20 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
         });
     }
 
-    pub(super) fn write_adjacent_comparison(
+    pub(super) fn write_report(
         &self,
         text: &mut String,
+        initial: [RunMeasurement; N],
+        sources: impl Fn(&R) -> [(&RunRef, Channel); N],
         measure: impl Fn(&T) -> [RunMeasurement; N],
     ) {
-        if let Some((index, previous, current)) = self.adjacent_runs(measure) {
+        if let Some((index, previous, current)) = self.adjacent_runs(&measure) {
             write_adjacent_comparison(text, index, previous, current);
+            let entries = self
+                .entries
+                .iter()
+                .map(|(entry, result)| (entry, measure(result)));
+            write_control_history(text, index, entries, sources, initial);
         }
     }
 
