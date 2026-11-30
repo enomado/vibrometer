@@ -47,6 +47,7 @@ use crate::run_estimate::{
     measure_recording,
 };
 
+pub mod report;
 pub mod session;
 pub mod uncertainty;
 

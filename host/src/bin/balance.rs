@@ -51,6 +51,7 @@ use vibro_receiver::balancing::{
     TwoPlaneMeasurements,
     balance_1plane,
     relative_rpm_change,
+    report,
     whole_recording,
 };
 use vibro_receiver::order_tracking::Channel;
@@ -140,23 +141,22 @@ enum Command {
     /// или N,M (записи опор 1 и 2 одним каналом при неизменном грузе и метке).
     TwoPlane(TwoPlaneArgs),
     /// Повторить расчёт по закреплённым окнам и выбранному контрольному пуску сохранённого сеанса.
-    ReplayOnePlane {
-        /// Имя сеанса из панели балансировки.
-        #[arg(value_name = "ИМЯ")]
-        name:    String,
-        /// Показать сохранённые контрольные пуски в порядке истории и сравнить соседние пуски.
-        #[arg(long)]
-        history: bool,
-    },
+    ReplayOnePlane(ReplayArgs),
     /// Повторить двухплоскостной расчёт по закреплённым окнам и выбранному контрольному пуску.
-    ReplayTwoPlane {
-        /// Имя сеанса из панели балансировки.
-        #[arg(value_name = "ИМЯ")]
-        name:    String,
-        /// Показать сохранённые контрольные пуски и сравнить соседние по каждой опоре.
-        #[arg(long)]
-        history: bool,
-    },
+    ReplayTwoPlane(ReplayArgs),
+}
+
+#[derive(Args)]
+struct ReplayArgs {
+    /// Имя сеанса из панели балансировки.
+    #[arg(value_name = "ИМЯ")]
+    name:            String,
+    /// Показать сохранённые контрольные пуски и сравнить соседние по каждой опоре.
+    #[arg(long)]
+    history:         bool,
+    /// Вывести копируемый отчёт панели по выбору контрольного пуска из JSON.
+    #[arg(long, conflicts_with = "history")]
+    operator_report: bool,
 }
 
 #[derive(Args)]
@@ -401,9 +401,21 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::TwoPlane(args)) => two_plane(&cli.dir, args),
-        Some(Command::ReplayOnePlane { name, history }) => replay_one_plane(&cli.dir, &name, history),
-        Some(Command::ReplayTwoPlane { name, history }) => replay_two_plane(&cli.dir, &name, history),
+        Some(Command::ReplayOnePlane(args)) => replay(&cli.dir, args, Mode::OnePlane),
+        Some(Command::ReplayTwoPlane(args)) => replay(&cli.dir, args, Mode::TwoPlanes),
         None => one_plane(&cli.dir, cli.one_plane),
+    }
+}
+
+fn replay(dir: &Path, args: ReplayArgs, mode: Mode) -> anyhow::Result<()> {
+    let file = SessionFile::Named(SessionName::parse(&args.name)?);
+    if args.operator_report {
+        print!("{}", report::replay(dir, &file, mode)?);
+        return Ok(());
+    }
+    match mode {
+        Mode::OnePlane => replay_one_plane(dir, &args.name, file, args.history),
+        Mode::TwoPlanes => replay_two_plane(dir, &args.name, file, args.history),
     }
 }
 
@@ -519,8 +531,7 @@ fn replay_controls<'a, R, L>(
     Ok(saved.chain(legacy.map(|run| (String::from("Контрольный пуск"), run, None))))
 }
 
-fn replay_one_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Result<()> {
-    let file = SessionFile::Named(SessionName::parse(name)?);
+fn replay_one_plane(dir: &Path, name: &str, file: SessionFile, show_history: bool) -> anyhow::Result<()> {
     let OnePlaneSession {
         setup,
         influence,
@@ -743,8 +754,7 @@ fn two_plane(dir: &Path, args: TwoPlaneArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn replay_two_plane(dir: &Path, name: &str, show_history: bool) -> anyhow::Result<()> {
-    let file = SessionFile::Named(SessionName::parse(name)?);
+fn replay_two_plane(dir: &Path, name: &str, file: SessionFile, show_history: bool) -> anyhow::Result<()> {
     let TwoPlaneSession {
         setup,
         influence,

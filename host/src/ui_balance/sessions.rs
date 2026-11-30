@@ -69,7 +69,7 @@ impl Picker {
                 .active
                 .as_ref()
                 .expect("сохранённая калибровка имеет файл сеанса");
-            format!("Источник калибровки · {}", file.label(mode))
+            file.calibration_source(mode)
         } else {
             "Источник калибровки · расчёт по текущим назначениям пусков".into()
         }

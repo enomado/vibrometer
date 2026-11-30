@@ -1,10 +1,18 @@
-use std::fmt::Write as _;
-
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::balance::influence::Correction;
-use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::ResidualPrediction;
+use vibro_receiver::balancing::report::{
+    AdjacentLineKind,
+    PredictionComparisonText,
+    ReportControl,
+    amplitude_comparison_text,
+    for_each_adjacent_line,
+    installed_load_lines,
+    residual_text,
+    residual_vector_text,
+    write_adjacent_comparison,
+};
 use vibro_receiver::balancing::session::{
     ControlIndex,
     Entry,
@@ -13,10 +21,8 @@ use vibro_receiver::balancing::session::{
     SavedHistory,
 };
 use vibro_receiver::balancing::uncertainty::{
-    AdjacentControlComparison,
     AmplitudeComparison,
     AmplitudeInterval,
-    ResidualComparison,
     disk_phase_half_width,
 };
 use vibro_receiver::run_estimate::RunMeasurement;
@@ -26,7 +32,6 @@ use super::{
     trial_fields,
 };
 
-pub(super) const PREDICTION_HINT: &str = "Для прогноза укажите установленные грузы и нажмите «Рассчитать».";
 pub(super) const PREFILL_PREVIEW_LABEL: &str = "Подставить рекомендованные грузы";
 pub(super) const TRANSFER_PREVIEW_LABEL: &str = "Перенести в черновик";
 pub(super) const TRANSFER_PREVIEW_STATUS: &str = "Грузы из прогноза перенесены в черновик.";
@@ -39,12 +44,6 @@ pub(super) struct DraftControl<T, const N: usize> {
 pub(super) struct History<R, L, T> {
     entries:  Vec<(Entry<R, L>, T)>,
     selected: Option<ControlIndex>,
-}
-
-enum AdjacentLineKind {
-    Info,
-    RpmMismatch,
-    Amplitude { decrease: bool },
 }
 
 impl<R, L, T> Default for History<R, L, T> {
@@ -94,6 +93,29 @@ impl<R, L, T> History<R, L, T> {
 }
 
 impl<R, T, const N: usize> History<R, Installed<N>, T> {
+    pub(super) fn report_control<'a>(
+        &'a self,
+        draft: Option<(&'a R, &'a DraftControl<T, N>)>,
+    ) -> Option<ReportControl<'a, R, T, N>> {
+        self.selected()
+            .map(|(entry, result)| {
+                ReportControl {
+                    runs: &entry.runs,
+                    installed: Some(&entry.installed),
+                    result,
+                }
+            })
+            .or_else(|| {
+                draft.map(|(runs, draft)| {
+                    ReportControl {
+                        runs,
+                        installed: draft.installed.as_ref(),
+                        result: &draft.result,
+                    }
+                })
+            })
+    }
+
     pub(super) fn restore(
         saved: SavedHistory<R, Installed<N>>,
         mut evaluate: impl FnMut(&R, &Installed<N>) -> anyhow::Result<T>,
@@ -166,7 +188,10 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                 });
             });
 
-        self.for_each_adjacent_line(measure, |text, kind| {
+        let Some((index, previous, current)) = self.adjacent_runs(measure) else {
+            return;
+        };
+        for_each_adjacent_line(index, previous, current, |text, kind| {
             match kind {
                 AdjacentLineKind::Info => {
                     ui.label(text);
@@ -184,55 +209,21 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
         text: &mut String,
         measure: impl Fn(&T) -> [RunMeasurement; N],
     ) {
-        self.for_each_adjacent_line(measure, |line, _| writeln!(text, "{line}").unwrap());
+        if let Some((index, previous, current)) = self.adjacent_runs(measure) {
+            write_adjacent_comparison(text, index, previous, current);
+        }
     }
 
-    fn for_each_adjacent_line(
+    fn adjacent_runs(
         &self,
         measure: impl Fn(&T) -> [RunMeasurement; N],
-        mut line: impl FnMut(String, AdjacentLineKind),
-    ) {
-        let Some(ControlIndex(current)) = self.selected else {
-            return;
-        };
-        let Some(previous) = current.checked_sub(1) else {
-            line(
-                "Сравнение 1× · у первого контрольного пуска нет предыдущего".into(),
-                AdjacentLineKind::Info,
-            );
-            return;
-        };
-        let previous_runs = measure(&self.entries[previous].1);
-        let current_runs = measure(&self.entries[current].1);
-        let pair = format!("пуск {} → {}", previous + 1, current + 1);
-        for (support, (before, after)) in previous_runs.iter().zip(&current_runs).enumerate() {
-            let support = if N > 1 {
-                format!("опора {} · ", support + 1)
-            } else {
-                String::new()
-            };
-            let comparison = AdjacentControlComparison::between(before, after);
-            if let (Some(amplitude), Some(phase)) = (comparison.amplitude(), comparison.phase()) {
-                line(
-                    format!("Сравнение 1× · {pair} · {support}{amplitude}"),
-                    AdjacentLineKind::Amplitude {
-                        decrease: amplitude.is_decrease(),
-                    },
-                );
-                line(
-                    format!("Сравнение фаз 1× · {pair} · {support}{phase}"),
-                    AdjacentLineKind::Info,
-                );
-            } else {
-                line(
-                    format!(
-                        "Сравнение 1× · {pair} · {support}пуски несопоставимы · {}",
-                        comparison.rpm_report()
-                    ),
-                    AdjacentLineKind::RpmMismatch,
-                );
-            }
-        }
+    ) -> Option<(ControlIndex, Option<[RunMeasurement; N]>, [RunMeasurement; N])> {
+        let index = self.selected?;
+        let previous = index
+            .0
+            .checked_sub(1)
+            .map(|previous| measure(&self.entries[previous].1));
+        Some((index, previous, measure(&self.entries[index.0].1)))
     }
 
     fn is_selected(&self, index: usize) -> bool {
@@ -263,36 +254,6 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                 show_trim(ui, result);
             }
         }
-    }
-}
-
-fn installed_load_lines<const N: usize>(installed: &Installed<N>) -> impl Iterator<Item = String> {
-    installed.iter().enumerate().map(|(plane, loads)| {
-        let label = if N == 1 {
-            "Установлено".into()
-        } else {
-            format!("Установлено в плоскости {}", plane + 1)
-        };
-        let values = if loads.is_empty() {
-            "без груза".into()
-        } else {
-            loads
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" + ")
-        };
-        format!("{label} · {values}")
-    })
-}
-
-pub(super) fn write_installed_loads<const N: usize>(text: &mut String, installed: Option<&Installed<N>>) {
-    if let Some(installed) = installed {
-        for line in installed_load_lines(installed) {
-            writeln!(text, "{line}").unwrap();
-        }
-    } else {
-        writeln!(text, "Установлено · нет сведений о грузах").unwrap();
     }
 }
 
@@ -389,28 +350,6 @@ impl<const N: usize> InstalledFields<N> {
     }
 }
 
-fn residual_text(amplitude: f64, initial_amplitude: f64) -> String {
-    let ratio = (initial_amplitude > 1e-10).then(|| amplitude / initial_amplitude);
-    let ratio = ratio.map_or_else(String::new, |ratio| {
-        format!(" ({:.2} % начальной)", ratio * 100.0)
-    });
-    format!("{amplitude:.2} LSB при PGA 1{ratio}")
-}
-
-pub(super) fn residual_vector_text(vector: VibroVector, initial_amplitude: f64) -> String {
-    let amplitude = residual_text(vector.amplitude, initial_amplitude);
-    if vector.amplitude > 1e-10 {
-        format!("{amplitude} · фаза {:.1}°", vector.phase_deg())
-    } else {
-        amplitude
-    }
-}
-
-fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeComparison) -> String {
-    let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
-    format!("Изменение 1× · {support}{comparison}")
-}
-
 fn show_amplitude_comparison(ui: &mut egui::Ui, text: String, decrease: bool) {
     let mut label = egui::RichText::new(text);
     if !decrease {
@@ -447,63 +386,6 @@ pub(super) fn show_prediction_preview(
     let interval = AmplitudeInterval::around(amplitude, prediction.spread);
     ui.label(format!("Интервал амплитуды · {support}{interval} LSB при PGA 1"))
         .on_hover_text("Оценка по разбросу IQ отдельных оборотов начального и пробных пусков.");
-}
-
-struct PredictionComparisonText {
-    expected:       String,
-    difference:     String,
-    phase:          String,
-    exceeds_spread: bool,
-}
-
-impl PredictionComparisonText {
-    fn new(
-        support_label: &str,
-        initial_amplitude: f64,
-        control: &RunMeasurement,
-        expected: ResidualPrediction,
-    ) -> Self {
-        let vector = residual_vector_text(expected.vector, initial_amplitude);
-        let comparison = ResidualComparison::between(control, expected);
-        let difference = residual_text(comparison.difference, initial_amplitude);
-        Self {
-            expected:       format!("Ожидаемый 1× · {support_label}{vector}"),
-            difference:     format!(
-                "Расхождение 1× · {support_label}{difference} · разброс по оборотам {:.2} LSB при PGA 1 · {}",
-                comparison.spread,
-                comparison.verdict(),
-            ),
-            phase:          format!(
-                "Фазы остатка 1× · {support_label}прогноз → измерение · {}",
-                comparison.phase,
-            ),
-            exceeds_spread: comparison.exceeds_spread(),
-        }
-    }
-}
-
-pub(super) fn write_control_residual(
-    text: &mut String,
-    support: Option<usize>,
-    initial: &RunMeasurement,
-    control: &RunMeasurement,
-    expected: Option<ResidualPrediction>,
-) {
-    let support_label = support.map_or_else(String::new, |support| format!("опора {support} · "));
-    let initial_amplitude = initial.vector.amplitude;
-    let measured = residual_text(control.vector.amplitude, initial_amplitude);
-    writeln!(text, "Остаток 1× · {support_label}{measured}").unwrap();
-    if let Some(expected) = expected {
-        let prediction = PredictionComparisonText::new(&support_label, initial_amplitude, control, expected);
-        writeln!(
-            text,
-            "{}\n{}\n{}",
-            prediction.expected, prediction.difference, prediction.phase
-        )
-        .unwrap();
-    }
-    let comparison = AmplitudeComparison::between(initial, control);
-    writeln!(text, "{}", amplitude_comparison_text(support, &comparison)).unwrap();
 }
 
 pub(super) fn show_residual_comparison(

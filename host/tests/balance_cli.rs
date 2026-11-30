@@ -40,13 +40,17 @@ use vibro_receiver::balancing::session::{
     Acquisition,
     ControlIndex,
     Entry,
+    Mode,
     RunRef,
     RunRefs,
+    SessionFile,
+    SessionName,
     TwoPlaneSession,
 };
 use vibro_receiver::balancing::{
     measure_run,
     measure_run_pair,
+    report,
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
@@ -113,6 +117,82 @@ fn assert_success(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+fn assert_operator_report(dir: &Path, command: &str, name: &str, mode: Mode) -> String {
+    let file = SessionFile::Named(SessionName::parse(name).unwrap());
+    let json = dir.join(file.filename(mode));
+    let before = fs::read(&json).unwrap();
+    let output = cli(dir, &[command, name, "--operator-report"]);
+    assert!(
+        output.stderr.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = assert_success(output);
+    assert_eq!(stdout, report::replay(dir, &file, mode).unwrap());
+    assert_eq!(fs::read(&json).unwrap(), before);
+    assert!(!json.with_extension("txt").exists());
+    stdout
+}
+
+#[test]
+fn replay_operator_report_one_plane() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = session_rig::write_fixture(dir);
+    session.history.selected = Some(ControlIndex(1));
+    session_rig::write_session(dir, &session);
+    let stdout = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
+    assert!(stdout.contains("Контрольный пуск · 013.parquet · 0.360–0.580 с · ch1"));
+    assert!(stdout.contains("Сравнение фаз 1× · пуск 1 → 2"));
+    assert!(!stdout.contains("012.parquet"));
+
+    // В прежнем формате контрольный пуск хранится в setup, а грузы неизвестны.
+    session.setup.control = Some(session.history.entries.remove(0).runs);
+    session.history = Default::default();
+    session_rig::write_session(dir, &session);
+    let stdout = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
+    assert!(stdout.contains("Контрольный пуск · 012.parquet"));
+    assert!(stdout.contains("Установлено · нет сведений о грузах"));
+    assert!(!stdout.contains("Сравнение 1×"));
+}
+
+#[test]
+fn replay_operator_report_two_planes() {
+    for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = two_plane_session_fixture(dir, acquisition);
+        session.history.selected = Some(ControlIndex(1));
+        write_two_plane_session(dir, &session);
+        let stdout = assert_operator_report(dir, "replay-two-plane", TWO_PLANE_SESSION_NAME, Mode::TwoPlanes);
+        for (index, (run, channel)) in session.history.entries[1]
+            .runs
+            .sources(acquisition)
+            .into_iter()
+            .enumerate()
+        {
+            let source = run.source_label(channel);
+            assert!(stdout.contains(&format!("Контрольный пуск · опора {} · {source}", index + 1)));
+        }
+        assert_eq!(stdout.matches("Докоррекция в плоскости").count(), 2);
+        assert_eq!(stdout.matches("Сравнение фаз 1× · пуск 1 → 2").count(), 2);
+    }
+}
+
+#[test]
+fn replay_operator_report_conflicts_with_history() {
+    let temp = tempfile::tempdir().unwrap();
+    for command in ["replay-one-plane", "replay-two-plane"] {
+        let output = cli(
+            temp.path(),
+            &[command, "Ротор А", "--history", "--operator-report"],
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--operator-report"));
+    }
 }
 
 const RUN_INTERVALS_PREFIX: &str = "Интервалы 1× по диску IQ · ";

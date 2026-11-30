@@ -7,10 +7,14 @@ use std::sync::Mutex;
 
 use anyhow::Context as _;
 use eframe::egui;
-use vibro_analysis::balance::influence::{
-    Correction,
-    InfluenceCoefficient,
-    TrialWeight,
+use vibro_analysis::balance::influence::InfluenceCoefficient;
+use vibro_receiver::balancing::report::{
+    LOAD_ANGLE_CONVENTION,
+    OnePlaneControlResult as ControlResult,
+    PREDICTION_HINT,
+    one_plane_text,
+    residual_vector_text,
+    trial_response_text,
 };
 use vibro_receiver::balancing::session::{
     Installed,
@@ -23,16 +27,13 @@ use vibro_receiver::balancing::session::{
     SessionFile,
     SessionName,
     check_distinct,
-    installed_weights,
 };
 use vibro_receiver::balancing::uncertainty::{
-    CorrectionUncertainty,
     RunIqIntervals,
     TrialResponse,
 };
 use vibro_receiver::balancing::{
     MAX_BALANCE_RPM_CHANGE,
-    OnePlaneBalance,
     ResidualPrediction,
     measure_run,
     measure_run_pair,
@@ -55,17 +56,13 @@ use self::controls::{
     DraftControl,
     History,
     InstalledFields,
-    PREDICTION_HINT,
     PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
     TRANSFER_PREVIEW_STATUS,
     new_session,
     recommended_load,
-    residual_vector_text,
     show_prediction_preview,
     show_residual_comparison,
-    write_control_residual,
-    write_installed_loads,
 };
 use self::sessions::{
     Action,
@@ -84,7 +81,6 @@ mod two_planes;
 
 const COPY_RESULT_LABEL: &str = "Копировать результат";
 const EXPORT_RESULT_LABEL: &str = "Выгрузить в TXT";
-const LOAD_ANGLE_CONVENTION: &str = "Углы грузов отсчитываются от метки оборота против вращения.";
 
 pub(crate) struct ChartRun {
     pub filename: String,
@@ -315,20 +311,10 @@ struct ResidualPreview {
     load: LoadFields,
 }
 
-struct ControlResult {
-    run:         RunMeasurement,
-    expected:    Option<ResidualPrediction>,
-    trim:        Correction,
-    uncertainty: CorrectionUncertainty,
-}
-
 struct Report {
-    setup:      OnePlaneSetup,
-    initial:    RunMeasurement,
-    with_trial: RunMeasurement,
-    trial:      TrialWeight,
-    control:    Option<DraftControl<ControlResult, 1>>,
-    balance:    OnePlaneBalance,
+    setup:       OnePlaneSetup,
+    calibration: OnePlaneCalibration,
+    control:     Option<DraftControl<ControlResult, 1>>,
 }
 
 impl Report {
@@ -337,12 +323,7 @@ impl Report {
         source: &RunSource<'_>,
         saved: Option<InfluenceCoefficient>,
     ) -> anyhow::Result<Self> {
-        let OnePlaneCalibration {
-            initial,
-            with_trial,
-            trial,
-            balance,
-        } = setup.calibrate(saved, |run| {
+        let calibration = setup.calibrate(saved, |run| {
             // Запись в памяти могла остаться от файла, который заменили под тем же именем.
             if saved.is_some() {
                 run.measure_parquet(source.dir, setup.channel)
@@ -352,11 +333,8 @@ impl Report {
         })?;
         Ok(Self {
             setup: setup.clone(),
-            initial,
-            with_trial,
-            trial,
+            calibration,
             control: None,
-            balance,
         })
     }
 }
@@ -435,7 +413,7 @@ impl BalancePanel {
         let mut report =
             Report::calibrate(&setup, &source, self.influence).inspect_err(|_| self.report = None)?;
         report.measure_draft(&source, installed)?;
-        self.influence = Some(report.balance.influence);
+        self.influence = Some(report.calibration.balance.influence);
         self.report = Some(report);
         Ok(())
     }
@@ -471,7 +449,7 @@ impl BalancePanel {
         }
         let session = OnePlaneSession {
             setup,
-            influence: report.balance.influence.components(),
+            influence: report.calibration.balance.influence.components(),
             history: self.history.snapshot(),
         };
         self.sessions.write(&self.dir, Mode::OnePlane, name, &session)
@@ -709,10 +687,15 @@ impl BalancePanel {
                         ui.label(run.label());
                         run.chart_links(ui, RunChannels::Single(channel), run_action);
                     });
-                    control.show_residual(ui, &report.initial);
+                    control.show_residual(ui, &report.calibration.initial);
                     show_saturation_warning(ui, "Контрольный пуск", run, channel, &control.run);
                     show_iq_warning(ui, "Контрольный пуск", &control.run);
-                    show_rpm_warning(ui, "Контрольный пуск", Some(report.initial.rpm), &control.run);
+                    show_rpm_warning(
+                        ui,
+                        "Контрольный пуск",
+                        Some(report.calibration.initial.rpm),
+                        &control.run,
+                    );
                 },
                 |ui, control| control.show_trim(ui),
             );
@@ -925,31 +908,6 @@ fn show_run(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
         .on_hover_text(run.adc_headroom.to_string());
 }
 
-fn write_run_iq_intervals(
-    text: &mut String,
-    label: &str,
-    source: &RunRef,
-    channel: Channel,
-    run: &RunMeasurement,
-) {
-    let intervals = RunIqIntervals::from_measurement(run);
-    writeln!(text, "{label} · {}", source.source_label(channel)).unwrap();
-    if let Some(warning) = run.saturation_warning() {
-        writeln!(text, "  {warning}").unwrap();
-    }
-    writeln!(
-        text,
-        "  {}\n  Обороты · {}\n  {}\n  {intervals}",
-        run.capture_report(),
-        run.speed_report(),
-        run.partial_edges,
-    )
-    .unwrap();
-    if let Some(warning) = run.iq_warning() {
-        writeln!(text, "  {warning}").unwrap();
-    }
-}
-
 fn show_iq_warning(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
     if let Some(warning) = run.iq_warning() {
         ui.colored_label(ui.visuals().warn_fg_color, format!("{label} · {warning}"));
@@ -988,32 +946,6 @@ fn show_trial_response(
     ui.label(label).on_hover_text(
         "Отклик различим, если модуль разности средних IQ-векторов больше суммы радиусов разброса двух пусков. LSB при PGA 1.",
     );
-}
-
-fn trial_response_text(role: &str, response: &TrialResponse) -> String {
-    let verdict = if response.is_distinguishable() {
-        "различим"
-    } else {
-        "неразличим"
-    };
-    format!(
-        "{role} · отклик 1× {:.2} LSB · сумма радиусов IQ {:.2} LSB · {verdict}",
-        response.magnitude, response.spread,
-    )
-}
-
-fn write_influence_coefficient(text: &mut String, label: &str, [re, im]: [f64; 2]) {
-    let magnitude = re.hypot(im);
-    let phase = if magnitude == 0.0 {
-        "неопределённа".into()
-    } else {
-        format!("{:.1}°", im.atan2(re).to_degrees())
-    };
-    writeln!(
-        text,
-        "{label} · {magnitude:.6} LSB при PGA 1 на грамм · фаза {phase}"
-    )
-    .unwrap();
 }
 
 fn show_rpm_warning(ui: &mut egui::Ui, role: &str, reference: Option<Rpm>, run: &RunMeasurement) {
@@ -1062,23 +994,7 @@ impl Report {
         installed: Option<&Installed<1>>,
     ) -> anyhow::Result<ControlResult> {
         let run = run.measure(source.dir, source.shared, channel)?;
-        let (trim, uncertainty) = self
-            .balance
-            .trim(&self.initial, &self.with_trial, &run, self.trial)?;
-        let expected = installed
-            .map(|[loads]| -> anyhow::Result<_> {
-                let installed = installed_weights(loads)?;
-                self.balance
-                    .predict_control(&self.initial, &self.with_trial, self.trial, &installed)
-                    .context("Прогноз контрольного пуска")
-            })
-            .transpose()?;
-        Ok(ControlResult {
-            run,
-            expected,
-            trim,
-            uncertainty,
-        })
+        ControlResult::evaluate(&self.calibration, run, installed)
     }
 
     fn operator_text(
@@ -1086,56 +1002,13 @@ impl Report {
         history: &History<RunRef, Installed<1>, ControlResult>,
         sessions: &Picker,
     ) -> String {
-        let correction = self.balance.correction;
-        let uncertainty = self.balance.uncertainty;
-        let mut text = format!(
-            "Одноплоскостная балансировка\n\
-             {LOAD_ANGLE_CONVENTION}\n\
-             Корректирующий груз · {correction}°\n\
-             {uncertainty}\n"
+        let control = history.report_control(self.setup.control.as_ref().zip(self.control.as_ref()));
+        let mut text = one_plane_text(
+            &self.setup,
+            &self.calibration,
+            &sessions.calibration_source(Mode::OnePlane),
+            control,
         );
-        write_influence_coefficient(
-            &mut text,
-            "Коэффициент влияния",
-            self.balance.influence.components(),
-        );
-        writeln!(text, "{}", sessions.calibration_source(Mode::OnePlane)).unwrap();
-        writeln!(text, "Калибровочные пуски").unwrap();
-        let channel = self.setup.channel;
-        write_run_iq_intervals(
-            &mut text,
-            "Начальный пуск",
-            &self.setup.initial,
-            channel,
-            &self.initial,
-        );
-        writeln!(text, "Пробный груз · {}", self.setup.trial).unwrap();
-        write_run_iq_intervals(
-            &mut text,
-            "Пробный пуск",
-            &self.setup.with_trial,
-            channel,
-            &self.with_trial,
-        );
-        let response = TrialResponse::between(&self.initial, &self.with_trial);
-        writeln!(text, "{}", trial_response_text("Пробный", &response)).unwrap();
-        let control = history
-            .selected()
-            .map(|(entry, result)| (&entry.runs, Some(&entry.installed), result))
-            .or_else(|| {
-                let (run, draft) = self.setup.control.as_ref().zip(self.control.as_ref())?;
-                Some((run, draft.installed.as_ref(), &draft.result))
-            });
-        if let Some((run, installed, result)) = control {
-            write_run_iq_intervals(&mut text, "Контрольный пуск", run, channel, &result.run);
-            write_installed_loads(&mut text, installed);
-            write_control_residual(&mut text, None, &self.initial, &result.run, result.expected);
-            if result.expected.is_none() {
-                writeln!(text, "{PREDICTION_HINT}").unwrap();
-            }
-            writeln!(text, "Докоррекция · {}°", result.trim).unwrap();
-            writeln!(text, "{}", result.uncertainty).unwrap();
-        }
         history.write_adjacent_comparison(&mut text, |control| [control.run]);
         text
     }
@@ -1150,7 +1023,12 @@ impl Report {
     ) -> bool {
         ui.separator();
         let selected = history.selected();
-        let balance = self.balance;
+        let OnePlaneCalibration {
+            initial,
+            with_trial,
+            balance,
+            ..
+        } = self.calibration;
         let ratio = if balance.trial_ratio.is_finite() {
             format!("{:.0} % начальной вибрации · ", balance.trial_ratio * 100.0)
         } else {
@@ -1183,11 +1061,11 @@ impl Report {
         let draft = self.control.as_ref().map(|draft| &draft.result);
         if let Some(control) = draft {
             ui.strong("Черновик контрольного пуска");
-            control.show_residual(ui, &self.initial);
+            control.show_residual(ui, &initial);
             control.show_trim(ui);
         }
         ui.collapsing("Векторы пусков 1×", |ui| {
-            let calibration = [("Начальный", &self.initial), ("Пробный", &self.with_trial)];
+            let calibration = [("Начальный", &initial), ("Пробный", &with_trial)];
             let controls = history.results().chain(draft).map(ControlResult::vectors);
             let control = selected
                 .map(|(_, result)| result)
@@ -1195,7 +1073,7 @@ impl Report {
                 .map(ControlResult::vectors);
             draw_balance_polar(ui, &calibration, control, controls);
         });
-        history.show_amplitudes(ui, [self.initial], |control| [control.run]);
+        history.show_amplitudes(ui, [initial], |control| [control.run]);
         transferred
     }
 
@@ -1204,7 +1082,13 @@ impl Report {
         ui: &mut egui::Ui,
         load: &mut LoadFields,
     ) -> Option<(Load, ResidualPrediction)> {
-        if let Some(recommended) = recommended_load(self.balance.correction)
+        let OnePlaneCalibration {
+            initial,
+            with_trial,
+            trial,
+            balance,
+        } = &self.calibration;
+        if let Some(recommended) = recommended_load(balance.correction)
             && ui.button(PREFILL_PREVIEW_LABEL).clicked()
         {
             *load = LoadFields::from(&recommended);
@@ -1214,16 +1098,11 @@ impl Report {
         if load.mass.trim().is_empty() || load.angle.trim().is_empty() {
             return None;
         }
-        let initial = self.initial.vector;
         let predicted = Load::parse(&load.mass, &load.angle).and_then(|load| {
-            let prediction = self.balance.predict_control(
-                &self.initial,
-                &self.with_trial,
-                self.trial,
-                &[load.weight()?],
-            )?;
+            let prediction = balance.predict_control(initial, with_trial, *trial, &[load.weight()?])?;
             Ok((load, prediction))
         });
+        let initial = initial.vector;
         match predicted {
             Ok((load, prediction)) => {
                 ui.label(format!(
@@ -1244,7 +1123,13 @@ impl Report {
     }
 }
 
-impl ControlResult {
+trait ShowControlResult {
+    fn vectors(&self) -> ControlVectors<'_>;
+    fn show_residual(&self, ui: &mut egui::Ui, initial: &RunMeasurement);
+    fn show_trim(&self, ui: &mut egui::Ui);
+}
+
+impl ShowControlResult for ControlResult {
     fn vectors(&self) -> ControlVectors<'_> {
         ControlVectors {
             measured: &self.run,
@@ -1301,7 +1186,11 @@ mod tests {
     use std::sync::Arc;
 
     use eframe::App as _;
-    use vibro_analysis::balance::influence::TrialQuality;
+    use vibro_analysis::balance::influence::{
+        Correction,
+        TrialQuality,
+        TrialWeight,
+    };
     use vibro_analysis::math::complex::VibroVector;
     use vibro_protocol::CaptureEpoch;
     use vibro_receiver::balancing::session::{
@@ -1317,6 +1206,7 @@ mod tests {
     };
     use vibro_receiver::balancing::{
         TwoPlaneMeasurements,
+        report,
         whole_recording,
     };
     use vibro_receiver::recording_file::{
@@ -4174,16 +4064,16 @@ mod tests {
         ui.fill("Угол", "60");
         ui.click("Рассчитать", 0);
         let report = ui.app.balance.report.as_ref().unwrap();
-        assert_correction(report.balance.correction, 4.0, 20.0);
+        assert_correction(report.calibration.balance.correction, 4.0, 20.0);
         assert!(report.control.is_none());
         // В девяти полных оборотах два ненулевых отклонения в каждой тройке.
         let sample_factor = (6.0_f64 / 8.0).sqrt();
         let initial_iq = 24.0 * sample_factor;
         let trial_iq = 12.0 * sample_factor;
-        assert_eq!(report.initial.revolutions, 9);
-        assert_eq!(report.with_trial.revolutions, 9);
-        assert!((report.initial.iq_std - initial_iq).abs() < 0.1);
-        assert!((report.with_trial.iq_std - trial_iq).abs() < 0.1);
+        assert_eq!(report.calibration.initial.revolutions, 9);
+        assert_eq!(report.calibration.with_trial.revolutions, 9);
+        assert!((report.calibration.initial.iq_std - initial_iq).abs() < 0.1);
+        assert!((report.calibration.with_trial.iq_std - trial_iq).abs() < 0.1);
 
         ui.click("Прогноз остатка 1×", 0);
         ui.fill("Масса", "3,5");
@@ -4334,7 +4224,7 @@ mod tests {
             assert_eq!(
                 [residual_vector_text(
                     expected.vector,
-                    report.initial.vector.amplitude
+                    report.calibration.initial.vector.amplitude
                 )],
                 preview.as_slice(),
             );
@@ -4468,15 +4358,15 @@ mod tests {
         ui.frame(vec![egui::Event::Text("60".into())]);
         ui.click("Рассчитать", 0);
         let report = ui.app.balance.report.as_ref().unwrap();
-        assert_correction(report.balance.correction, 4.0, 20.0);
-        assert_eq!(report.balance.trial_quality, TrialQuality::Good);
-        assert!((report.balance.trial_ratio - 0.75).abs() < 0.002);
+        assert_correction(report.calibration.balance.correction, 4.0, 20.0);
+        assert_eq!(report.calibration.balance.trial_quality, TrialQuality::Good);
+        assert!((report.calibration.balance.trial_ratio - 0.75).abs() < 0.002);
         assert!(report.control.is_none());
         // Выделение пересекает два оборота по краям, в расчёте остаются девять полных.
-        assert_eq!(report.initial.revolutions, 9);
-        assert_eq!(report.initial.vector, selected);
-        let initial_spread = report.initial.iq_std;
-        let trial_spread = report.with_trial.iq_std;
+        assert_eq!(report.calibration.initial.revolutions, 9);
+        assert_eq!(report.calibration.initial.vector, selected);
+        let initial_spread = report.calibration.initial.iq_std;
+        let trial_spread = report.calibration.with_trial.iq_std;
         // Девять полных оборотов дают выборочное СКО A·√(6/8).
         let sample_factor = (6.0_f64 / 8.0).sqrt();
         assert!(
@@ -4596,6 +4486,7 @@ mod tests {
         ui.click("Рассчитать", 0);
         let report = ui.app.balance.report.as_ref().unwrap();
         for (restored, saved) in report
+            .calibration
             .balance
             .influence
             .components()
@@ -4605,7 +4496,10 @@ mod tests {
             assert!((restored - saved).abs() < 1e-12);
         }
         let control = &report.control.as_ref().unwrap().result;
-        assert!((control.run.vector.amplitude / report.initial.vector.amplitude - 0.125).abs() < 0.002);
+        assert!(
+            (control.run.vector.amplitude / report.calibration.initial.vector.amplitude - 0.125).abs()
+                < 0.002
+        );
         assert_correction(control.trim, 0.5, 20.0);
         let trimmed = Mass {
             grams:     control.trim.mass_g.as_f64(),
@@ -4616,7 +4510,7 @@ mod tests {
         write_parquet(&path_after, &after);
         let after = load_recording(&path_after, None);
         let after = measure_run(&after, &whole_recording(&after), Channel::Ch0).unwrap();
-        assert!(after.vector.amplitude < 0.01 * report.initial.vector.amplitude);
+        assert!(after.vector.amplitude < 0.01 * report.calibration.initial.vector.amplitude);
         let output = ui.frame(Vec::new());
         for label in [
             "Отклик пробного груза",
@@ -5313,7 +5207,7 @@ mod tests {
     }
 
     #[test]
-    fn balance_export_operator_report_one_plane() {
+    fn replay_operator_report_matches_panel_txt_one_plane() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let session = session_rig::write_fixture(dir);
@@ -5321,6 +5215,8 @@ mod tests {
         let json = dir.join(format!("balance-session--{name}.json"));
         let saved = fs::read(&json).unwrap();
         let path = dir.join(format!("balance-session--{name}.txt"));
+        let file = SessionFile::Named(SessionName::parse(name).unwrap());
+        let replay = || report::replay(dir, &file, Mode::OnePlane).unwrap();
         let mut shared = Shared::new();
         shared.recordings = session
             .setup
@@ -5334,6 +5230,7 @@ mod tests {
         assert!(!path.exists());
         let first = export_and_compare_with_clipboard(&mut ui, &path);
         assert_copied_lines(&first, &["Контрольный пуск · 012.parquet · 0.340–0.560 с · ch1"]);
+        assert_eq!(replay().as_bytes(), fs::read(&path).unwrap());
 
         ui.scroll(COPY_RESULT_LABEL, -750.0);
         ui.click("Контрольный пуск 2", 0);
@@ -5341,11 +5238,19 @@ mod tests {
         let second = export_and_compare_with_clipboard(&mut ui, &path);
         assert_copied_lines(&second, &["Контрольный пуск · 013.parquet · 0.360–0.580 с · ch1"]);
         assert_ne!(first, second);
-        assert_eq!(fs::read(json).unwrap(), saved);
+        assert_eq!(fs::read(&json).unwrap(), saved);
+        assert_eq!(replay(), first);
+        ui.click("Обновить сеанс", 0);
+        let updated: Session = file.read(dir, Mode::OnePlane).unwrap();
+        let (index, _) = updated.history.selected_entry().unwrap().unwrap();
+        assert_eq!(index.0, 1);
+        let exported = export_and_compare_with_clipboard(&mut ui, &path);
+        assert_eq!(replay(), exported);
+        assert_eq!(exported, second);
     }
 
     #[test]
-    fn balance_export_operator_report_two_planes() {
+    fn replay_operator_report_matches_panel_txt_two_planes() {
         for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch0)] {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path();
@@ -5355,6 +5260,8 @@ mod tests {
             let saved = serde_json::to_vec(&session).unwrap();
             fs::write(&json, &saved).unwrap();
             let path = dir.join(format!("balance-2planes-session--{name}.txt"));
+            let file = SessionFile::Named(SessionName::parse(name).unwrap());
+            let replay = || report::replay(dir, &file, Mode::TwoPlanes).unwrap();
             let mut shared = Shared::new();
             shared.recordings = session
                 .setup
@@ -5369,13 +5276,14 @@ mod tests {
             ui.scroll("Рассчитать", -200.0);
             assert!(!path.exists());
             let first = export_and_compare_with_clipboard(&mut ui, &path);
+            assert_eq!(replay().as_bytes(), fs::read(&path).unwrap());
 
             ui.scroll(COPY_RESULT_LABEL, -750.0);
             ui.click("Контрольный пуск 2", 0);
             ui.scroll("Контрольный пуск 2", 750.0);
             let second = export_and_compare_with_clipboard(&mut ui, &path);
             assert_ne!(first, second);
-            for (text, entry) in [first, second].iter().zip(&session.history.entries) {
+            for (text, entry) in [&first, &second].into_iter().zip(&session.history.entries) {
                 for (index, (run, channel)) in entry.runs.sources(acquisition).into_iter().enumerate() {
                     assert_copied_lines(
                         text,
@@ -5387,7 +5295,15 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(fs::read(json).unwrap(), saved);
+            assert_eq!(fs::read(&json).unwrap(), saved);
+            assert_eq!(replay(), first);
+            ui.click("Обновить сеанс", 0);
+            let updated: TwoPlaneSession = file.read(dir, Mode::TwoPlanes).unwrap();
+            let (index, _) = updated.history.selected_entry().unwrap().unwrap();
+            assert_eq!(index.0, 1);
+            let exported = export_and_compare_with_clipboard(&mut ui, &path);
+            assert_eq!(replay(), exported);
+            assert_eq!(exported, second);
         }
     }
 

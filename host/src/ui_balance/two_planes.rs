@@ -1,12 +1,16 @@
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::Context as _;
 use eframe::egui;
-use vibro_analysis::balance::influence::{
-    InfluenceMatrix,
-    TrialWeight,
+use vibro_analysis::balance::influence::InfluenceMatrix;
+use vibro_receiver::balancing::ResidualPrediction;
+use vibro_receiver::balancing::report::{
+    CALIBRATION_LABELS,
+    PREDICTION_HINT,
+    TwoPlaneControlResult as ControlResult,
+    matrix_conditioning_text,
+    two_plane_text,
 };
 use vibro_receiver::balancing::session::{
     Acquisition,
@@ -23,13 +27,6 @@ use vibro_receiver::balancing::session::{
     check_distinct,
     installed_weights,
 };
-use vibro_receiver::balancing::uncertainty::TrialResponse;
-use vibro_receiver::balancing::{
-    ResidualPrediction,
-    TwoPlaneBalance,
-    TwoPlaneControl,
-    TwoPlaneMeasurements,
-};
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
 
@@ -37,7 +34,6 @@ use super::controls::{
     DraftControl,
     History,
     InstalledFields,
-    PREDICTION_HINT,
     PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
     TRANSFER_PREVIEW_STATUS,
@@ -45,15 +41,12 @@ use super::controls::{
     recommended_load,
     show_prediction_preview,
     show_residual_comparison,
-    write_control_residual,
-    write_installed_loads,
 };
 use super::sessions::{
     Action,
     Picker,
 };
 use super::{
-    LOAD_ANGLE_CONVENTION,
     PanelRun,
     RunAction,
     RunChannels,
@@ -67,17 +60,12 @@ use super::{
     show_status,
     show_trial_response,
     trial_fields,
-    trial_response_text,
-    write_influence_coefficient,
-    write_run_iq_intervals,
 };
 use crate::recording::Shared;
 use crate::ui_polar::{
     ControlVectors,
     draw_balance_polar,
 };
-
-const CALIBRATION_LABELS: [&str; 3] = ["Начальный", "Пробный 1", "Пробный 2"];
 
 #[derive(Default)]
 struct RunSlots {
@@ -174,16 +162,9 @@ impl From<RunRefs> for RunSlots {
 }
 
 struct Report {
-    setup:        TwoPlaneSetup,
-    balance:      TwoPlaneBalance,
-    measurements: TwoPlaneMeasurements,
-    weights:      [TrialWeight; 2],
-    control:      Option<DraftControl<ControlResult, 2>>,
-}
-
-struct ControlResult {
-    measured: TwoPlaneControl,
-    expected: Option<[ResidualPrediction; 2]>,
+    setup:       TwoPlaneSetup,
+    calibration: TwoPlaneCalibration,
+    control:     Option<DraftControl<ControlResult, 2>>,
 }
 
 #[derive(Default)]
@@ -244,7 +225,7 @@ impl Panel {
         let mut report =
             Report::calibrate(setup, &source, self.influence).inspect_err(|_| self.report = None)?;
         report.measure_draft(&source, installed)?;
-        self.influence = Some(report.balance.influence);
+        self.influence = Some(report.calibration.balance.influence);
         self.report = Some(report);
         Ok(())
     }
@@ -282,7 +263,7 @@ impl Panel {
             name,
             &TwoPlaneSession {
                 setup,
-                influence: report.balance.influence.components(),
+                influence: report.calibration.balance.influence.components(),
                 history: self.history.snapshot(),
             },
         )
@@ -491,7 +472,7 @@ impl Panel {
                             });
                         }
                     }
-                    control.show_residuals(ui, report.measurements.initial);
+                    control.show_residuals(ui, report.calibration.measurements.initial);
                     for (support, ((source, channel), run)) in runs
                         .sources(acquisition)
                         .into_iter()
@@ -501,7 +482,12 @@ impl Panel {
                         let label = format!("Опора {}", support + 1);
                         show_saturation_warning(ui, &label, source, channel, run);
                         show_iq_warning(ui, &label, run);
-                        show_rpm_warning(ui, &label, Some(report.measurements.initial[support].rpm), run);
+                        show_rpm_warning(
+                            ui,
+                            &label,
+                            Some(report.calibration.measurements.initial[support].rpm),
+                            run,
+                        );
                     }
                 },
                 |ui, control| control.show_trim(ui),
@@ -516,11 +502,7 @@ impl Report {
         source: &RunSource<'_>,
         saved: Option<InfluenceMatrix>,
     ) -> anyhow::Result<Self> {
-        let TwoPlaneCalibration {
-            measurements,
-            weights,
-            balance,
-        } = setup.calibrate(saved, |run| {
+        let calibration = setup.calibrate(saved, |run| {
             // При сверке нужны данные с диска, где Parquet могли заменить под тем же именем.
             if saved.is_some() {
                 run.recording_parquet(source.dir)
@@ -530,9 +512,7 @@ impl Report {
         })?;
         Ok(Self {
             setup,
-            balance,
-            measurements,
-            weights,
+            calibration,
             control: None,
         })
     }
@@ -564,25 +544,7 @@ impl Report {
         installed: Option<&Installed<2>>,
     ) -> anyhow::Result<ControlResult> {
         let control = runs.measure(acquisition, |run| run.recording(source.dir, source.shared))?;
-        let influence = self.balance.influence;
-        let measured = self.measurements.trim(control, self.weights, influence)?;
-        let expected = installed
-            .map(|[first, second]| -> anyhow::Result<_> {
-                let installed = [installed_weights(first)?, installed_weights(second)?];
-                self.measurements
-                    .predict_control(self.weights, influence, installed.each_ref().map(Vec::as_slice))
-                    .context("Прогноз контрольного пуска")
-            })
-            .transpose()?;
-        Ok(ControlResult { measured, expected })
-    }
-
-    fn matrix_conditioning_text(&self) -> String {
-        let diag = self.balance.diagnostics;
-        format!(
-            "Обусловленность матрицы κ_F = {:.2} · {}",
-            diag.condition_number, diag.quality
-        )
+        ControlResult::evaluate(&self.calibration, control, installed)
     }
 
     fn operator_text(
@@ -590,97 +552,13 @@ impl Report {
         history: &History<RunRefs, Installed<2>, ControlResult>,
         sessions: &Picker,
     ) -> String {
-        let mut text = format!("Двухплоскостная балансировка\n{LOAD_ANGLE_CONVENTION}\n");
-        writeln!(text, "{}", self.matrix_conditioning_text()).unwrap();
-        if let Some(warning) = self.balance.diagnostics.matrix_warning() {
-            writeln!(text, "{warning}").unwrap();
-        }
-        for (i, correction) in self.balance.correction.into_iter().enumerate() {
-            writeln!(text, "Корректирующий груз в плоскости {} · {correction}°", i + 1).unwrap();
-            writeln!(text, "{}", self.balance.uncertainty[i]).unwrap();
-        }
-        for (support, row) in self.balance.influence.components().into_iter().enumerate() {
-            for (plane, coefficient) in row.into_iter().enumerate() {
-                let label = format!(
-                    "Коэффициент влияния · опора {}, плоскость {}",
-                    support + 1,
-                    plane + 1
-                );
-                write_influence_coefficient(&mut text, &label, coefficient);
-            }
-        }
-        writeln!(text, "{}", sessions.calibration_source(Mode::TwoPlanes)).unwrap();
-        writeln!(text, "Калибровочные пуски").unwrap();
-        let acquisition = self.setup.acquisition;
-        let [trial1, trial2] = &self.measurements.trials;
-        let measurements = [&self.measurements.initial, trial1, trial2];
-        let [load1, load2] = self.setup.trials;
-        let trial_loads = [None, Some((1, load1)), Some((2, load2))];
-        for (((label, runs), measured), trial_load) in CALIBRATION_LABELS
-            .into_iter()
-            .zip(&self.setup.calibration)
-            .zip(measurements)
-            .zip(trial_loads)
-        {
-            if let Some((plane, load)) = trial_load {
-                writeln!(text, "Пробный груз в плоскости {plane} · {load}").unwrap();
-            }
-            for (i, ((run, channel), measurement)) in
-                runs.sources(acquisition).into_iter().zip(measured).enumerate()
-            {
-                write_run_iq_intervals(
-                    &mut text,
-                    &format!("{label} · опора {}", i + 1),
-                    run,
-                    channel,
-                    measurement,
-                );
-            }
-        }
-        let [_, trial_roles @ ..] = CALIBRATION_LABELS;
-        for (role, runs) in trial_roles.into_iter().zip(&self.measurements.trials) {
-            for (i, (initial, with_trial)) in self.measurements.initial.iter().zip(runs).enumerate() {
-                let response = TrialResponse::between(initial, with_trial);
-                let line = trial_response_text(&format!("{role} · опора {}", i + 1), &response);
-                writeln!(text, "{line}").unwrap();
-            }
-        }
-        let control = history
-            .selected()
-            .map(|(entry, result)| (&entry.runs, Some(&entry.installed), result))
-            .or_else(|| {
-                let (runs, draft) = self.setup.control.as_ref().zip(self.control.as_ref())?;
-                Some((runs, draft.installed.as_ref(), &draft.result))
-            });
-        if let Some((runs, installed, result)) = control {
-            for (i, (run, channel)) in runs.sources(acquisition).into_iter().enumerate() {
-                let support = i + 1;
-                let initial = &self.measurements.initial[i];
-                let vectors = result.vectors(i);
-                write_run_iq_intervals(
-                    &mut text,
-                    &format!("Контрольный пуск · опора {support}"),
-                    run,
-                    channel,
-                    vectors.measured,
-                );
-                write_control_residual(
-                    &mut text,
-                    Some(support),
-                    initial,
-                    vectors.measured,
-                    vectors.expected,
-                );
-            }
-            write_installed_loads(&mut text, installed);
-            if result.expected.is_none() {
-                writeln!(text, "{PREDICTION_HINT}").unwrap();
-            }
-            for (i, trim) in result.measured.trim.into_iter().enumerate() {
-                writeln!(text, "Докоррекция в плоскости {} · {trim}°", i + 1).unwrap();
-                writeln!(text, "{}", result.measured.uncertainty[i]).unwrap();
-            }
-        }
+        let control = history.report_control(self.setup.control.as_ref().zip(self.control.as_ref()));
+        let mut text = two_plane_text(
+            &self.setup,
+            &self.calibration,
+            &sessions.calibration_source(Mode::TwoPlanes),
+            control,
+        );
         history.write_adjacent_comparison(&mut text, |control| control.measured.runs);
         text
     }
@@ -695,21 +573,26 @@ impl Report {
     ) -> bool {
         ui.separator();
         let selected = history.selected();
-        let diag = self.balance.diagnostics;
+        let TwoPlaneCalibration {
+            balance,
+            measurements,
+            ..
+        } = &self.calibration;
+        let diag = balance.diagnostics;
         ui.horizontal_wrapped(|ui| {
-            ui.label(self.matrix_conditioning_text());
+            ui.label(matrix_conditioning_text(balance));
             result_buttons(ui, self);
             ui.toggle_value(&mut preview.open, "Прогноз остатка 1×");
         });
         if let Some(warning) = diag.matrix_warning() {
             ui.colored_label(ui.visuals().warn_fg_color, warning);
         }
-        for (i, correction) in self.balance.correction.into_iter().enumerate() {
+        for (i, correction) in balance.correction.into_iter().enumerate() {
             ui.strong(format!(
                 "Корректирующий груз в плоскости {} · {correction}°",
                 i + 1
             ));
-            ui.label(self.balance.uncertainty[i].to_string());
+            ui.label(balance.uncertainty[i].to_string());
         }
         ui.small("Снимите пробный груз перед установкой коррекции.");
         let transferred = if preview.open
@@ -731,7 +614,7 @@ impl Report {
         let draft = self.control.as_ref().map(|draft| &draft.result);
         if let Some(control) = draft {
             ui.strong("Черновик контрольного пуска");
-            control.show_residuals(ui, self.measurements.initial);
+            control.show_residuals(ui, measurements.initial);
             control.show_trim(ui);
         }
         egui::Grid::new("balance_two_plane_vectors").show(ui, |ui| {
@@ -753,12 +636,12 @@ impl Report {
         });
         ui.collapsing("Векторы пусков 1×", |ui| {
             let [initial, trial1, trial2] = CALIBRATION_LABELS;
-            for (support, initial_run) in self.measurements.initial.iter().enumerate() {
+            for (support, initial_run) in measurements.initial.iter().enumerate() {
                 ui.strong(format!("Опора {}", support + 1));
                 let calibration = [
                     (initial, initial_run),
-                    (trial1, &self.measurements.trials[0][support]),
-                    (trial2, &self.measurements.trials[1][support]),
+                    (trial1, &measurements.trials[0][support]),
+                    (trial2, &measurements.trials[1][support]),
                 ];
                 let controls = history
                     .results()
@@ -771,7 +654,7 @@ impl Report {
                 draw_balance_polar(ui, &calibration, control, controls);
             }
         });
-        history.show_amplitudes(ui, self.measurements.initial, |control| control.measured.runs);
+        history.show_amplitudes(ui, measurements.initial, |control| control.measured.runs);
         transferred
     }
 
@@ -782,6 +665,7 @@ impl Report {
     ) -> Option<(Installed<2>, [ResidualPrediction; 2])> {
         if ui.button(PREFILL_PREVIEW_LABEL).clicked() {
             let installed = self
+                .calibration
                 .balance
                 .correction
                 .map(|correction| recommended_load(correction).into_iter().collect());
@@ -795,17 +679,20 @@ impl Report {
         let predicted = loads.parse().and_then(|installed| {
             let [first, second] = &installed;
             let weights = [installed_weights(first)?, installed_weights(second)?];
-            let predictions = self.measurements.predict_control(
-                self.weights,
-                self.balance.influence,
+            let calibration = &self.calibration;
+            let predictions = calibration.measurements.predict_control(
+                calibration.weights,
+                calibration.balance.influence,
                 weights.each_ref().map(Vec::as_slice),
             )?;
             Ok((installed, predictions))
         });
         match predicted {
             Ok((installed, predictions)) => {
-                for (i, (prediction, initial)) in
-                    predictions.into_iter().zip(self.measurements.initial).enumerate()
+                for (i, (prediction, initial)) in predictions
+                    .into_iter()
+                    .zip(self.calibration.measurements.initial)
+                    .enumerate()
                 {
                     show_prediction_preview(prediction, ui, Some(i + 1), initial.vector.amplitude);
                 }
@@ -822,7 +709,13 @@ impl Report {
     }
 }
 
-impl ControlResult {
+trait ShowControlResult {
+    fn vectors(&self, support: usize) -> ControlVectors<'_>;
+    fn show_residuals(&self, ui: &mut egui::Ui, initial: [RunMeasurement; 2]);
+    fn show_trim(&self, ui: &mut egui::Ui);
+}
+
+impl ShowControlResult for ControlResult {
     fn vectors(&self, support: usize) -> ControlVectors<'_> {
         ControlVectors {
             measured: &self.measured.runs[support],

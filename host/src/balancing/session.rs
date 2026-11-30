@@ -106,6 +106,10 @@ impl SessionFile {
         }
     }
 
+    pub fn calibration_source(&self, mode: Mode) -> String {
+        format!("Источник калибровки · {}", self.label(mode))
+    }
+
     pub fn read<T: DeserializeOwned>(&self, dir: &Path, mode: Mode) -> anyhow::Result<T> {
         let path = dir.join(self.filename(mode));
         let json = fs::read(&path).with_context(|| format!("не удалось открыть {}", path.display()))?;
