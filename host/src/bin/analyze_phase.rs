@@ -16,7 +16,6 @@ use clap::{
     ValueEnum,
 };
 use vibro_receiver::balancing::uncertainty::RunIqIntervals;
-use vibro_receiver::capture_summary::CaptureSummary;
 use vibro_receiver::order_tracking::Channel;
 #[cfg(test)]
 use vibro_receiver::recording_file;
@@ -26,6 +25,7 @@ use vibro_receiver::recording_file::{
     Selection,
     try_load_recording,
 };
+use vibro_receiver::run_estimate::capture::verified_capture_ranges;
 use vibro_receiver::run_estimate::{
     MAX_RPM_CV,
     MIN_REVOLUTIONS,
@@ -83,7 +83,7 @@ struct Cli {
     #[arg(long)]
     list_windows: bool,
 
-    /// Показать 1× каждого полного оборота и его расстояние до среднего IQ окна.
+    /// Показать 1× каждого полного оборота, расстояние до среднего IQ и сравнение половин окна.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
 
@@ -137,15 +137,12 @@ fn parse_window_ticks(arg: &str) -> anyhow::Result<TickWindow> {
 impl TickWindow {
     fn selection(self, rec: &Recording) -> anyhow::Result<Selection> {
         let capture = rec.capture.as_ref().context("в записи нет журнала захвата")?;
-        let ranges = CaptureSummary::new(capture, &rec.samples)
-            .verified_ranges()
-            .map_err(anyhow::Error::msg)?;
+        let ranges = verified_capture_ranges(&rec.samples, capture).map_err(anyhow::Error::msg)?;
         let Self { from, to } = self;
         anyhow::ensure!(
             ranges
-                .rows
                 .iter()
-                .any(|row| row.range.ticks.contains(&from) && row.range.ticks.contains(&to)),
+                .any(|range| range.contains(&from) && range.contains(&to)),
             "окно {from}–{to} должно целиком находиться в одном подтверждённом участке захвата"
         );
         let start = rec.samples[0].tick;
@@ -392,6 +389,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 }
                 if let Some(step) = RunRevolution::largest_phase_step(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {step}")?;
+                }
+                if let Some(halves) = RunRevolution::half_window_iq(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {halves}")?;
                 }
                 let farthest = RunRevolution::farthest_from_mean(&analysis.revolutions);
                 for revolution in &analysis.revolutions {
@@ -1148,6 +1148,40 @@ mod tests {
         assert_eq!(step.bounds.t_from, revolutions[0].bounds.t_from);
         assert_eq!(step.bounds.t_to, revolutions[1].bounds.t_to);
         assert_eq!(step.change.as_f64(), -1.0);
+    }
+
+    #[test]
+    fn run_half_window_iq_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        for odd in [false, true] {
+            let rec = steady_rig::recording_with_half_window_iq(odd);
+            write_parquet(&dir.path().join(&rec.filename), &rec);
+            for (channel, constant) in [("ch0", true), ("ch1", false)] {
+                let cli = Cli::try_parse_from([
+                    "analyze-phase",
+                    "1",
+                    "--dir",
+                    dir.path().to_str().unwrap(),
+                    "--channel",
+                    channel,
+                    "--list-revolutions",
+                ])
+                .unwrap();
+                let mut out = Vec::new();
+                assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+                let out = String::from_utf8(out).unwrap();
+                let mut rows = out
+                    .lines()
+                    .filter_map(|row| row.strip_prefix("  1  "))
+                    .filter(|row| row.starts_with("Средние векторы 1× по половинам окна"));
+                steady_rig::assert_half_window_iq_row(rows.next().expect(&out), constant);
+                assert_eq!(rows.next(), None, "{out}");
+                assert_eq!(
+                    out.lines().filter(|row| row.starts_with("  1  оборот ")).count(),
+                    if odd { 9 } else { 8 }
+                );
+            }
+        }
     }
 
     #[test]

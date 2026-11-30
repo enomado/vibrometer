@@ -1,4 +1,5 @@
 //! Сводка целостности по всей записи для панели и CLI.
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{
     BTreeMap,
@@ -43,6 +44,7 @@ use crate::run_estimate::capture::{
     frame_gap_resumes,
     journal_cuts,
     journal_spans,
+    keyphasor_ticks_in_range,
     period_spans,
     sample_chunks_with_gaps,
     sample_rate_from_intervals,
@@ -89,11 +91,16 @@ impl<'a> CaptureSummary<'a> {
         periods(self.capture, self.samples)
     }
 
-    pub fn epoch_keyphasor_stats(&self, ticks: &[u64]) -> EpochKeyphasorStats {
+    fn sorted_keyphasor_ticks<'t>(&self, ticks: &'t [u64]) -> Cow<'t, [u64]> {
         let mut ticks = keyphasor_ticks(self.samples, ticks);
         if !ticks.is_sorted() {
             ticks.to_mut().sort_unstable();
         }
+        ticks
+    }
+
+    pub fn epoch_keyphasor_stats(&self, ticks: &[u64]) -> EpochKeyphasorStats {
+        let ticks = self.sorted_keyphasor_ticks(ticks);
         let marks_in = |span: Range<u64>| {
             let from = ticks.partition_point(|tick| *tick < span.start);
             let rest = &ticks[from..];
@@ -253,8 +260,9 @@ impl<'a> CaptureSummary<'a> {
         Ok(rows)
     }
 
-    pub fn verified_ranges(&self) -> Result<VerifiedRanges, CaptureIssue> {
+    pub fn verified_ranges(&self, ticks: &[u64]) -> Result<VerifiedRanges, CaptureIssue> {
         let ranges = verified_capture_ranges_with_settings(self.samples, self.capture)?;
+        let ticks = self.sorted_keyphasor_ticks(ticks);
         let duration_ticks: u64 = ranges
             .iter()
             .map(|range| range.ticks.end() - range.ticks.start())
@@ -273,6 +281,7 @@ impl<'a> CaptureSummary<'a> {
                         t_from: (*range.ticks.start() - self.recording_ticks.start) as f64 / SYSTIMER_HZ,
                         t_to:   (*range.ticks.end() - self.recording_ticks.start) as f64 / SYSTIMER_HZ,
                     },
+                    keyphasor_count: keyphasor_ticks_in_range(&ticks, &range.ticks).len(),
                     range,
                 }
             })
@@ -367,8 +376,9 @@ fn verified_duration_label(duration_ticks: u64, total_ticks: u64, scope: &str) -
 }
 
 pub struct VerifiedRangeRow {
-    pub window: Selection,
-    pub range:  VerifiedCaptureRange,
+    pub window:          Selection,
+    pub range:           VerifiedCaptureRange,
+    pub keyphasor_count: usize,
 }
 
 impl VerifiedRangeRow {
@@ -409,9 +419,10 @@ impl fmt::Display for VerifiedRangeRow {
             range.sample_rate,
         )?;
         match range.actual_sample_rate() {
-            Some(rate) => write!(f, "фактически {rate} Гц"),
-            None => f.write_str("фактическая частота неизвестна"),
+            Some(rate) => write!(f, "фактически {rate} Гц")?,
+            None => f.write_str("фактическая частота неизвестна")?,
         }
+        write!(f, " · меток оборота {}", self.keyphasor_count)
     }
 }
 

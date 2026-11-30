@@ -685,22 +685,22 @@ fn verified_ranges_splits_at_the_frame_gap_and_epoch_and_measures_actual_rate() 
             "Сэмплы в подтверждённых участках · 11 · вне участков · 2".to_string(),
             "Непрерывные подтверждённые участки · 4".to_string(),
             format!(
-                "0.000501–0.001503 с · тики сэмплов {}–{} · PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц · сэмплов 3",
+                "0.000501–0.001503 с · тики сэмплов {}–{} · PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц · меток оборота 0 · сэмплов 3",
                 BASE + 8016,
                 BASE + 24_048
             ),
             format!(
-                "0.002191–0.003193 с · тики сэмплов {}–{} · PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц · сэмплов 3",
+                "0.002191–0.003193 с · тики сэмплов {}–{} · PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц · меток оборота 0 · сэмплов 3",
                 BASE + 35_056,
                 BASE + 51_088
             ),
             format!(
-                "0.004000–0.006994 с · тики сэмплов {}–{} · PGA ×8 · номинал 1000 Гц · фактически 1002.004 Гц · сэмплов 4",
+                "0.004000–0.006994 с · тики сэмплов {}–{} · PGA ×8 · номинал 1000 Гц · фактически 1002.004 Гц · меток оборота 0 · сэмплов 4",
                 BASE + 64_000,
                 BASE + 111_904
             ),
             format!(
-                "0.011000–0.011000 с · тики сэмплов {tick}–{tick} · PGA ×8 · номинал 1000 Гц · фактическая частота неизвестна · сэмплов 1",
+                "0.011000–0.011000 с · тики сэмплов {tick}–{tick} · PGA ×8 · номинал 1000 Гц · фактическая частота неизвестна · меток оборота 0 · сэмплов 1",
                 tick = BASE + 176_000
             ),
         ]
@@ -731,6 +731,17 @@ fn capture_verified_range_end_reason_cli() {
         write_parquet(&path, &rec);
         let out = read_capture_summary(dir.path());
         capture_rig::assert_verified_range_end_rows(out.lines().map(str::trim), &expected);
+    }
+}
+
+#[test]
+fn verified_range_keyphasor_count_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    for rec in capture_rig::verified_range_keyphasor_count_cases() {
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        capture_rig::assert_verified_range_keyphasor_counts(out.lines().map(str::trim));
     }
 }
 

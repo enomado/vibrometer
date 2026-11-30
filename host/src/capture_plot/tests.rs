@@ -724,19 +724,19 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
             "0.000500–0.019500",
             BASE + 8000,
             first_missing - 8000,
-            "PGA ×2 · номинал 2000 Гц · фактически 2000.000 Гц",
+            "PGA ×2 · номинал 2000 Гц · фактически 2000.000 Гц · меток оборота 0",
         ),
         (
             "0.021000–0.239500",
             first_missing + 16000,
             BOUNDARY - 8000,
-            "PGA ×2 · номинал 2000 Гц · фактически 2000.000 Гц",
+            "PGA ×2 · номинал 2000 Гц · фактически 2000.000 Гц · меток оборота 10",
         ),
         (
             "0.240000–0.479000",
             BOUNDARY,
             END - 16000,
-            "PGA ×8 · номинал 1000 Гц · фактически 1000.000 Гц",
+            "PGA ×8 · номинал 1000 Гц · фактически 1000.000 Гц · меток оборота 12",
         ),
     ] {
         assert_shown(
@@ -810,19 +810,19 @@ fn capture_plot_verified_ranges_show_actual_sample_rate() {
             "0.000000–0.001503",
             BASE,
             BASE + 3 * first_step,
-            "PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц",
+            "PGA ×2 · номинал 2000 Гц · фактически 1996.008 Гц · меток оборота 0",
         ),
         (
             "0.004000–0.007992",
             second,
             second + 4 * second_step,
-            "PGA ×8 · номинал 1000 Гц · фактически 1002.004 Гц",
+            "PGA ×8 · номинал 1000 Гц · фактически 1002.004 Гц · меток оборота 0",
         ),
         (
             "0.011000–0.011000",
             singleton,
             singleton,
-            "PGA ×8 · номинал 1000 Гц · фактическая частота неизвестна",
+            "PGA ×8 · номинал 1000 Гц · фактическая частота неизвестна · меток оборота 0",
         ),
     ] {
         assert_shown(
@@ -1479,6 +1479,44 @@ fn run_rpm_extrema_navigation() {
 }
 
 #[test]
+fn run_half_window_iq_panel() {
+    for odd in [false, true] {
+        let rec = parquet_round_trip(&steady_rig::recording_with_half_window_iq(odd));
+        let window = rec.selection.as_ref().unwrap();
+        let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+        for (channel, constant) in [(Channel::Ch0, true), (Channel::Ch1, false)] {
+            let (app, output) = render_with_chart(
+                rec.clone(),
+                false,
+                &["Обороты в оценке 1×"],
+                |chart| {
+                    chart.open_run(
+                        crate::strip::RunPreview {
+                            window: window.clone(),
+                            channel,
+                        },
+                        duration,
+                    );
+                },
+            );
+            let mut rows = text_shapes(&output)
+                .map(|shape| shape.galley.text())
+                .filter(|row| row.starts_with("Средние векторы 1× по половинам окна"));
+            steady_rig::assert_half_window_iq_row(rows.next().expect("сравнение половин окна"), constant);
+            assert_eq!(rows.next(), None);
+            let estimate = app.run_estimate.as_ref().unwrap();
+            let (run, _) = estimate.result.as_ref().unwrap();
+            assert_eq!(run.revolutions, if odd { 9 } else { 8 });
+            if odd && !constant {
+                let mean = run.vector.to_complex();
+                assert!((mean.re - 400.0 / 9.0).abs() < 0.25, "{mean}");
+                assert!((mean.im - 2400.0 / 9.0).abs() < 0.25, "{mean}");
+            }
+        }
+    }
+}
+
+#[test]
 fn revolution_iq_distance_navigation() {
     let rec = parquet_round_trip(&steady_rig::recording_with_revolution_iq_outlier());
     let selection = rec.selection.clone().unwrap();
@@ -1629,6 +1667,20 @@ fn capture_verified_range_end_reason_panel() {
         capture_rig::assert_verified_range_end_rows(
             text_shapes(&output).map(|shape| shape.galley.text()),
             &expected,
+        );
+    }
+}
+
+#[test]
+fn verified_range_keyphasor_count_panel() {
+    for rec in capture_rig::verified_range_keyphasor_count_cases() {
+        let (_, output) = render(
+            parquet_round_trip(&rec),
+            false,
+            &[SUMMARY_TITLE, VERIFIED_RANGES_TITLE],
+        );
+        capture_rig::assert_verified_range_keyphasor_counts(
+            text_shapes(&output).map(|shape| shape.galley.text()),
         );
     }
 }

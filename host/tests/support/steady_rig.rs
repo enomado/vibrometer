@@ -200,6 +200,65 @@ pub(super) fn recording_with_largest_phase_step() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_half_window_iq(odd: bool) -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.selection = Some(Selection {
+        t_from: 0.025,
+        t_to:   if odd { 0.22 } else { 0.213 },
+    });
+    // Полные обороты начинаются с 0,04 с. На CH0 сигнал постоянен,
+    // на CH1 вторая половина сдвинута на 90°, а центральный оборот
+    // нечётного окна имеет отдельный вектор −2000 + j0 LSB.
+    for sample in &mut rec.samples {
+        let tick = sample.tick - BASE;
+        let angle = TAU * (tick % FAST_REV) as f64 / FAST_REV as f64;
+        let signal = match tick / FAST_REV {
+            0..=5 => 600.0 * angle.cos(),
+            6 if odd => -2000.0 * angle.cos(),
+            _ => 600.0 * angle.sin(),
+        };
+        sample.ch1 = AdcCount(signal.round() as i32);
+    }
+    rec
+}
+
+#[allow(dead_code)] // Численный оракул для панели и analyze_phase.
+pub(super) fn assert_half_window_iq_row(row: &str, constant: bool) {
+    let mut parts = row.split(" · ");
+    assert_eq!(parts.next(), Some("Средние векторы 1× по половинам окна"));
+    assert_eq!(parts.next(), Some("по 4 полных оборотов"));
+    let expected = if constant {
+        [(1200.0, 0.6_f64.to_degrees()); 2]
+    } else {
+        [(600.0, 0.0), (600.0, 90.0)]
+    };
+    for (label, (amp, phase)) in ["первая ", "вторая "].into_iter().zip(expected) {
+        let (actual_amp, actual_phase) = parts
+            .next()
+            .unwrap()
+            .strip_prefix(label)
+            .unwrap()
+            .split_once(" LSB при PGA 1 @ ")
+            .unwrap();
+        assert!((actual_amp.parse::<f64>().unwrap() - amp).abs() < 0.25, "{row}");
+        let delta = actual_phase.strip_suffix('°').unwrap().parse::<f64>().unwrap() - phase;
+        assert!(((delta + 180.0).rem_euclid(360.0) - 180.0).abs() < 0.05, "{row}");
+    }
+    let actual = parts
+        .next()
+        .unwrap()
+        .strip_prefix("модуль разности ")
+        .unwrap()
+        .strip_suffix(" LSB при PGA 1")
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    let distance = if constant { 0.0 } else { 600.0 * 2.0_f64.sqrt() };
+    assert!((actual - distance).abs() < 0.3, "{row}");
+    assert_eq!(parts.next(), None);
+}
+
 // Границы оборотов при 3000 об/мин идут через 20 мс от начала записи.
 #[allow(dead_code)] // Строки в отчётах CLI и приёмника.
 pub(super) const PARTIAL_WINDOW_CASES: [(Selection, &str); 3] = [

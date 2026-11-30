@@ -379,7 +379,7 @@ impl std::fmt::Display for RunPhaseStep {
     }
 }
 
-/// Евклидово расстояние до среднего IQ-вектора окна в LSB при PGA 1.
+/// Евклидово расстояние между IQ-векторами в LSB при PGA 1.
 pub struct IqDistance(f64);
 
 impl std::fmt::Display for IqDistance {
@@ -388,7 +388,58 @@ impl std::fmt::Display for IqDistance {
     }
 }
 
+pub struct RunHalfWindowIq {
+    revolutions_per_half: usize,
+    first:                VibroVector,
+    second:               VibroVector,
+    distance:             IqDistance,
+}
+
+impl std::fmt::Display for RunHalfWindowIq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Средние векторы 1× по половинам окна · по {} полных оборотов",
+            self.revolutions_per_half
+        )?;
+        for (label, vector) in [("первая", self.first), ("вторая", self.second)] {
+            write!(f, " · {label} {:.6} LSB при PGA 1 @ ", vector.amplitude)?;
+            if vector.amplitude > 0.0 {
+                write!(f, "{:.6}°", vector.phase_deg().rem_euclid(360.0))?;
+            } else {
+                f.write_str("фаза неопределённа")?;
+            }
+        }
+        write!(f, " · модуль разности {}", self.distance)
+    }
+}
+
 impl RunRevolution {
+    /// Сравниваем равные половины хронологического списка. Средний оборот
+    /// нечётного окна остаётся в общей оценке, но не входит в сравнение.
+    pub fn half_window_iq(revolutions: &[Self]) -> Option<RunHalfWindowIq> {
+        let half = revolutions.len() / 2;
+        if half == 0 {
+            return None;
+        }
+        let mean = |half_window: &[Self]| {
+            half_window
+                .iter()
+                .map(|revolution| revolution.vector.to_complex())
+                .reduce(|a, b| a + b)
+                .unwrap()
+                / half as f64
+        };
+        let first = mean(&revolutions[..half]);
+        let second = mean(&revolutions[revolutions.len() - half..]);
+        Some(RunHalfWindowIq {
+            revolutions_per_half: half,
+            first:                VibroVector::from_complex(first),
+            second:               VibroVector::from_complex(second),
+            distance:             IqDistance((second - first).norm()),
+        })
+    }
+
     /// Полные обороты оценки передаются в порядке времени.
     pub fn largest_rpm_step(revolutions: &[Self]) -> Option<RunRpmStep> {
         // max_by выбирает последний из равных. Обратный обход сохраняет раннюю пару.

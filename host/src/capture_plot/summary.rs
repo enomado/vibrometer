@@ -253,7 +253,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                     boundary = Some(mark.from..mark.to);
                 }
             }
-            let verified = summary.verified_ranges();
+            let verified = summary.verified_ranges(&view.kp_ticks);
             let mut selection = match &verified {
                 Ok(ranges) => {
                     ui.label(ranges.duration_label());

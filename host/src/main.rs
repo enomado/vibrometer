@@ -392,6 +392,9 @@ impl ViewedRunEstimate {
             {
                 focused = Some(step.bounds);
             }
+            if let Some(halves) = RunRevolution::half_window_iq(revolutions) {
+                ui.label(halves.to_string());
+            }
             ui.small("Амплитуда в LSB при PGA 1");
             let row_height = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::both()

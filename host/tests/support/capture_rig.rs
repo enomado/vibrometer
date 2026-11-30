@@ -475,6 +475,54 @@ pub(super) fn assert_verified_range_end_rows<'a>(
     assert_eq!(rows.next(), None);
 }
 
+#[allow(dead_code)] // Общий сценарий сводки захвата для панели и CLI.
+pub(super) fn verified_range_keyphasor_count_cases() -> [Recording; 2] {
+    let mut rec = recording_with_gain_change();
+    let missing_tick = BASE + 24_000;
+    rec.samples.retain(|sample| sample.tick != missing_tick);
+    rec.capture.as_mut().unwrap().frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    BASE + 16_000,
+        after_tick:     BASE + 32_000,
+    }]);
+
+    let mut legacy = rec.clone();
+    legacy.kp_ticks.clear();
+    for sample in &mut legacy.samples {
+        if [BASE, BASE + 16_000, END].contains(&sample.tick) {
+            sample.flags = Sample::KEYPHASOR_FLAG;
+        }
+    }
+    rec.kp_ticks = vec![
+        BASE - 1,
+        BASE,
+        BASE + 16_000,
+        missing_tick,
+        BOUNDARY - 1,
+        END,
+        END + 1,
+    ];
+    [rec, legacy]
+}
+
+#[allow(dead_code)] // Общая проверка строк панели и CLI.
+pub(super) fn assert_verified_range_keyphasor_counts<'a>(rows: impl Iterator<Item = &'a str>) {
+    let mut rows = rows.filter(|row| {
+        row.as_bytes().first().is_some_and(u8::is_ascii_digit) && row.contains(" · тики сэмплов ")
+    });
+    for (from, to, count) in [
+        (BASE, BASE + 16_000, "2"),
+        (BASE + 32_000, BOUNDARY - 8_000, "0"),
+        (BOUNDARY, END, "1"),
+    ] {
+        let row = rows.next().expect("строка подтверждённого участка");
+        assert!(row.contains(&format!(" · тики сэмплов {from}–{to} · ")), "{row}");
+        let (_, counts) = row.split_once(" · меток оборота ").expect("число меток оборота");
+        assert_eq!(counts.split(" · ").next(), Some(count), "{row}");
+    }
+    assert_eq!(rows.next(), None);
+}
+
 #[allow(dead_code)] // Сценарий используется в тестах панели и CLI.
 pub(super) fn recording_with_epoch_keyphasor_counts() -> Recording {
     let mut rec = recording_with_capture_pauses();

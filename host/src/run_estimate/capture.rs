@@ -502,10 +502,15 @@ impl CaptureSegment<'_> {
 
     /// На входе строго возрастающие тики меток всей записи.
     pub(super) fn keyphasor_ticks<'a>(&self, ticks: &'a [u64]) -> &'a [u64] {
-        let from = ticks.partition_point(|&tick| tick < self.samples[0].tick);
-        let to = ticks.partition_point(|&tick| tick <= self.samples.last().unwrap().tick);
-        &ticks[from..to]
+        keyphasor_ticks_in_range(ticks, &self.ticks())
     }
+}
+
+/// Срез отсортированных меток между крайними сэмплами участка включительно.
+pub(crate) fn keyphasor_ticks_in_range<'a>(ticks: &'a [u64], range: &RangeInclusive<u64>) -> &'a [u64] {
+    let from = ticks.partition_point(|tick| tick < range.start());
+    let to = ticks.partition_point(|tick| tick <= range.end());
+    &ticks[from..to]
 }
 
 /// Области поиска между границами покрытия, периода и всеми известными

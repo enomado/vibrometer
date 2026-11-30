@@ -44,7 +44,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
     }
     let marks = summary.epoch_keyphasor_stats(&rec.kp_ticks);
     let epoch_losses = summary.losses_by_epoch();
-    let verified = summary.verified_ranges();
+    let verified = summary.verified_ranges(&rec.kp_ticks);
     let (periods, issue) = match summary.periods_with_interval_stats() {
         Ok(periods) => (periods, None),
         Err(issue) => {
