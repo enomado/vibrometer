@@ -402,6 +402,46 @@ pub(super) fn assert_amplitude_trend_rows<'a>(rows: impl Iterator<Item = &'a str
     assert_eq!(slopes.next(), None);
 }
 
+#[allow(dead_code)] // Синтетика панели оборотов и analyze_phase.
+pub(super) fn recording_with_phase_trend(slope_deg_s: Option<f64>) -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.selection = Some(Selection {
+        t_from: 0.025,
+        t_to:   0.147,
+    });
+    // Полные обороты 2–6 идут через 0° в обоих направлениях. На краях
+    // фаза далека от тренда, а для неопределённого случая оборот 4 нулевой.
+    for sample in &mut rec.samples {
+        let tick = sample.tick - BASE;
+        let angle = TAU * (tick % FAST_REV) as f64 / FAST_REV as f64;
+        let (amplitude, phase) = match (tick / FAST_REV, slope_deg_s) {
+            (4, None) => (0.0, 0.0),
+            (rev @ 2..=6, slope) => (20_000.0, (rev as f64 - 4.0) * 0.02 * slope.unwrap_or(500.0)),
+            _ => (20_000.0, 120.0),
+        };
+        sample.ch1 = AdcCount((amplitude * (angle - phase.to_radians()).cos()).round() as i32);
+    }
+    rec
+}
+
+#[allow(dead_code)] // Численный оракул для панели и analyze_phase.
+pub(super) fn assert_phase_trend_rows<'a>(rows: impl Iterator<Item = &'a str>, expected: Option<f64>) {
+    let mut slopes = rows.filter_map(|row| row.strip_prefix("Линейный тренд фазы 1× · "));
+    let label = slopes.next().expect("строка линейного тренда фазы");
+    if let Some(expected) = expected {
+        let slope = label.strip_suffix(" °/с").unwrap();
+        assert!(slope.starts_with(['+', '-']), "{slope}");
+        let actual = slope.parse::<f64>().unwrap();
+        assert!(
+            (actual - expected).abs() < 0.1,
+            "наклон {actual}, ожидалось {expected}"
+        );
+    } else {
+        assert_eq!(label, "неопределён");
+    }
+    assert_eq!(slopes.next(), None);
+}
+
 #[allow(dead_code)] // Численный оракул для панели и analyze_phase.
 pub(super) fn assert_iq_window_edge_rows<'a>(mut rows: impl Iterator<Item = &'a str>, count: usize) {
     let ((mean_i, mean_q), shortened): ((f64, f64), _) = match count {

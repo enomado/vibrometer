@@ -419,6 +419,10 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 if let Some(trend) = RunRevolution::amplitude_trend(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {trend}")?;
                 }
+                if !analysis.revolutions.is_empty() {
+                    let trend = RunRevolution::phase_trend(&analysis.revolutions);
+                    writeln!(out, "{num:>3}  {trend}")?;
+                }
                 if let Some(step) = RunRevolution::largest_rpm_step(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {step}")?;
                 }
@@ -1725,6 +1729,37 @@ mod tests {
                     if list { 5 } else { 0 }
                 );
                 steady_rig::assert_amplitude_trend_rows(rows, list.then_some(slope));
+            }
+        }
+    }
+
+    #[test]
+    fn run_revolution_phase_trend_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        for slope in [Some(500.0), Some(-500.0), Some(0.0), None] {
+            let rec = steady_rig::recording_with_phase_trend(slope);
+            write_parquet(&dir.path().join(&rec.filename), &rec);
+            for list in [true, false] {
+                let args = [
+                    "analyze-phase",
+                    "1",
+                    "--dir",
+                    dir.path().to_str().unwrap(),
+                    "--channel",
+                    "ch1",
+                ];
+                let cli = Cli::try_parse_from(args.into_iter().chain(list.then_some("--list-revolutions")))
+                    .unwrap();
+                let mut out = Vec::new();
+                assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+                let out = String::from_utf8(out).unwrap();
+                let rows = out.lines().filter_map(|row| row.strip_prefix("  1  "));
+                if list {
+                    assert_eq!(rows.clone().filter(|row| row.starts_with("оборот ")).count(), 5);
+                    steady_rig::assert_phase_trend_rows(rows, slope);
+                } else {
+                    assert!(!out.contains("Линейный тренд фазы 1×"), "{out}");
+                }
             }
         }
     }

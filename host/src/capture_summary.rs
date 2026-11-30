@@ -7,6 +7,7 @@ use std::collections::{
 };
 use std::fmt;
 use std::ops::{
+    AddAssign,
     Range,
     RangeInclusive,
 };
@@ -297,6 +298,44 @@ impl<'a> CaptureSummary<'a> {
             .collect()
     }
 
+    /// Границы заданы в тиках относительно `origin` и могут быть дробными.
+    pub fn selected_pause_totals(&self, origin: u64, window: Range<f64>) -> Vec<String> {
+        const TITLE: &str = "Паузы захвата в выделении";
+        if self.samples.is_empty()
+            || (self.capture.journal_coverage.is_none() && self.capture.events.is_empty())
+        {
+            return vec![UNKNOWN_SELECTED_PAUSE_TOTALS.into()];
+        }
+        let totals = JournalEntry::pause_totals_by(&self.journal_timeline(), |ticks, unknown_end| {
+            let start = relative_tick(origin, ticks.start);
+            let end = relative_tick(origin, ticks.end);
+            let from = start.max(window.start);
+            let to = end.min(window.end);
+            // Известная пауза даёт длительность только при положительном
+            // пересечении. Точка внутри паузы с неизвестным концом тоже
+            // попадает в счётчик, правая граница паузы исключена.
+            (from < to || (unknown_end && from == to && from < end)).then_some(to - from)
+        });
+        if totals.is_empty() {
+            return vec![format!("{TITLE} · нет пересечений с паузами журнала")];
+        }
+        totals
+            .into_iter()
+            .map(|total| {
+                let ticks = total.known_duration;
+                let duration = format!("{} тиков ({:.9} с)", format_tick(0, ticks), ticks / SYSTIMER_HZ);
+                format!("{TITLE} · {}", total.details(duration))
+            })
+            .collect()
+    }
+
+    pub fn selected_pause_totals_from_selection(&self, origin: u64, window: &Selection) -> Vec<String> {
+        self.selected_pause_totals(
+            origin,
+            selection_tick_offset(window.t_from)..selection_tick_offset(window.t_to),
+        )
+    }
+
     pub fn frame_gaps(&self) -> Option<FrameGaps<'a>> {
         let gaps = self.capture.frame_gaps.as_deref()?;
         let spans: Vec<_> = period_spans(&self.capture.periods).collect();
@@ -490,15 +529,19 @@ pub fn selected_journal_coverage_label(
     format!("{TITLE} · {seconds:.9} с · {percent:.2} % окна")
 }
 
-fn absolute_selection_tick(origin: u64, seconds: f64, round: fn(f64) -> f64) -> i128 {
+fn selection_tick_offset(seconds: f64) -> f64 {
     let offset = seconds * SYSTIMER_HZ;
     let nearest = offset.round();
     // Сохраняем точный тик, если положение графика получено из него.
-    let tick = if nearest / SYSTIMER_HZ == seconds {
+    if nearest / SYSTIMER_HZ == seconds {
         nearest
     } else {
-        round(offset)
-    };
+        offset
+    }
+}
+
+fn absolute_selection_tick(origin: u64, seconds: f64, round: fn(f64) -> f64) -> i128 {
+    let tick = round(selection_tick_offset(seconds));
     i128::from(origin).saturating_add(tick as i128)
 }
 
@@ -1010,6 +1053,7 @@ impl fmt::Display for SampleGapRow {
 }
 
 pub const JOURNAL_TIMELINE_TITLE: &str = "Хронология журнала захвата (секунды от начала записи)";
+pub const UNKNOWN_SELECTED_PAUSE_TOTALS: &str = "Паузы захвата в выделении · журнал захвата отсутствует";
 
 pub struct JournalEntry {
     ticks:             Range<u64>,
@@ -1021,13 +1065,24 @@ pub struct JournalEntry {
 
 impl JournalEntry {
     pub fn pause_totals(timeline: &[Self]) -> Vec<PauseTotal> {
-        let mut totals: Vec<PauseTotal> = Vec::new();
+        Self::pause_totals_by(timeline, |ticks, _| Some(ticks.end - ticks.start))
+    }
+
+    fn pause_totals_by<D: Default + AddAssign>(
+        timeline: &[Self],
+        duration_in_scope: impl Fn(&Range<u64>, bool) -> Option<D>,
+    ) -> Vec<PauseTotal<D>> {
+        let mut totals: Vec<PauseTotal<D>> = Vec::new();
         for entry in timeline {
             let CaptureIssue::Transition {
                 state: CaptureState::Paused(reason),
                 ..
             } = entry.issue
             else {
+                continue;
+            };
+            let unknown_end = entry.pause_end_unknown.is_some();
+            let Some(duration) = duration_in_scope(&entry.ticks, unknown_end) else {
                 continue;
             };
             // Причин немного. Сохраняем порядок их первого появления в журнале.
@@ -1038,16 +1093,16 @@ impl JournalEntry {
                     let index = totals.len();
                     totals.push(PauseTotal {
                         reason,
-                        known_duration: IntervalTicks(0),
+                        known_duration: D::default(),
                         unknown_ends: 0,
                     });
                     index
                 });
             let total = &mut totals[index];
-            if entry.pause_end_unknown.is_some() {
+            if unknown_end {
                 total.unknown_ends += 1;
             } else {
-                total.known_duration.0 += entry.ticks.end - entry.ticks.start;
+                total.known_duration += duration;
             }
         }
         totals
@@ -1080,21 +1135,30 @@ fn pause_stage(reason: CapturePause) -> &'static str {
     }
 }
 
-pub struct PauseTotal {
+pub struct PauseTotal<D = u64> {
     reason:         CapturePause,
-    known_duration: IntervalTicks,
+    known_duration: D,
     unknown_ends:   usize,
+}
+
+impl<D> PauseTotal<D> {
+    fn details(&self, duration: impl fmt::Display) -> String {
+        format!(
+            "{}{} · известная длительность {} · с неизвестным концом {}",
+            pause_stage(self.reason),
+            capture_pause_label(self.reason),
+            duration,
+            self.unknown_ends,
+        )
+    }
 }
 
 impl fmt::Display for PauseTotal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Паузы захвата · {}{} · известная длительность {} · с неизвестным концом {}",
-            pause_stage(self.reason),
-            capture_pause_label(self.reason),
-            self.known_duration,
-            self.unknown_ends,
+            "Паузы захвата · {}",
+            self.details(IntervalTicks(self.known_duration))
         )
     }
 }

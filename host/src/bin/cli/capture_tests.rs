@@ -569,6 +569,29 @@ fn capture_selected_omitted_journal_transitions_cli() {
 }
 
 #[test]
+fn capture_selected_pause_totals_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    for (rec, from, to, expected) in capture_rig::selected_pause_totals_cases() {
+        write_parquet(&dir.path().join("001.parquet"), &rec);
+        let cli = Cli::try_parse_from([
+            "analyze-phase",
+            "1",
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--capture-summary",
+            "--window-ticks",
+            &format!("{from},{to}"),
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+        let out = String::from_utf8(out).unwrap();
+        capture_rig::assert_selected_pause_total_rows(out.lines().map(str::trim), expected);
+    }
+    assert!(!read_capture_summary(dir.path()).contains("Паузы захвата в выделении"));
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_cli() {
     let dir = tempfile::tempdir().unwrap();
     let rec = capture_rig::recording_with_epoch_journal_gaps();

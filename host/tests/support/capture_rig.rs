@@ -1129,6 +1129,58 @@ pub(super) fn capture_pause_totals_cases() -> [(Recording, &'static [&'static st
     ]
 }
 
+#[allow(dead_code)] // Общие сценарии панели захвата и analyze_phase.
+pub(super) fn selected_pause_totals_cases() -> [(Recording, u64, u64, &'static [&'static str]); 6] {
+    const LEFT: &str =
+        "смена настроек · известная длительность 4000 тиков (0.000250000 с) · с неизвестным концом 0";
+    const RIGHT: &str =
+        "Остановка · ошибка SPI · известная длительность 5000 тиков (0.000312500 с) · с неизвестным концом 0";
+    const UNKNOWN: &str = "Восстановление · ошибка SPI · известная длительность 0 тиков (0.000000000 с) · с неизвестным концом 1";
+    const NO_PAUSES: &str = "нет пересечений с паузами журнала";
+    let mut mixed = recording_with_capture_pauses();
+    let events = &mut mixed.capture.as_mut().unwrap().events;
+    events.insert(
+        1,
+        CaptureEvent::Transition {
+            tick:  BOUNDARY - 24_000,
+            state: CaptureState::Paused(CapturePause::Recovering(CaptureFault::Spi)),
+        },
+    );
+    events.insert(2, omitted_gap(BOUNDARY - 16_000, BOUNDARY - 12_001, 1));
+    events[4] = CaptureEvent::Transition {
+        tick:  END - 8000,
+        state: CaptureState::Paused(CapturePause::Stopped(CaptureFault::Spi)),
+    };
+    let from = BOUNDARY - 28_000;
+    let to = END - 3000;
+    [
+        (mixed.clone(), from, to, &[LEFT, UNKNOWN, RIGHT]),
+        (
+            recording_with_capture_pauses(),
+            from,
+            to,
+            &["смена настроек · известная длительность 33000 тиков (0.002062500 с) · с неизвестным концом 0"],
+        ),
+        (mixed.clone(), BOUNDARY - 24_000, BOUNDARY - 24_000, &[UNKNOWN]),
+        (mixed.clone(), BOUNDARY - 12_000, BOUNDARY + 1000, &[NO_PAUSES]),
+        (recording_with_gain_change(), from, to, &[NO_PAUSES]),
+        (
+            legacy_recording(&mixed),
+            from,
+            to,
+            &["журнал захвата отсутствует"],
+        ),
+    ]
+}
+
+#[allow(dead_code)] // Общий численный оракул для панели и analyze_phase.
+pub(super) fn assert_selected_pause_total_rows<'a>(rows: impl Iterator<Item = &'a str>, expected: &[&str]) {
+    let actual: Vec<_> = rows
+        .filter_map(|row| row.strip_prefix("Паузы захвата в выделении · "))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
 #[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.
 pub(super) fn capture_unconfirmed_journal_duration_cases() -> [(Recording, &'static str); 3] {
     let full = recording_with_gain_change();

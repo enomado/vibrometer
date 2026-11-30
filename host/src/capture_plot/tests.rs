@@ -1422,6 +1422,30 @@ fn capture_selected_omitted_journal_transitions_panel() {
 }
 
 #[test]
+fn capture_selected_pause_totals_panel() {
+    for (mut rec, from, to, expected) in capture_rig::selected_pause_totals_cases() {
+        rec.selection = Some(window_between(from, to));
+        let (_, output) = render(parquet_round_trip(&rec), false, &[]);
+        capture_rig::assert_selected_pause_total_rows(
+            text_shapes(&output).map(|shape| shape.galley.text()),
+            expected,
+        );
+    }
+
+    let mut rec = recording_with_capture_pauses();
+    let pause = (BOUNDARY - 32_000 - BASE) as f64;
+    rec.selection = Some(Selection {
+        t_from: (pause + 0.25) / SYSTIMER_HZ,
+        t_to:   (pause + 0.75) / SYSTIMER_HZ,
+    });
+    let (_, output) = render(parquet_round_trip(&rec), false, &[]);
+    capture_rig::assert_selected_pause_total_rows(
+        text_shapes(&output).map(|shape| shape.galley.text()),
+        &["смена настроек · известная длительность 0.500 тиков (0.000000031 с) · с неизвестным концом 0"],
+    );
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_panel() {
     let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
@@ -2055,6 +2079,27 @@ fn run_revolution_amplitude_trend_panel() {
         assert_eq!(run.revolutions, 5);
         let rows = text_shapes(&output).map(|shape| shape.galley.text());
         steady_rig::assert_amplitude_trend_rows(rows, Some(slope));
+    }
+}
+
+#[test]
+fn run_revolution_phase_trend_panel() {
+    for slope in [Some(500.0), Some(-500.0), Some(0.0), None] {
+        let rec = parquet_round_trip(&steady_rig::recording_with_phase_trend(slope));
+        let window = rec.selection.clone().unwrap();
+        let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+        let (app, output) = render_with_chart(rec, false, &["Обороты в оценке 1×"], |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window,
+                    channel: Channel::Ch1,
+                },
+                duration,
+            );
+        });
+        let (run, _) = app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
+        assert_eq!(run.revolutions, 5);
+        steady_rig::assert_phase_trend_rows(text_shapes(&output).map(|shape| shape.galley.text()), slope);
     }
 }
 

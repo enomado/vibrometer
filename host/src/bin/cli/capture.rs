@@ -23,6 +23,7 @@ use vibro_receiver::capture_summary::{
     UNKNOWN_SELECTED_FRAME_GAPS,
     UNKNOWN_SELECTED_LOSSES,
     UNKNOWN_SELECTED_OMITTED_JOURNAL_TRANSITIONS,
+    UNKNOWN_SELECTED_PAUSE_TOTALS,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
@@ -65,6 +66,15 @@ pub(super) fn write_summary(
     if let Some(samples) = &selected_samples {
         writeln!(out, "  {}", samples.label())?;
         writeln!(out, "  {}", samples.keyphasor_label(&rec.kp_ticks))?;
+    }
+    if let Some((origin, ticks)) = &selected_ticks {
+        if let Some((_, summary)) = &summary {
+            for row in summary.selected_pause_totals(*origin, ticks.clone()) {
+                writeln!(out, "  {row}")?;
+            }
+        } else {
+            writeln!(out, "  {UNKNOWN_SELECTED_PAUSE_TOTALS}")?;
+        }
     }
     if let Some(window) = &window {
         let transitions = summary

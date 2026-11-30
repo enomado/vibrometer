@@ -501,6 +501,18 @@ impl std::fmt::Display for RunAmplitudeTrend {
     }
 }
 
+/// Наклон развёрнутой фазы 1× в градусах в секунду.
+pub struct RunPhaseTrend(Option<f64>);
+
+impl std::fmt::Display for RunPhaseTrend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(slope) => write!(f, "Линейный тренд фазы 1× · {slope:+.3} °/с"),
+            None => f.write_str("Линейный тренд фазы 1× · неопределён"),
+        }
+    }
+}
+
 /// Кратчайшее знаковое изменение фазы 1× от первого оборота пары ко второму.
 pub struct RunPhaseStep {
     pub bounds: Selection,
@@ -797,26 +809,46 @@ impl RunRevolution {
         Some(RunAmplitudeStep { bounds, change_lsb })
     }
 
-    /// МНК по серединам полных оборотов с одинаковым весом каждого оборота.
     pub fn amplitude_trend(revolutions: &[Self]) -> Option<RunAmplitudeTrend> {
+        let amplitudes = revolutions.iter().map(|rev| rev.vector.amplitude);
+        Self::linear_trend(revolutions, amplitudes).map(RunAmplitudeTrend)
+    }
+
+    pub fn phase_trend(revolutions: &[Self]) -> RunPhaseTrend {
+        // При нулевой амплитуде переход через этот оборот неоднозначен.
+        if revolutions.iter().any(|rev| rev.vector.amplitude <= 0.0) {
+            return RunPhaseTrend(None);
+        }
+        let steps = revolutions
+            .array_windows::<2>()
+            .map(|[first, second]| Self::phase_change(first, second).as_f64());
+        let phases = std::iter::once(0.0).chain(steps).scan(0.0, |phase, step| {
+            *phase += step;
+            Some(*phase)
+        });
+        RunPhaseTrend(Self::linear_trend(revolutions, phases).map(f64::to_degrees))
+    }
+
+    /// МНК по серединам полных оборотов с одинаковым весом каждого оборота.
+    fn linear_trend(revolutions: &[Self], values: impl Iterator<Item = f64> + Clone) -> Option<f64> {
         let [first, _, ..] = revolutions else {
             return None;
         };
         let origin = first.bounds.t_from;
-        let points = revolutions.iter().map(|rev| {
-            let midpoint = (rev.bounds.t_from - origin).midpoint(rev.bounds.t_to - origin);
-            (midpoint, rev.vector.amplitude)
-        });
-        let (time_sum, amplitude_sum) = points
+        let times = revolutions
+            .iter()
+            .map(|rev| (rev.bounds.t_from - origin).midpoint(rev.bounds.t_to - origin));
+        let points = times.zip(values);
+        let (time_sum, value_sum) = points
             .clone()
-            .fold((0.0, 0.0), |(t, a), (time, amplitude)| (t + time, a + amplitude));
+            .fold((0.0, 0.0), |(t, v), (time, value)| (t + time, v + value));
         let count = revolutions.len() as f64;
-        let (time_mean, amplitude_mean) = (time_sum / count, amplitude_sum / count);
-        let (covariance, time_variance) = points.fold((0.0, 0.0), |(xy, xx), (time, amplitude)| {
+        let (time_mean, value_mean) = (time_sum / count, value_sum / count);
+        let (covariance, time_variance) = points.fold((0.0, 0.0), |(xy, xx), (time, value)| {
             let dt = time - time_mean;
-            (xy + dt * (amplitude - amplitude_mean), xx + dt * dt)
+            (xy + dt * (value - value_mean), xx + dt * dt)
         });
-        (time_variance > 0.0).then(|| RunAmplitudeTrend(covariance / time_variance))
+        (time_variance > 0.0).then(|| covariance / time_variance)
     }
 
     fn largest_step_by(revolutions: &[Self], value: impl Fn(&Self) -> f64) -> Option<(Selection, f64)> {
@@ -861,10 +893,14 @@ impl RunRevolution {
                         t_from: first.bounds.t_from,
                         t_to:   second.bounds.t_to,
                     },
-                    change: AngleRad::new(second.vector.phase - first.vector.phase).normalized(),
+                    change: Self::phase_change(first, second),
                 }
             })
             .max_by(|a, b| a.change.as_f64().abs().total_cmp(&b.change.as_f64().abs()))
+    }
+
+    fn phase_change(first: &Self, second: &Self) -> AngleRad {
+        AngleRad::new(second.vector.phase - first.vector.phase).normalized()
     }
 
     /// Оценка даёт последовательные полные обороты с IQ-векторами при PGA 1.

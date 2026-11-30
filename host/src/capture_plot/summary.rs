@@ -22,6 +22,7 @@ use vibro_receiver::capture_summary::{
     UNKNOWN_SELECTED_FRAME_GAPS,
     UNKNOWN_SELECTED_LOSSES,
     UNKNOWN_SELECTED_OMITTED_JOURNAL_TRANSITIONS,
+    UNKNOWN_SELECTED_PAUSE_TOTALS,
     UNKNOWN_VERIFIED_COUNTS,
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
@@ -292,6 +293,13 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
             show_losses(ui, &losses, SELECTED_LOSSES_TITLE, SELECTED_LOSS_BOUNDARY_NOTE);
         } else {
             ui.label(UNKNOWN_SELECTED_LOSSES);
+        }
+        if let Some((_, summary)) = &summary {
+            for row in summary.selected_pause_totals_from_selection(view.start_tick(), window) {
+                ui.label(row);
+            }
+        } else {
+            ui.label(UNKNOWN_SELECTED_PAUSE_TOTALS);
         }
     }
     let Some((capture, summary)) = &summary else {
