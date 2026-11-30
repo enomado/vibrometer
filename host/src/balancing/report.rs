@@ -594,9 +594,7 @@ pub fn write_control_history<'a, R: 'a, const N: usize>(
         for line in installed_load_lines(&entry.installed) {
             writeln!(text, "  {line}").unwrap();
         }
-        if N == 2
-            && let Some(previous) = previous
-        {
+        if let Some(previous) = previous {
             write_installed_load_change(text, previous, &entry.installed);
         }
         previous = Some(&entry.installed);
@@ -623,7 +621,12 @@ fn write_installed_load_change<const N: usize>(
             Ok(format!("{mass:.2} г{angle}"))
         });
         let value = change.unwrap_or_else(|error| format!("недоступно · {error}"));
-        writeln!(text, "  Изменение грузов в плоскости {} · {value}", plane + 1).unwrap();
+        let label = if N == 1 {
+            "Изменение грузов".into()
+        } else {
+            format!("Изменение грузов в плоскости {}", plane + 1)
+        };
+        writeln!(text, "  {label} · {value}").unwrap();
     }
 }
 

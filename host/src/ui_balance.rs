@@ -6622,6 +6622,24 @@ mod tests {
     }
 
     #[test]
+    fn one_plane_control_load_change_clipboard() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = session_rig::write_control_load_change_fixture(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        session_rig::assert_control_load_changes(&ui.copy_balance_result());
+    }
+
+    #[test]
     fn replay_operator_report_matches_panel_txt_one_plane() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();

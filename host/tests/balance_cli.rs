@@ -1683,6 +1683,15 @@ fn replay_session_history_two_plane_uses_each_run_in_both_acquisition_modes() {
 }
 
 #[test]
+fn one_plane_control_load_change_operator_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    session_rig::write_control_load_change_fixture(dir);
+    let report = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
+    session_rig::assert_control_load_changes(&report);
+}
+
+#[test]
 fn control_history_installed_load_change() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

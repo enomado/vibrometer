@@ -1205,6 +1205,23 @@ fn capture_epoch_journal_coverage_panel() {
 }
 
 #[test]
+fn capture_selected_journal_coverage_panel() {
+    let (mut rec, windows) = capture_rig::selected_journal_coverage_fixture();
+    for (from, to, expected) in windows {
+        let window = window_between(from, to);
+        rec.selection = Some(window.clone());
+        let (app, output) = render(parquet_round_trip(&rec), false, &[]);
+        let measured = app.run_estimate.as_ref().unwrap();
+        assert!(measured.result.is_err());
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        assert_shown(
+            &output,
+            &format!("Подтверждённое покрытие журнала в выделении · {expected}"),
+        );
+    }
+}
+
+#[test]
 fn capture_epoch_longest_unconfirmed_journal_range_panel() {
     let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);

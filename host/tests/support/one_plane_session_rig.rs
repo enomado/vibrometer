@@ -98,6 +98,77 @@ pub(super) fn write_fixture(dir: &Path) -> OnePlaneSession {
     write_fixture_with_second_load(dir, None)
 }
 
+pub(super) fn write_control_load_change_fixture(dir: &Path) -> OnePlaneSession {
+    let mut session = write_fixture(dir);
+    let common = Mass {
+        grams:     2.0,
+        angle_deg: 60.0,
+    };
+    let a = Mass {
+        grams:     3.0,
+        angle_deg: 0.0,
+    };
+    let b = Mass {
+        grams:     4.0,
+        angle_deg: 90.0,
+    };
+    let half_b = Mass { grams: 2.0, ..b };
+    session.history.entries = [
+        vec![a, common],
+        vec![b, common],
+        vec![half_b, half_b, common],
+        vec![a, common],
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, installed)| {
+        let filename = format!("{:03}.parquet", 12 + index);
+        let masses: Vec<_> = std::iter::once(UNBALANCE)
+            .chain(installed.iter().copied())
+            .collect();
+        write_run(dir, &filename, 4, &masses);
+        Entry {
+            runs:      RunRef {
+                filename,
+                window: Selection {
+                    t_from: 0.34,
+                    t_to:   0.56,
+                },
+            },
+            installed: [installed.into_iter().map(load).collect()],
+        }
+    })
+    .collect();
+    session.history.selected = Some(ControlIndex(1));
+    write_session(dir, &session);
+    session
+}
+
+pub(super) fn assert_control_load_changes(report: &str) {
+    use vibro_receiver::balancing::report::CONTROL_HISTORY_TITLE;
+
+    let (_, history) = report.split_once(CONTROL_HISTORY_TITLE).unwrap();
+    let changes: Vec<Vec<_>> = history
+        .split("\nКонтрольный пуск ")
+        .skip(1)
+        .map(|run| {
+            run.lines()
+                .filter_map(|line| line.strip_prefix("  Изменение грузов · "))
+                .collect()
+        })
+        .collect();
+    // Разности декартовых координат: (−3, 4), (0, 0), (3, −4).
+    assert_eq!(
+        changes,
+        [
+            vec![],
+            vec!["5.00 г @ 126.9°"],
+            vec!["0.00 г"],
+            vec!["5.00 г @ 306.9°"]
+        ]
+    );
+}
+
 // При 3000 об/мин полные обороты ограничены метками 2,25 + 20·n мс.
 pub(super) const PARTIAL_WINDOW_REPORT_EDGES: [&str; 3] = [
     "Вне оценки 1× · в начале 7.250000 мс · в конце 8.750000 мс",

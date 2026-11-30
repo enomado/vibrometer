@@ -272,6 +272,31 @@ pub(super) fn recording_with_epoch_journal_coverage() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Общий сценарий для CLI и графика.
+pub(super) fn selected_journal_coverage_fixture() -> (Recording, [(u64, u64, &'static str); 4]) {
+    let mut rec = recording_with_gain_change();
+    rec.kp_ticks.clear();
+    let capture = rec.capture.as_mut().unwrap();
+    capture.journal_coverage = Some(BASE + 16_000..END + 1);
+    capture.events.push(CaptureEvent::JournalGap(CaptureJournalGap {
+        first_tick:          BASE + 64_000,
+        last_tick:           BASE + 95_999,
+        omitted_transitions: 1,
+        losses:              CaptureLosses::default(),
+    }));
+    let windows = [
+        (BASE + 96_000, BASE + 160_000, "0.004000000 с · 100.00 % окна"),
+        (BASE + 32_000, BASE + 160_000, "0.006000000 с · 75.00 % окна"),
+        (BASE, BASE + 32_000, "0.001000000 с · 50.00 % окна"),
+        (
+            BASE + 16_000,
+            BASE + 16_000,
+            "0.000000000 с · доля окна неопределённа",
+        ),
+    ];
+    (rec, windows)
+}
+
 #[allow(dead_code)] // Общая проверка строк CLI и панели сводки.
 pub(super) fn assert_epoch_journal_coverage_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     const PREFIX: &str = "Подтверждённое покрытие журнала · ";

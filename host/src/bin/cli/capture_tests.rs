@@ -148,7 +148,6 @@ fn explicit_window_validates_ticks_and_recording_count() {
         &["--window-ticks", "1,2"][..],
         &["1", "--window-ticks", "2,1"][..],
         &["1", "--window-ticks", "1"][..],
-        &["1", "--window-ticks", "1,2", "--capture-summary"][..],
         &["1", "--window-ticks", "1,2", "--list-windows"][..],
     ] {
         assert!(Cli::try_parse_from(["analyze-phase"].into_iter().chain(args.iter().copied())).is_err());
@@ -343,6 +342,46 @@ fn capture_epoch_journal_coverage_cli() {
     write_parquet(&dir.path().join("001.parquet"), &rec);
     let output = read_capture_summary(dir.path());
     capture_rig::assert_epoch_journal_coverage_rows(output.lines().map(str::trim));
+}
+
+#[test]
+fn capture_selected_journal_coverage_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rec, windows) = capture_rig::selected_journal_coverage_fixture();
+    let path = dir.path().join("001.parquet");
+    write_parquet(&path, &rec);
+    let summarize = |from, to| {
+        let ticks = format!("{from},{to}");
+        let cli = Cli::try_parse_from([
+            "analyze-phase",
+            "1",
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--capture-summary",
+            "--window-ticks",
+            &ticks,
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+        String::from_utf8(out).unwrap()
+    };
+    let check = |out: &str, expected| {
+        let rows: Vec<_> = out
+            .lines()
+            .filter_map(|line| {
+                line.trim_start()
+                    .strip_prefix("Подтверждённое покрытие журнала в выделении · ")
+            })
+            .collect();
+        assert_eq!(rows, [expected], "{out}");
+        assert!(!out.contains("Канал ch0."), "{out}");
+    };
+    for (from, to, expected) in windows {
+        check(&summarize(from, to), expected);
+    }
+    write_parquet(&path, &legacy_recording(&rec));
+    check(&summarize(BASE, BASE + 32_000), "0.000000000 с · 0.00 % окна");
 }
 
 #[test]

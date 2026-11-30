@@ -3,6 +3,7 @@ use std::io::{
     self,
     Write,
 };
+use std::ops::Range;
 
 use vibro_receiver::capture_summary::{
     CaptureSummary,
@@ -19,6 +20,7 @@ use vibro_receiver::capture_summary::{
     VERIFIED_RANGES_TITLE,
     longest_unconfirmed_journal_range_label,
     loss_details,
+    selected_journal_coverage_label,
     unconfirmed_journal_duration_label,
 };
 use vibro_receiver::recording_file::{
@@ -27,9 +29,25 @@ use vibro_receiver::recording_file::{
 };
 use vibro_receiver::run_estimate::capture::CaptureIssue;
 
-pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result<()> {
+pub(super) fn write_summary(
+    out: &mut impl Write,
+    rec: &Recording,
+    window: Option<Range<u64>>,
+) -> io::Result<()> {
     writeln!(out, "  Принято сэмплов · {}", rec.samples.len())?;
-    let Some(capture) = &rec.capture else {
+    let summary = rec
+        .capture
+        .as_ref()
+        .map(|capture| (capture, CaptureSummary::new(capture, &rec.samples)));
+    if let Some(window) = window {
+        let confirmed = summary
+            .as_ref()
+            .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
+        let label =
+            selected_journal_coverage_label(window.start, 0.0..(window.end - window.start) as f64, confirmed);
+        writeln!(out, "  {label}")?;
+    }
+    let Some((capture, summary)) = summary else {
         writeln!(
             out,
             "  Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно"
@@ -45,7 +63,6 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         writeln!(out, "  {UNKNOWN_EPOCH_KEYPHASOR_COUNTS}")?;
         return write_unknown_ranges(out, "в записи нет журнала захвата");
     };
-    let summary = CaptureSummary::new(capture, &rec.samples);
     writeln!(out, "  {}", summary.coverage_title())?;
     writeln!(
         out,

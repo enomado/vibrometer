@@ -94,13 +94,13 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["list_windows", "list_revolutions"])]
     capture_summary: bool,
 
-    /// Измерить окно одной записи по абсолютным тикам из сводки захвата. Обе границы включены.
+    /// Задать окно одной записи по абсолютным тикам. Для оценки 1× обе границы включены.
     #[arg(
         long,
         value_name = "ОТ,ДО",
         value_parser = parse_window_ticks,
         requires = "nums",
-        conflicts_with_all = ["capture_summary", "list_windows"]
+        conflicts_with = "list_windows"
     )]
     window_ticks: Option<TickWindow>,
 }
@@ -338,7 +338,8 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
             match load_recording(&path) {
                 Ok(recording) => {
                     writeln!(out, "{num:>3}  {comment:<16}  Целостность всей записи")?;
-                    capture::write_summary(&mut out, &recording)?;
+                    let window = cli.window_ticks.map(|window| window.from..window.to);
+                    capture::write_summary(&mut out, &recording, window)?;
                     summarized = true;
                 }
                 Err(e) => writeln!(out, "{num:>3}  {comment:<16}  ОШИБКА: {e}")?,

@@ -21,10 +21,14 @@ use vibro_receiver::capture_summary::{
     VerifiedRangeRow,
     longest_unconfirmed_journal_range_label,
     loss_details,
+    selected_journal_coverage_label,
     unconfirmed_journal_duration_label,
 };
 use vibro_receiver::order_tracking::Channel;
-use vibro_receiver::recording_file::Selection;
+use vibro_receiver::recording_file::{
+    SYSTIMER_HZ,
+    Selection,
+};
 
 use super::{
     CaptureMark,
@@ -220,7 +224,22 @@ fn show_verified_ranges(
 
 pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selection>) -> Option<Action> {
     const TITLE: &str = "Целостность всей записи";
-    let Some(capture) = &view.capture else {
+    let summary = view
+        .capture
+        .as_ref()
+        .map(|capture| (capture, CaptureSummary::new(capture, &view.samples)));
+    if let Some(window) = current {
+        let ticks = window.t_from * SYSTIMER_HZ..window.t_to * SYSTIMER_HZ;
+        let confirmed = summary
+            .as_ref()
+            .map_or(&[][..], |(_, summary)| summary.confirmed_journal.as_slice());
+        ui.label(selected_journal_coverage_label(
+            view.start_tick(),
+            ticks,
+            confirmed,
+        ));
+    }
+    let Some((capture, summary)) = summary else {
         ui.label(format!(
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {VERIFIED_DURATION} неизвестна"
         ));
@@ -234,7 +253,6 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         return None;
     };
 
-    let summary = CaptureSummary::new(capture, &view.samples);
     let coverage = summary.coverage_title();
     let recording_ticks = view.start_tick()..=view.end_tick();
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))

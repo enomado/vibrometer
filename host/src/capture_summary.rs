@@ -329,6 +329,34 @@ fn sample_duration_range(samples: &[Sample]) -> Range<u64> {
     }
 }
 
+fn confirmed_journal_duration(origin: u64, window: Range<f64>, confirmed_journal: &[Range<u64>]) -> f64 {
+    // Вычитаем начало до перевода в f64, чтобы не терять точность у больших тиков.
+    let offset = |tick| (i128::from(tick) - i128::from(origin)) as f64;
+    let start = confirmed_journal.partition_point(|span| offset(span.end) <= window.start);
+    confirmed_journal[start..]
+        .iter()
+        .take_while(|span| offset(span.start) < window.end)
+        .map(|span| offset(span.end).min(window.end) - offset(span.start).max(window.start))
+        .fold(0.0, |total, duration| total + duration)
+}
+
+/// Границы окна заданы в тиках относительно `origin` и могут быть дробными на графике.
+pub fn selected_journal_coverage_label(
+    origin: u64,
+    window: Range<f64>,
+    confirmed_journal: &[Range<u64>],
+) -> String {
+    const TITLE: &str = "Подтверждённое покрытие журнала в выделении";
+    let duration = window.end - window.start;
+    if !duration.is_finite() || duration <= 0.0 {
+        return format!("{TITLE} · 0.000000000 с · доля окна неопределённа");
+    }
+    let covered = confirmed_journal_duration(origin, window, confirmed_journal);
+    let seconds = covered / SYSTIMER_HZ;
+    let percent = 100.0 * covered / duration;
+    format!("{TITLE} · {seconds:.9} с · {percent:.2} % окна")
+}
+
 /// Дополнение упорядоченных непересекающихся диапазонов `CaptureSummary::confirmed_journal`.
 fn unconfirmed_journal_ranges<'a>(
     ticks: Range<u64>,
@@ -880,15 +908,9 @@ impl Period<'_> {
         let Some([first, last]) = self.sample_bounds.filter(|[first, last]| first < last) else {
             return format!("{TITLE} · доля времени эпохи неопределённа");
         };
-        // Диапазоны журнала упорядочены и не пересекаются. Длительность
-        // измеряется между крайними сэмплами эпохи.
-        let start = confirmed_journal.partition_point(|span| span.end <= first);
-        let covered = confirmed_journal[start..]
-            .iter()
-            .take_while(|span| span.start < last)
-            .map(|span| span.end.min(last) - span.start.max(first))
-            .sum::<u64>();
-        let percent = 100.0 * covered as f64 / (last - first) as f64;
+        let duration = (last - first) as f64;
+        let covered = confirmed_journal_duration(first, 0.0..duration, confirmed_journal);
+        let percent = 100.0 * covered / duration;
         format!("{TITLE} · {percent:.2} % времени эпохи")
     }
 
