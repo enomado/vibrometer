@@ -82,6 +82,11 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         } else {
             writeln!(out, "  {label}")?;
         }
+        writeln!(
+            out,
+            "    {}",
+            period.journal_coverage_label(&summary.confirmed_journal)
+        )?;
         match period.longest_keyphasor_interval(&marks) {
             Some(interval) => writeln!(out, "    {interval}")?,
             None => writeln!(out, "    {NO_KEYPHASOR_INTERVAL}")?,

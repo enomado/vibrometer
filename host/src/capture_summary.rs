@@ -802,7 +802,7 @@ pub struct Period<'a> {
     armed_at:          Option<u64>,
     sample_ticks:      Option<&'a RangeInclusive<u64>>,
     sample_span:       Option<Range<u64>>,
-    first_sample_tick: Option<u64>,
+    sample_bounds:     Option<[u64; 2]>,
     sample_count:      usize,
     saturation:        [Saturation; 2],
     settings_conflict: Option<CaptureIssue>,
@@ -830,9 +830,26 @@ impl Period<'_> {
     }
 
     pub fn first_sample_delay(&self) -> Option<FirstSampleDelay> {
-        let first = self.first_sample_tick?;
+        let [first, _] = self.sample_bounds?;
         let armed = self.armed_at?;
         (armed <= first).then_some(FirstSampleDelay { ticks: armed..=first })
+    }
+
+    pub fn journal_coverage_label(&self, confirmed_journal: &[Range<u64>]) -> String {
+        const TITLE: &str = "Подтверждённое покрытие журнала";
+        let Some([first, last]) = self.sample_bounds.filter(|[first, last]| first < last) else {
+            return format!("{TITLE} · доля времени эпохи неопределённа");
+        };
+        // Диапазоны журнала упорядочены и не пересекаются. Длительность
+        // измеряется между крайними сэмплами эпохи.
+        let start = confirmed_journal.partition_point(|span| span.end <= first);
+        let covered = confirmed_journal[start..]
+            .iter()
+            .take_while(|span| span.start < last)
+            .map(|span| span.end.min(last) - span.start.max(first))
+            .sum::<u64>();
+        let percent = 100.0 * covered as f64 / (last - first) as f64;
+        format!("{TITLE} · {percent:.2} % времени эпохи")
     }
 
     pub fn first_saturated_tick(&self, channel: Channel) -> Option<u64> {
@@ -948,12 +965,13 @@ struct Saturation {
 
 fn period_sample_stats<'a>(
     samples: impl Iterator<Item = &'a Sample>,
-) -> (Option<u64>, usize, [Saturation; 2]) {
-    let mut first_tick: Option<u64> = None;
+) -> (Option<[u64; 2]>, usize, [Saturation; 2]) {
+    let mut bounds = None;
     let mut count = 0;
     let mut channels = [Saturation::default(); 2];
     for sample in samples {
-        first_tick = Some(first_tick.map_or(sample.tick, |tick| tick.min(sample.tick)));
+        let [first, last] = bounds.unwrap_or([sample.tick; 2]);
+        bounds = Some([first.min(sample.tick), last.max(sample.tick)]);
         count += 1;
         for (channel, value) in channels.iter_mut().zip([sample.ch0, sample.ch1]) {
             if is_ads1256_saturated(value) {
@@ -966,7 +984,7 @@ fn period_sample_stats<'a>(
             }
         }
     }
-    (first_tick, count, channels)
+    (bounds, count, channels)
 }
 
 fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<'a>> {
@@ -993,7 +1011,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                     armed_at: Some(tick),
                     sample_ticks: None,
                     sample_span: None,
-                    first_sample_tick: None,
+                    sample_bounds: None,
                     sample_count: 0,
                     saturation: [Saturation::default(); 2],
                     settings_conflict: None,
@@ -1021,8 +1039,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
         .map(|period| {
             let start = period.epoch.and_then(|epoch| armed.remove(&epoch.0));
             let span = spans.get(&std::ptr::from_ref(&period.ticks));
-            let (first_sample_tick, sample_count, saturation) =
-                span.map(|(_, stats)| *stats).unwrap_or_default();
+            let (sample_bounds, sample_count, saturation) = span.map(|(_, stats)| *stats).unwrap_or_default();
             Period {
                 epoch: period.epoch,
                 sample_rate: period.sample_rate,
@@ -1030,7 +1047,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                 armed_at: start.and_then(|entry| entry.armed_at),
                 sample_ticks: Some(&period.ticks),
                 sample_span: span.map(|(ticks, _)| ticks.clone()),
-                first_sample_tick,
+                sample_bounds,
                 sample_count,
                 saturation,
                 settings_conflict: period.epoch.and_then(|epoch| conflicts.get(&epoch.0).cloned()),

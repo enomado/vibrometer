@@ -1190,6 +1190,13 @@ fn capture_epoch_frame_gaps_panel() {
 }
 
 #[test]
+fn capture_epoch_journal_coverage_panel() {
+    let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_coverage());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
+    capture_rig::assert_epoch_journal_coverage_rows(text_shapes(&output).map(|shape| shape.galley.text()));
+}
+
+#[test]
 fn capture_epoch_verified_duration_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_verified_duration());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);

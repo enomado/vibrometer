@@ -256,6 +256,42 @@ pub(super) fn assert_epoch_verified_duration_rows<'a>(rows: impl Iterator<Item =
     }
 }
 
+#[allow(dead_code)] // Общий сценарий для CLI и панели сводки.
+pub(super) fn recording_with_epoch_journal_coverage() -> Recording {
+    let mut rec = recording_with_epoch_verified_duration();
+    let capture = rec.capture.as_mut().unwrap();
+    capture.journal_coverage = Some(BASE + 1_916_000..END + 1);
+    capture.events.push(CaptureEvent::JournalGap(CaptureJournalGap {
+        first_tick:          BASE + 2_000_000,
+        last_tick:           BASE + 2_038_319,
+        omitted_transitions: 1,
+        losses:              CaptureLosses::default(),
+    }));
+    // Границы метаданных шире интервала между крайними сэмплами.
+    capture.periods[0].ticks = BASE - 8000..=BOUNDARY - 4000;
+    rec
+}
+
+#[allow(dead_code)] // Общая проверка строк CLI и панели сводки.
+pub(super) fn assert_epoch_journal_coverage_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    const PREFIX: &str = "Подтверждённое покрытие журнала · ";
+    let mut rows = rows.filter(|row| row.starts_with("Эпоха ") || row.starts_with(PREFIX));
+    // Из 3 832 000 тиков первой эпохи покрыта половина за вычетом 38 320 тиков.
+    // Пропуск TCP во второй эпохе не прерывает покрытие журнала.
+    for (index, expected) in [
+        "49.00 % времени эпохи",
+        "100.00 % времени эпохи",
+        "доля времени эпохи неопределённа",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(rows.next().unwrap().starts_with(&format!("Эпоха {} ·", index + 1)));
+        assert_eq!(rows.next().and_then(|row| row.strip_prefix(PREFIX)), Some(expected));
+    }
+    assert!(rows.next().is_none());
+}
+
 pub(super) const LONGEST_VERIFIED_BOUNDS: [(u64, u64, &str); 2] = [
     (
         BASE + REV + 8_000,
