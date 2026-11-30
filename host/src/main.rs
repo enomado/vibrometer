@@ -13,6 +13,7 @@ use std::sync::{
     Mutex,
 };
 
+use clap::Parser;
 use eframe::egui;
 use vibro_analysis::signal::pll::{
     PllParams,
@@ -1018,7 +1019,7 @@ impl eframe::App for VibroApp {
                                         sh.auto_rec_plus = true;
                                     }
                                     // Тестовая кнопка для проверки звука.
-                                    if ui.button("🔊 Test").clicked() {
+                                    if sound::is_enabled() && ui.button("🔊 Test").clicked() {
                                         sound::beep_rec_start();
                                     }
                                 });
@@ -1626,9 +1627,19 @@ fn format_amp_k(amp: f64) -> String {
 // main
 // ---------------------------------------------------------------------------
 
+#[derive(Parser)]
+struct ReceiverArgs {
+    /// Включить звуковые уведомления записи.
+    #[arg(long)]
+    sound: bool,
+}
+
 fn main() -> eframe::Result {
+    let args = ReceiverArgs::parse();
     unsafe { std::env::set_var("RUST_BACKTRACE", "full") };
-    sound::init();
+    if args.sound {
+        sound::init();
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1660,6 +1671,20 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn sound_requires_explicit_option() {
+        assert!(!ReceiverArgs::try_parse_from(["vibro-receiver"]).unwrap().sound);
+        assert!(
+            ReceiverArgs::try_parse_from(["vibro-receiver", "--sound"])
+                .unwrap()
+                .sound
+        );
+
+        sound::beep_rec_start();
+        sound::beep_rec_stop();
+        assert!(!sound::is_enabled());
+    }
 
     fn sample(ch0: i32, ch1: i32, keyphasor: bool) -> Sample {
         Sample {

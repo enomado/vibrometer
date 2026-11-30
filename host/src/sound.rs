@@ -1,13 +1,11 @@
 //! Звуковые уведомления при старте/стопе записи.
 //! WAV-файлы из assets/ (CC0, bigsoundbank.com).
 //!
-//! DeviceSink создаётся один раз (lazy) и переиспользуется —
-//! это убирает задержку ~200ms на открытие аудио-устройства при каждом beep.
+//! Аудиовыход открывается при запуске с флагом `--sound` и переиспользуется.
 
 use std::io::Cursor;
 use std::sync::OnceLock;
 
-use rodio::mixer::Mixer;
 use rodio::stream::MixerDeviceSink;
 use rodio::{
     Decoder,
@@ -18,29 +16,29 @@ use rodio::{
 static START_WAV: &[u8] = include_bytes!("../assets/rec_start.wav");
 static STOP_WAV: &[u8] = include_bytes!("../assets/rec_stop.wav");
 
-/// Глобальный аудио-выход. Создаётся один раз при первом вызове.
 static SINK: OnceLock<MixerDeviceSink> = OnceLock::new();
 
-fn global_mixer() -> &'static Mixer {
-    SINK.get_or_init(|| {
-        let mut sink = DeviceSinkBuilder::open_default_sink().unwrap();
-        sink.log_on_drop(false);
-        sink
-    })
-    .mixer()
+/// Открыть аудиовыход один раз при явном включении звука.
+pub fn init() {
+    match DeviceSinkBuilder::open_default_sink() {
+        Ok(mut sink) => {
+            sink.log_on_drop(false);
+            SINK.set(sink).ok().expect("аудиовыход уже открыт");
+        }
+        Err(error) => eprintln!("Звуковые уведомления недоступны ({error})"),
+    }
 }
 
-/// Прогреть аудио-устройство при старте приложения.
-/// Вызвать один раз до первого beep, чтобы убрать задержку ~500ms.
-pub fn init() {
-    global_mixer();
+pub fn is_enabled() -> bool {
+    SINK.get().is_some()
 }
 
 /// Проиграть встроенный WAV через глобальный mixer.
 fn play_wav(data: &'static [u8]) {
+    let Some(sink) = SINK.get() else { return };
     let cursor = Cursor::new(data);
     let source = Decoder::new(cursor).unwrap();
-    global_mixer().add(source);
+    sink.mixer().add(source);
 }
 
 /// Звук начала записи.
