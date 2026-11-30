@@ -48,12 +48,14 @@ use capture_rig::{
     assert_capture_pause_duration_rows,
     assert_capture_pause_end,
     assert_epoch_first_sample_delay_rows,
+    assert_epoch_frame_gap_rows,
     assert_epoch_interval_rows,
     assert_epoch_saturation_rows,
     legacy_recording,
     recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
     recording_with_epoch_first_sample_delays,
+    recording_with_epoch_frame_gaps,
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_keyphasor_intervals,
@@ -1056,6 +1058,13 @@ fn capture_epoch_keyphasor_counts_panel() {
 }
 
 #[test]
+fn capture_epoch_frame_gaps_panel() {
+    let rec = parquet_round_trip(&recording_with_epoch_frame_gaps());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
+    assert_epoch_frame_gap_rows(text_shapes(&output).map(|shape| shape.galley.text()));
+}
+
+#[test]
 fn capture_epoch_first_sample_delay_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_first_sample_delays());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
@@ -1304,6 +1313,16 @@ fn revolution_iq_distance_navigation() {
         graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).count(),
         2
     );
+}
+
+#[test]
+fn run_partial_window_edges_on_chart() {
+    let mut rec = steady_rig::recording_with_partial_window_edges();
+    for (window, expected) in steady_rig::PARTIAL_WINDOW_CASES {
+        rec.selection = Some(window);
+        let (_, output) = render(parquet_round_trip(&rec), false, &[]);
+        assert_shown(&output, expected);
+    }
 }
 
 #[test]

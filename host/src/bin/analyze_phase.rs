@@ -180,12 +180,13 @@ impl fmt::Display for AnalysisRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} · {} · полные обороты {:.3}–{:.3} с · {} · {}",
+            "{} · {} · полные обороты {:.3}–{:.3} с · {} · {} · {}",
             self.run,
             RunIqIntervals::from_measurement(&self.run),
             self.bounds.t_from,
             self.bounds.t_to,
             self.run.capture_report(),
+            self.run.partial_edges,
             self.run.adc_headroom
         )?;
         if self.kind != WindowKind::Measured {
@@ -487,6 +488,34 @@ mod tests {
                 assert!(estimate.contains("3000.0 (3000.0–3000.0) об/мин · 10 обор."), "{estimate}");
                 assert!(estimate.contains("полные обороты 0.020–0.220 с"), "{estimate}");
             }
+        }
+    }
+
+    #[test]
+    fn run_partial_window_edges_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_partial_window_edges();
+        let path = dir.path().join(&rec.filename);
+        for (selection, expected) in steady_rig::PARTIAL_WINDOW_CASES {
+            rec.selection = Some(selection);
+            write_parquet(&path, &rec);
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--list-revolutions",
+            ])
+            .unwrap();
+            let mut output = Vec::new();
+            assert_eq!(run(cli, &mut output).unwrap(), ExitCode::SUCCESS);
+            let output = String::from_utf8(output).unwrap();
+            let row = output
+                .lines()
+                .find(|line| line.contains("полные обороты"))
+                .unwrap();
+            assert!(row.contains("полные обороты 0.040–0.200 с"), "{row}");
+            assert!(row.contains(expected), "{row}");
         }
     }
 

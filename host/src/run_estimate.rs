@@ -214,6 +214,7 @@ pub struct RunMeasurement {
     pub vector:            VibroVector,
     pub capture_integrity: CaptureIntegrity,
     pub capture_window:    CaptureWindow,
+    pub partial_edges:     PartialWindowEdges,
     /// Число предельных кодов выбранного канала во всём окне захвата, включая его края.
     pub saturated_samples: SampleCount,
     /// Ближайший к предельному коду отсчёт в том же окне.
@@ -232,6 +233,35 @@ pub struct RunMeasurement {
     pub phase_std:         Option<AngleRad>,
     /// СКО расстояния от IQ-вектора оборота до среднего IQ-вектора, LSB при PGA 1.
     pub iq_std:            f64,
+}
+
+/// Время между краями проверенного окна и крайними полными оборотами.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PartialWindowEdges {
+    leading_ticks:  f64,
+    trailing_ticks: f64,
+}
+
+impl PartialWindowEdges {
+    fn between(window: CaptureWindow, bounds: &Selection) -> Self {
+        let used = selection_capture_window(window.recording_start_tick, bounds);
+        Self {
+            leading_ticks:  used.from - window.from,
+            trailing_ticks: window.to - used.to,
+        }
+    }
+}
+
+impl std::fmt::Display for PartialWindowEdges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let milliseconds = |ticks| 1000.0 * ticks / SYSTIMER_HZ;
+        write!(
+            f,
+            "Вне оценки 1× · в начале {:.6} мс · в конце {:.6} мс",
+            milliseconds(self.leading_ticks),
+            milliseconds(self.trailing_ticks),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1144,6 +1174,7 @@ impl<'a> RunWindow<'a> {
             vector: VibroVector::from_complex(mean),
             capture_integrity,
             capture_window,
+            partial_edges: PartialWindowEdges::between(capture_window, &self.bounds()),
             saturated_samples,
             adc_headroom,
             revolutions: n,

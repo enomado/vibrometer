@@ -128,15 +128,16 @@ fn show_frame_gaps(
     gaps: Option<FrameGaps<'_>>,
     recording_ticks: RangeInclusive<u64>,
 ) -> Option<Range<f64>> {
-    let Some(FrameGaps { gaps, total }) = gaps else {
+    let Some(frames) = gaps else {
         ui.label(UNKNOWN_FRAME_GAPS);
         return None;
     };
+    let gaps = frames.gaps;
     if gaps.is_empty() {
         ui.label("Пропущено кадров данных · 0");
         return None;
     }
-    egui::CollapsingHeader::new(format!("Пропущено кадров данных · {total}"))
+    let selected = egui::CollapsingHeader::new(format!("Пропущено кадров данных · {}", frames.total))
         .id_salt("receiver_frame_gaps")
         .show(ui, |ui| {
             let row_height = ui.text_style_height(&egui::TextStyle::Body);
@@ -167,7 +168,11 @@ fn show_frame_gaps(
                 .inner
         })
         .body_returned
-        .flatten()
+        .flatten();
+    for label in frames.epoch_labels() {
+        ui.label(label);
+    }
+    selected
 }
 
 fn show_verified_ranges(

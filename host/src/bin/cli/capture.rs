@@ -97,6 +97,9 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
     }
     if let Some(frames) = summary.frame_gaps() {
         writeln!(out, "  Пропущено кадров данных · {}", frames.total)?;
+        for label in frames.epoch_labels() {
+            writeln!(out, "    {label}")?;
+        }
         for gap in frames.gaps {
             writeln!(out, "    {gap}")?;
         }

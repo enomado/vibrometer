@@ -254,6 +254,7 @@ impl RunSlot {
                 ui.horizontal_wrapped(|ui| {
                     show_run(ui, "Готов", run);
                     ui.small(run.capture_report());
+                    ui.small(run.partial_edges.to_string());
                 });
                 let RunChannels::Single(channel) = channels else {
                     unreachable!("для пуска рассчитан один канал");
@@ -271,6 +272,7 @@ impl RunSlot {
                 ui.horizontal_wrapped(|ui| {
                     show_run(ui, second_label, second);
                     ui.small(second.capture_report());
+                    ui.small(second.partial_edges.to_string());
                 });
                 show_saturation_warning(ui, "Опора 2", assigned, Channel::Ch1, second);
                 show_iq_warning(ui, second_label, second);
@@ -3437,6 +3439,35 @@ mod tests {
             &ui.frame(Vec::new()),
             &[("Опора 1 · ch0 · 1×", ch0), ("Опора 2 · ch1 · 1×", ch1)],
         );
+    }
+
+    #[test]
+    fn run_partial_window_edges_follow_balance_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_partial_window_edges();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let mut shared = Shared::new();
+        shared.recordings.push(load_recording(&path, None));
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        let [(partial, partial_label), _, (exact, exact_label)] = steady_rig::PARTIAL_WINDOW_CASES;
+        ui.app.sections.chart = false;
+        let check = |output: &egui::FullOutput, expected| {
+            let rows: Vec<_> = text_shapes(output)
+                .map(|shape| shape.galley.text())
+                .filter(|text| text.starts_with("Вне оценки 1×"))
+                .collect();
+            assert_eq!(rows, [expected]);
+        };
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.view_run(0, Some(partial));
+        ui.click("Назначить", 0);
+        check(&ui.frame(Vec::new()), partial_label);
+        ui.view_run(0, Some(exact));
+        check(&ui.frame(Vec::new()), partial_label);
+        ui.click("Назначить", 0);
+        check(&ui.frame(Vec::new()), exact_label);
     }
 
     #[test]

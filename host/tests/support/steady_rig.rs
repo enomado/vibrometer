@@ -89,6 +89,40 @@ pub(super) fn recording_with_adc_headroom() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий для CLI, графика и панели балансировки.
+pub(super) fn recording_with_partial_window_edges() -> Recording {
+    let mut rec = continuous_plateaus(&[(11, FAST_REV, 1200.0, 0.6)]);
+    rec.filename = "001.parquet".into();
+    rec
+}
+
+// Границы оборотов при 3000 об/мин идут через 20 мс от начала записи.
+#[allow(dead_code)] // Строки в отчётах CLI и приёмника.
+pub(super) const PARTIAL_WINDOW_CASES: [(Selection, &str); 3] = [
+    (
+        Selection {
+            t_from: 0.025,
+            t_to:   0.213,
+        },
+        "Вне оценки 1× · в начале 15.000000 мс · в конце 13.000000 мс",
+    ),
+    (
+        // Доли тика на краях не округляются до целого тика.
+        Selection {
+            t_from: 0.04,
+            t_to:   0.200_000_031_25,
+        },
+        "Вне оценки 1× · в начале 0.000000 мс · в конце 0.000031 мс",
+    ),
+    (
+        Selection {
+            t_from: 0.04,
+            t_to:   0.20,
+        },
+        "Вне оценки 1× · в начале 0.000000 мс · в конце 0.000000 мс",
+    ),
+];
+
 // ДПФ 40 квантованных отсчётов даёт 900,012783768 LSB при PGA 1.
 // Семь прямых векторов и один противоположный дают средний ¾ амплитуды.
 #[allow(dead_code)] // Сценарий используется приёмником и analyze_phase.

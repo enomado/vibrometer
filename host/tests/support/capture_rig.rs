@@ -106,6 +106,54 @@ pub(super) fn recording_with_epoch_losses() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Общий сценарий для CLI и панели сводки.
+pub(super) fn recording_with_epoch_frame_gaps() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let capture = rec.capture.as_mut().unwrap();
+    let unknown_start = END - 64_000;
+    let last = &mut capture.periods[1];
+    let unknown = ReceivedPeriod {
+        epoch: None,
+        ticks: unknown_start..=END,
+        ..last.clone()
+    };
+    last.ticks = BOUNDARY..=unknown_start - 16_000;
+    capture.periods.push(unknown);
+    capture.frame_gaps = Some(
+        [
+            (2, BASE, BASE + 8_000),
+            (5, BOUNDARY - 8_000, BOUNDARY),
+            (3, BOUNDARY, BOUNDARY + 16_000),
+            (7, unknown_start, unknown_start + 16_000),
+        ]
+        .map(|(missing_frames, before_tick, after_tick)| {
+            ReceivedFrameGap {
+                missing_frames,
+                before_tick,
+                after_tick,
+            }
+        })
+        .into(),
+    );
+    rec
+}
+
+#[allow(dead_code)] // Один оракул для CLI и панели сводки.
+pub(super) fn assert_epoch_frame_gap_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    let actual: Vec<_> = rows
+        .filter(|row| row.starts_with("Пропуски кадров TCP") || row.starts_with("Пропущено кадров данных"))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            "Пропущено кадров данных · 17",
+            "Пропуски кадров TCP · эпоха 1 · 2",
+            "Пропуски кадров TCP · эпоха 2 · 3",
+            "Пропуски кадров TCP без привязки к эпохе · 12",
+        ]
+    );
+}
+
 pub(super) fn recording_with_capture_pauses() -> Recording {
     let mut rec = recording_with_gain_change();
     let pause = BOUNDARY - 32_000;

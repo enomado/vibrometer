@@ -191,8 +191,37 @@ impl<'a> CaptureSummary<'a> {
 
     pub fn frame_gaps(&self) -> Option<FrameGaps<'a>> {
         let gaps = self.capture.frame_gaps.as_deref()?;
-        let total = gaps.iter().map(|gap| u128::from(gap.missing_frames)).sum();
-        Some(FrameGaps { gaps, total })
+        let spans: Vec<_> = period_spans(&self.capture.periods).collect();
+        let epoch_at = |tick| {
+            let i = spans.partition_point(|(_, span)| span.end <= tick);
+            let (period, span) = spans.get(i)?;
+            (span.contains(&tick) && self.recording_ticks.contains(&tick))
+                .then_some(period.epoch)
+                .flatten()
+        };
+        let mut within = BTreeMap::new();
+        let mut outside = 0;
+        let mut total = 0;
+        for gap in gaps {
+            let missing = u128::from(gap.missing_frames);
+            total += missing;
+            // Номер эпохи берём по обоим соседним принятым сэмплам.
+            // Пропуск на стыке нельзя отнести к одной из двух эпох.
+            if gap.before_tick < gap.after_tick
+                && let Some(epoch) = epoch_at(gap.before_tick)
+                && epoch_at(gap.after_tick) == Some(epoch)
+            {
+                *within.entry(epoch.0).or_insert(0) += missing;
+            } else {
+                outside += missing;
+            }
+        }
+        Some(FrameGaps {
+            gaps,
+            total,
+            within,
+            outside,
+        })
     }
 
     pub fn sample_gaps(&self) -> Result<Vec<SampleGapRow>, CaptureIssue> {
@@ -363,6 +392,21 @@ impl fmt::Display for VerifiedRangeRow {
 pub struct FrameGaps<'a> {
     pub gaps:  &'a [ReceivedFrameGap],
     pub total: u128,
+    within:    BTreeMap<u32, u128>,
+    outside:   u128,
+}
+
+impl FrameGaps<'_> {
+    pub fn epoch_labels(&self) -> impl Iterator<Item = String> {
+        self.within
+            .iter()
+            .filter(|&(_, &count)| count != 0)
+            .map(|(epoch, count)| format!("Пропуски кадров TCP · эпоха {epoch} · {count}"))
+            .chain(
+                (self.outside != 0)
+                    .then(|| format!("Пропуски кадров TCP без привязки к эпохе · {}", self.outside)),
+            )
+    }
 }
 
 pub const UNKNOWN_FRAME_GAPS: &str = "Число пропущенных кадров данных неизвестно";

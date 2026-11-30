@@ -37,12 +37,14 @@ use capture_rig::{
     assert_capture_pause_duration_rows,
     assert_capture_pause_end,
     assert_epoch_first_sample_delay_rows,
+    assert_epoch_frame_gap_rows,
     assert_epoch_interval_rows,
     assert_epoch_saturation_rows,
     legacy_recording,
     recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
     recording_with_epoch_first_sample_delays,
+    recording_with_epoch_frame_gaps,
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_keyphasor_intervals,
@@ -288,6 +290,15 @@ fn read_capture_summary(dir: &Path) -> String {
     let mut out = Vec::new();
     assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
     String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn capture_epoch_frame_gaps_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = recording_with_epoch_frame_gaps();
+    write_parquet(&dir.path().join("001.parquet"), &rec);
+    let output = read_capture_summary(dir.path());
+    assert_epoch_frame_gap_rows(output.lines().map(str::trim));
 }
 
 #[test]

@@ -401,11 +401,14 @@ mod tests {
         load_recording,
         write_parquet,
     };
-    use crate::run_estimate::AdcHeadroom;
     use crate::run_estimate::capture::{
         CaptureIntegrity,
         CaptureIssue,
         CaptureWindow,
+    };
+    use crate::run_estimate::{
+        AdcHeadroom,
+        PartialWindowEdges,
     };
 
     fn run_with_scatter(amplitude: f64, iq_std: f64) -> RunMeasurement {
@@ -413,6 +416,7 @@ mod tests {
             vector: VibroVector::new(amplitude, 0.0),
             capture_integrity: CaptureIntegrity::Unknown,
             capture_window: capture_window(BASE, BASE + 20 * REV),
+            partial_edges: PartialWindowEdges::default(),
             saturated_samples: vibro_types::SampleCount::ZERO,
             adc_headroom: AdcHeadroom::new(BASE, vibro_types::AdcCount::ZERO),
             iq_std,
