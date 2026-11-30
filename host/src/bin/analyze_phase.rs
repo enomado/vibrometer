@@ -180,12 +180,13 @@ impl fmt::Display for AnalysisRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} · {} · полные обороты {:.3}–{:.3} с · {}",
+            "{} · {} · полные обороты {:.3}–{:.3} с · {} · {}",
             self.run,
             RunIqIntervals::from_measurement(&self.run),
             self.bounds.t_from,
             self.bounds.t_to,
-            self.run.capture_report()
+            self.run.capture_report(),
+            self.run.adc_headroom
         )?;
         if self.kind != WindowKind::Measured {
             write!(f, " · разброс IQ {:.2} LSB", self.run.iq_std)?;
@@ -487,6 +488,51 @@ mod tests {
                 assert!(estimate.contains("полные обороты 0.020–0.220 с"), "{estimate}");
             }
         }
+    }
+
+    #[test]
+    fn run_adc_headroom_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_adc_headroom();
+        let path = dir.path().join(&rec.filename);
+        let report = |channel| {
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--channel",
+                channel,
+            ])
+            .unwrap();
+            let mut output = Vec::new();
+            assert_eq!(run(cli, &mut output).unwrap(), ExitCode::SUCCESS);
+            String::from_utf8(output).unwrap()
+        };
+        let positive_edge = "Запас ADS1256 · 8 LSB АЦП · код +8388599 · тик 4295279296";
+        let negative_edge = "Запас ADS1256 · 0 LSB АЦП · код -8388608 · тик 4298479296";
+        let check = |channel, expected| {
+            let output = report(channel);
+            assert!(output.contains(expected), "{output}");
+            assert_eq!(output.matches("Запас ADS1256").count(), 1);
+        };
+
+        write_parquet(&path, &rec);
+        check("ch0", positive_edge);
+        check("ch1", negative_edge);
+
+        // Автовыбор начинается со следующего сэмпла. При равном запасе
+        // ch1 остаётся более ранний из двух предельных кодов.
+        let saved = rec.selection.take();
+        write_parquet(&path, &rec);
+        check("ch0", "Запас ADS1256 · 9 LSB АЦП · код -8388599 · тик 4295287296");
+        check("ch1", negative_edge);
+
+        rec.selection = saved;
+        rec.capture = None;
+        write_parquet(&path, &rec);
+        check("ch0", positive_edge);
+        check("ch1", negative_edge);
     }
 
     #[test]

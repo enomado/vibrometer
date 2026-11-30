@@ -94,6 +94,11 @@ fn render_with_chart(
     app.use_spline = use_spline;
     app.smooth_1x = 5;
     configure(&mut app.chart);
+    let output = render_app(&mut app, sections);
+    (app, output)
+}
+
+fn render_app(app: &mut VibroApp, clicks: &[&str]) -> egui::FullOutput {
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.animation_time = 0.0);
     let mut frame = eframe::Frame::_new_kittest();
@@ -113,7 +118,7 @@ fn render_with_chart(
         output
     };
     let mut output = run_ui(Vec::new());
-    for &title in sections {
+    for &title in clicks {
         let pos = text_shapes(&output)
             .find(|shape| shape.galley.text().starts_with(title))
             .unwrap_or_else(|| panic!("не виден заголовок {title}"))
@@ -131,8 +136,7 @@ fn render_with_chart(
             ]);
         }
     }
-    let output = run_ui(Vec::new());
-    (app, output)
+    run_ui(Vec::new())
 }
 
 fn text_shapes(output: &egui::FullOutput) -> impl Iterator<Item = &egui::epaint::TextShape> {
@@ -1287,6 +1291,33 @@ fn revolution_iq_distance_navigation() {
         graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).count(),
         2
     );
+}
+
+#[test]
+fn run_adc_headroom_panel() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_adc_headroom());
+    let window = rec.selection.clone().unwrap();
+    let duration = seconds(rec.samples.last().unwrap().tick, rec.samples[0].tick);
+    let (mut app, output) = render(rec, false, &["тик 4295279296"]);
+    assert_shown(&output, "Запас ADS1256 · 8 LSB АЦП · код +8388599");
+    assert_eq!(app.chart.locked_cursor_t, Some(window.t_from));
+    assert_eq!(app.chart.selection.as_ref(), Some(&window));
+
+    app.chart.open_run(
+        crate::strip::RunPreview {
+            window:  window.clone(),
+            channel: Channel::Ch1,
+        },
+        duration,
+    );
+    let output = render_app(&mut app, &["тик 4298479296"]);
+    assert_shown(&output, "Запас ADS1256 · 0 LSB АЦП · код -8388608");
+    assert_eq!(app.chart.locked_cursor_t, Some(window.t_to));
+    assert_eq!(app.chart.selection.as_ref(), Some(&window));
+    assert_eq!(app.chart.visible_selection(), Some(&window));
+    let estimate = app.run_estimate.as_ref().unwrap();
+    assert_eq!(estimate.channel, Channel::Ch1);
+    assert_eq!(estimate.window, window);
 }
 
 #[test]

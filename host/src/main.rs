@@ -274,11 +274,17 @@ struct ViewedRunEstimate {
 }
 
 impl ViewedRunEstimate {
-    fn show_summary(&self, ui: &mut egui::Ui) {
+    fn show_summary(&self, ui: &mut egui::Ui) -> Option<u64> {
         match &self.result {
             Ok((run, _)) => {
                 ui.label(run.to_string())
                     .on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+                ui.label(run.adc_headroom.code_report());
+                let tick = run.adc_headroom.tick;
+                let clicked = ui
+                    .link(format!("тик {tick}"))
+                    .on_hover_text("Показать отсчёт на графике")
+                    .clicked();
                 ui.label(RunIqIntervals::from_measurement(run).to_string());
                 if let Some(warning) = run.iq_warning() {
                     ui.colored_label(ui.visuals().warn_fg_color, warning);
@@ -287,9 +293,11 @@ impl ViewedRunEstimate {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {warning}"));
                 }
                 ui.label(run.capture_report());
+                clicked.then_some(tick)
             }
             Err(err) => {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {err}"));
+                None
             }
         }
     }
@@ -1167,9 +1175,13 @@ impl eframe::App for VibroApp {
                                 sel.t_to - sel.t_from
                             ));
                         }
-                        if let Some(estimate) = self.run_estimate.as_ref()
-                            .filter(|estimate| Some(estimate.recording) == self.view_recording) {
-                            estimate.show_summary(ui);
+                        if let Some(estimate) = &mut self.run_estimate
+                            && Some(estimate.recording) == self.view_recording
+                            && let Some(tick) = estimate.show_summary(ui)
+                        {
+                            self.chart.show_run_sample((tick - start_tick) as f64 / SYSTIMER_HZ);
+                            estimate.focused_revolution = None;
+                            ui.ctx().request_repaint();
                         }
                         if let Some(ct) = self.chart.active_cursor_t() {
                             let suffix = if self.chart.locked_cursor_t.is_some() { " [locked]" } else { "" };

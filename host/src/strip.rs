@@ -272,6 +272,10 @@ impl StripChart {
         self.center_and_pin_cursor(center, half_width);
     }
 
+    pub(crate) fn show_run_sample(&mut self, time: f64) {
+        self.center_and_pin_cursor(time, self.x_duration() * 0.5);
+    }
+
     fn center_and_pin_cursor(&mut self, center: f64, half_width: f64) {
         self.x_min = center - half_width;
         self.x_max = center + half_width;

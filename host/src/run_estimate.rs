@@ -13,6 +13,7 @@ use vibro_analysis::signal::pll::{
 };
 use vibro_protocol::Sample;
 use vibro_types::{
+    AdcCount,
     AngleRad,
     Rpm,
     SampleCount,
@@ -25,7 +26,7 @@ use crate::balancing::{
 use crate::order_tracking::{
     Channel,
     OrderPoint,
-    is_ads1256_saturated,
+    ads1256_headroom_lsb,
     order_track,
 };
 #[cfg(test)]
@@ -215,6 +216,8 @@ pub struct RunMeasurement {
     pub capture_window:    CaptureWindow,
     /// Число предельных кодов выбранного канала во всём окне захвата, включая его края.
     pub saturated_samples: SampleCount,
+    /// Ближайший к предельному коду отсчёт в том же окне.
+    pub adc_headroom:      AdcHeadroom,
     pub revolutions:       usize,
     pub rpm:               Rpm,
     /// Границы сглаженных RPM по полным оборотам, вошедшим в оценку 1×.
@@ -229,6 +232,37 @@ pub struct RunMeasurement {
     pub phase_std:         Option<AngleRad>,
     /// СКО расстояния от IQ-вектора оборота до среднего IQ-вектора, LSB при PGA 1.
     pub iq_std:            f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AdcHeadroom {
+    pub tick:      u64,
+    code:          AdcCount,
+    remaining_lsb: u32,
+}
+
+impl AdcHeadroom {
+    pub(crate) fn new(tick: u64, code: AdcCount) -> Self {
+        Self {
+            tick,
+            code,
+            remaining_lsb: ads1256_headroom_lsb(code),
+        }
+    }
+
+    pub fn code_report(&self) -> String {
+        format!(
+            "Запас ADS1256 · {} LSB АЦП · код {:+}",
+            self.remaining_lsb,
+            self.code.as_i32()
+        )
+    }
+}
+
+impl std::fmt::Display for AdcHeadroom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} · тик {}", self.code_report(), self.tick)
+    }
 }
 
 /// Вклад одного полного оборота в вектор выбранного канала при PGA 1.
@@ -1035,22 +1069,31 @@ impl<'a> RunWindow<'a> {
         };
         let speed = self.speed_summary();
         channels.map(|channel| {
-            let saturated_samples = samples
+            let mut saturated_samples = 0;
+            let mut adc_headroom: Option<AdcHeadroom> = None;
+            for sample in samples
                 .iter()
-                .filter(|sample| {
-                    let raw = match channel {
-                        Channel::Ch0 => sample.ch0,
-                        Channel::Ch1 => sample.ch1,
-                    };
-                    is_ads1256_saturated(raw)
-                })
                 .filter(|sample| (capture_window.from..=capture_window.to).contains(&(sample.tick as f64)))
-                .count();
+            {
+                let code = match channel {
+                    Channel::Ch0 => sample.ch0,
+                    Channel::Ch1 => sample.ch1,
+                };
+                let headroom = AdcHeadroom::new(sample.tick, code);
+                saturated_samples += usize::from(headroom.remaining_lsb == 0);
+                // При равном запасе показываем более ранний тик, в том числе в старых записях.
+                if adc_headroom.is_none_or(|best| {
+                    (headroom.remaining_lsb, headroom.tick) < (best.remaining_lsb, best.tick)
+                }) {
+                    adc_headroom = Some(headroom);
+                }
+            }
             self.measure(
                 channel,
                 capture_integrity,
                 capture_window,
                 SampleCount(saturated_samples),
+                adc_headroom.expect("оценка по полным оборотам содержит отсчёты в окне захвата"),
                 speed,
             )
         })
@@ -1062,6 +1105,7 @@ impl<'a> RunWindow<'a> {
         capture_integrity: CaptureIntegrity,
         capture_window: CaptureWindow,
         saturated_samples: SampleCount,
+        adc_headroom: AdcHeadroom,
         speed: RunSpeed,
     ) -> RunMeasurement {
         let n = speed.revolutions;
@@ -1097,6 +1141,7 @@ impl<'a> RunWindow<'a> {
             capture_integrity,
             capture_window,
             saturated_samples,
+            adc_headroom,
             revolutions: n,
             rpm: speed.rpm,
             rpm_min: speed.rpm_min,
@@ -1111,10 +1156,7 @@ impl<'a> RunWindow<'a> {
 
 #[cfg(test)]
 mod tests {
-    use vibro_types::{
-        AdcCount,
-        SampleRateHz,
-    };
+    use vibro_types::SampleRateHz;
 
     use super::*;
     use crate::recording_file::{

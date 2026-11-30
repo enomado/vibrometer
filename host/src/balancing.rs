@@ -401,6 +401,7 @@ mod tests {
         load_recording,
         write_parquet,
     };
+    use crate::run_estimate::AdcHeadroom;
     use crate::run_estimate::capture::{
         CaptureIntegrity,
         CaptureIssue,
@@ -413,6 +414,7 @@ mod tests {
             capture_integrity: CaptureIntegrity::Unknown,
             capture_window: capture_window(BASE, BASE + 20 * REV),
             saturated_samples: vibro_types::SampleCount::ZERO,
+            adc_headroom: AdcHeadroom::new(BASE, vibro_types::AdcCount::ZERO),
             iq_std,
             revolutions: 20,
             rpm: Rpm::new(3000.0),

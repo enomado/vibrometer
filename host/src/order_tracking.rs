@@ -12,9 +12,18 @@ use vibro_types::{
     SampleCount,
 };
 
+// Предельные 24-битные коды ADS1256 после расширения знака (таблица 16).
+const ADS1256_MIN_CODE: i32 = -8_388_608;
+const ADS1256_MAX_CODE: i32 = 8_388_607;
+
 pub(crate) fn is_ads1256_saturated(raw: AdcCount) -> bool {
-    // Предельные 24-битные коды ADS1256 после расширения знака (таблица 16).
-    matches!(raw.as_i32(), 8_388_607 | -8_388_608)
+    matches!(raw.as_i32(), ADS1256_MIN_CODE | ADS1256_MAX_CODE)
+}
+
+pub(crate) fn ads1256_headroom_lsb(raw: AdcCount) -> u32 {
+    let code = raw.as_i32();
+    code.abs_diff(ADS1256_MIN_CODE)
+        .min(code.abs_diff(ADS1256_MAX_CODE))
 }
 
 /// Результат IQ-демодуляции в одной точке (один оборот).

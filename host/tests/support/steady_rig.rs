@@ -68,6 +68,27 @@ pub(super) fn recording_with_two_channel_plateaus() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий для CLI и графика.
+pub(super) fn recording_with_adc_headroom() -> Recording {
+    let mut rec = continuous_plateaus(&[(11, FAST_REV, 1200.0, 0.6)]);
+    rec.filename = "001.parquet".into();
+    rec.pga = 8;
+    rec.capture.as_mut().unwrap().periods[0].pga = rec.pga;
+    let seconds = |index| (index * SAMPLE_STEP) as f64 / SYSTIMER_HZ;
+    rec.selection = Some(Selection {
+        t_from: seconds(39),
+        t_to:   seconds(439),
+    });
+    // В выделении оба крайних сэмпла лежат в неполных оборотах.
+    rec.samples[38].ch0 = AdcCount(-8_388_608);
+    rec.samples[38].ch1 = AdcCount(8_388_607);
+    rec.samples[39].ch0 = AdcCount(8_388_599);
+    rec.samples[40].ch0 = AdcCount(-8_388_599);
+    rec.samples[439].ch1 = AdcCount(-8_388_608);
+    rec.samples[440].ch1 = AdcCount(8_388_607);
+    rec
+}
+
 // ДПФ 40 квантованных отсчётов даёт 900,012783768 LSB при PGA 1.
 // Семь прямых векторов и один противоположный дают средний ¾ амплитуды.
 #[allow(dead_code)] // Сценарий используется приёмником и analyze_phase.
