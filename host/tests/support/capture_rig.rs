@@ -3,6 +3,7 @@ use std::f64::consts::TAU;
 use vibro_protocol::{
     CaptureEpoch,
     CaptureEvent,
+    CaptureFault,
     CaptureJournalGap,
     CaptureLoss,
     CaptureLossKind,
@@ -664,6 +665,39 @@ pub(super) fn recording_with_capture_pause_and_gap(omitted_transitions: u64) -> 
         }),
     );
     rec
+}
+
+#[allow(dead_code)] // Общие сценарии для панели и CLI.
+pub(super) fn capture_pause_totals_cases() -> [(Recording, &'static [&'static str]); 7] {
+    const SUM: &str = "Паузы захвата · смена настроек · известная длительность 40000 тиков (0.002500000 с) · с неизвестным концом 0";
+    const CLIPPED: &str = "Паузы захвата · смена настроек · известная длительность 8000 тиков (0.000500000 с) · с неизвестным концом 0";
+    const RECOVERING: &str = "Паузы захвата · Восстановление · ошибка SPI · известная длительность 0 тиков (0.000000000 с) · с неизвестным концом 1";
+    let mut mixed = recording_with_capture_pause_and_gap(1);
+    mixed.capture.as_mut().unwrap().events[0] = CaptureEvent::Transition {
+        tick:  BOUNDARY - 32_000,
+        state: CaptureState::Paused(CapturePause::Recovering(CaptureFault::Spi)),
+    };
+    let mut disconnected = recording_with_capture_pauses();
+    let capture = disconnected.capture.as_mut().unwrap();
+    capture.ended_by_disconnect = true;
+    capture.journal_coverage = Some(BASE..END - 4000);
+    [
+        (recording_with_capture_pauses(), &[SUM]),
+        (recording_with_capture_pause_and_gap(0), &[SUM]),
+        (
+            recording_with_capture_pause_and_gap(1),
+            &[
+                "Паузы захвата · смена настроек · известная длительность 8000 тиков (0.000500000 с) · с неизвестным концом 1",
+            ],
+        ),
+        (mixed, &[RECOVERING, CLIPPED]),
+        (
+            disconnected,
+            &["Паузы захвата · смена настроек · известная длительность 32000 тиков (0.002000000 с) · с неизвестным концом 1"],
+        ),
+        (recording_with_gain_change(), &[]),
+        (legacy_recording(&recording_with_capture_pauses()), &[]),
+    ]
 }
 
 #[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.

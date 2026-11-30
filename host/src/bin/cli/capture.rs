@@ -7,6 +7,7 @@ use std::io::{
 use vibro_receiver::capture_summary::{
     CaptureSummary,
     JOURNAL_TIMELINE_TITLE,
+    JournalEntry,
     LOSS_BOUNDARY_NOTE,
     NO_KEYPHASOR_INTERVAL,
     SAMPLE_GAPS_TITLE,
@@ -152,6 +153,9 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         writeln!(out, "  Запись прервана обрывом связи до первого сэмпла")?;
     }
     let timeline = summary.journal_timeline();
+    for total in JournalEntry::pause_totals(&timeline) {
+        writeln!(out, "  {total}")?;
+    }
     writeln!(out, "  {JOURNAL_TIMELINE_TITLE}")?;
     if timeline.is_empty() {
         return writeln!(out, "    В границах записи нет событий журнала");

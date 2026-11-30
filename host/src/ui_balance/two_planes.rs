@@ -11,6 +11,7 @@ use vibro_receiver::balancing::report::{
     TwoPlaneControlResult as ControlResult,
     matrix_conditioning_text,
     plane_contribution_lines,
+    prediction_detail_lines,
     two_plane_text,
 };
 use vibro_receiver::balancing::session::{
@@ -801,9 +802,7 @@ impl ShowControlResult for ControlResult {
             let support = i + 1;
             show_residual_comparison(ui, Some(support), &initial, &run, expected.map(|p| p.residual));
             if let Some(prediction) = expected {
-                for line in
-                    plane_contribution_lines(support, initial.vector.amplitude, prediction.contributions)
-                {
+                for line in prediction_detail_lines(support, initial.vector.amplitude, prediction) {
                     ui.small(line);
                 }
             }

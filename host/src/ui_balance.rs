@@ -5988,7 +5988,7 @@ mod tests {
     }
 
     #[test]
-    fn control_residual_plane_contributions() {
+    fn control_prediction_spread_contributions_panel() {
         use vibro_analysis::balance::influence::InfluenceMatrix;
 
         let temp = tempfile::tempdir().unwrap();
@@ -6043,6 +6043,10 @@ mod tests {
                 .filter(|line| line.starts_with("Вклад плоскости "))
                 .collect();
             let text = ui.copy_balance_result();
+            two_plane_rig::assert_control_prediction_spread_contributions(text.lines(), index == 1);
+            for row in text.lines().filter(|line| line.starts_with("Разброс прогноза 1× · ")) {
+                assert!(text_shapes(&output).any(|shape| shape.galley.text() == row), "{row}");
+            }
             let predictions = result.expected.unwrap();
             for (support, ((prediction, run), expected)) in
                 predictions.into_iter().zip(runs).zip(oracle).enumerate()

@@ -364,10 +364,10 @@ pub fn two_plane_text(
                 result.expected.map(|predictions| predictions[i].residual),
             );
             if let Some(predictions) = result.expected {
-                for line in plane_contribution_lines(
+                for line in prediction_detail_lines(
                     support,
                     measurements.initial[i].vector.amplitude,
-                    predictions[i].contributions,
+                    predictions[i],
                 ) {
                     writeln!(text, "{line}").unwrap();
                 }
@@ -654,6 +654,20 @@ pub fn plane_contribution_lines(
         let vector = residual_vector_text(vector, initial_amplitude);
         format!("Вклад плоскости {} в 1× · опора {support} · {vector}", plane + 1)
     })
+}
+
+pub fn prediction_detail_lines(
+    support: usize,
+    initial_amplitude: f64,
+    prediction: TwoPlaneResidualPrediction,
+) -> impl Iterator<Item = String> {
+    let contributions = prediction.spread_contributions;
+    let [first, second] = contributions.trials;
+    let detail = format!(
+        "Разброс прогноза 1× · опора {support} · {:.2} LSB при PGA 1 · начальный пуск {:.2} · пробный пуск 1 {first:.2} · пробный пуск 2 {second:.2}",
+        prediction.residual.spread, contributions.initial,
+    );
+    plane_contribution_lines(support, initial_amplitude, prediction.contributions).chain([detail])
 }
 
 pub fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeComparison) -> String {

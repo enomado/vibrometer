@@ -1117,6 +1117,18 @@ fn capture_pause_unknown_end_panel() {
 }
 
 #[test]
+fn capture_pause_totals_panel() {
+    for (rec, expected) in capture_rig::capture_pause_totals_cases() {
+        let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+        let rows: Vec<_> = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|row| row.starts_with("Паузы захвата · "))
+            .collect();
+        assert_eq!(rows, expected);
+    }
+}
+
+#[test]
 fn capture_plot_epoch_interval_stats_matches_cli_rows() {
     let rec = parquet_round_trip(&recording_with_epoch_interval_stats());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);

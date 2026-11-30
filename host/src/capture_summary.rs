@@ -38,7 +38,9 @@ use crate::recording_file::{
 };
 use crate::run_estimate::capture::{
     CaptureIssue,
+    UnknownPauseEnd,
     VerifiedCaptureRange,
+    capture_pause_label,
     check_sample_order,
     epoch_settings_conflicts,
     frame_gap_resumes,
@@ -585,10 +587,43 @@ pub struct JournalEntry {
     issue:             CaptureIssue,
     recording_start:   u64,
     clipped:           bool,
-    pause_end_unknown: bool,
+    pause_end_unknown: Option<UnknownPauseEnd>,
 }
 
 impl JournalEntry {
+    pub fn pause_totals(timeline: &[Self]) -> Vec<PauseTotal> {
+        let mut totals: Vec<PauseTotal> = Vec::new();
+        for entry in timeline {
+            let CaptureIssue::Transition {
+                state: CaptureState::Paused(reason),
+                ..
+            } = entry.issue
+            else {
+                continue;
+            };
+            // Причин немного. Сохраняем порядок их первого появления в журнале.
+            let index = totals
+                .iter()
+                .position(|row| row.reason == reason)
+                .unwrap_or_else(|| {
+                    let index = totals.len();
+                    totals.push(PauseTotal {
+                        reason,
+                        known_duration: IntervalTicks(0),
+                        unknown_ends: 0,
+                    });
+                    index
+                });
+            let total = &mut totals[index];
+            if entry.pause_end_unknown.is_some() {
+                total.unknown_ends += 1;
+            } else {
+                total.known_duration.0 += entry.ticks.end - entry.ticks.start;
+            }
+        }
+        totals
+    }
+
     pub fn times(&self) -> Range<f64> {
         let seconds = |tick| (tick - self.recording_start) as f64 / SYSTIMER_HZ;
         seconds(self.ticks.start)..seconds(self.ticks.end)
@@ -597,18 +632,41 @@ impl JournalEntry {
     fn write_issue(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.issue {
             issue @ CaptureIssue::Transition {
-                state: CaptureState::Paused(CapturePause::Recovering(_)),
+                state: CaptureState::Paused(reason),
                 ..
-            } => write!(f, "Восстановление · {issue}"),
-            issue @ CaptureIssue::Transition {
-                state: CaptureState::Paused(CapturePause::Stopped(_)),
-                ..
-            } => write!(f, "Остановка · {issue}"),
+            } => write!(f, "{}{issue}", pause_stage(*reason)),
             issue @ CaptureIssue::JournalGap(gap) => {
                 write!(f, "{issue} · пропущено переходов {}", gap.omitted_transitions)
             }
             issue => write!(f, "{issue}"),
         }
+    }
+}
+
+fn pause_stage(reason: CapturePause) -> &'static str {
+    match reason {
+        CapturePause::Recovering(_) => "Восстановление · ",
+        CapturePause::Stopped(_) => "Остановка · ",
+        _ => "",
+    }
+}
+
+pub struct PauseTotal {
+    reason:         CapturePause,
+    known_duration: IntervalTicks,
+    unknown_ends:   usize,
+}
+
+impl fmt::Display for PauseTotal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Паузы захвата · {}{} · известная длительность {} · с неизвестным концом {}",
+            pause_stage(self.reason),
+            capture_pause_label(self.reason),
+            self.known_duration,
+            self.unknown_ends,
+        )
     }
 }
 
@@ -629,8 +687,12 @@ impl fmt::Display for JournalEntry {
         let (from, to) = (self.ticks.start, self.ticks.end);
         write!(f, "тики {from}–{to} · {:.9}–{:.9} с · ", times.start, times.end)?;
         self.write_issue(f)?;
-        if self.pause_end_unknown {
-            return f.write_str(" · конец паузы неизвестен (пропущены переходы журнала)");
+        if let Some(unknown_end) = self.pause_end_unknown {
+            let reason = match unknown_end {
+                UnknownPauseEnd::OmittedTransitions => "пропущены переходы журнала",
+                UnknownPauseEnd::UnconfirmedTail => "не подтверждён край журнала",
+            };
+            return write!(f, " · конец паузы неизвестен ({reason})");
         }
         let duration = to - from;
         let label = if self.clipped

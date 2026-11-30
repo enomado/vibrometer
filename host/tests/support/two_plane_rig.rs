@@ -124,6 +124,51 @@ pub(super) fn session_fixture(dir: &Path, acquisition: Acquisition) -> TwoPlaneS
     }
 }
 
+pub(super) fn assert_control_prediction_spread_contributions<'a>(
+    rows: impl Iterator<Item = &'a str>,
+    first_plane_loaded: bool,
+) {
+    let mut rows = rows.filter(|row| row.starts_with("Разброс прогноза 1× · "));
+    // Сложение комплексных весов относительно пробных грузов из session_fixture.
+    let first = if first_plane_loaded { 3.5 / 3.0 } else { 0.0 };
+    let second = 2.0 / 3.5;
+    let a = -40.0_f64.to_radians();
+    let b = 25.0_f64.to_radians();
+    let real = 1.0 - first * a.cos() - second * b.cos();
+    let imag = first * a.sin() + second * b.sin();
+    let initial = real.hypot(imag);
+    for (i, (scatter, revs)) in [([24.0, 36.0, 42.0], 12.0), ([36.0, 48.0, 60.0], 10.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let prefix = format!("Разброс прогноза 1× · опора {} · ", i + 1);
+        let row = rows.next().expect("строка разброса прогноза для каждой опоры");
+        let fields: Vec<_> = row.strip_prefix(&prefix).unwrap().split(" · ").collect();
+        let [total, from_initial, from_first, from_second] = fields.as_slice() else {
+            panic!("{row}");
+        };
+        let total = total.strip_suffix(" LSB при PGA 1").unwrap().parse::<f64>().unwrap();
+        let contributions = [
+            ("начальный пуск ", from_initial),
+            ("пробный пуск 1 ", from_first),
+            ("пробный пуск 2 ", from_second),
+        ]
+        .map(|(prefix, field)| field.strip_prefix(prefix).unwrap().parse::<f64>().unwrap());
+        // Два возмущённых оборота ±A дают выборочное СКО A·√(2/(n−1)).
+        let scale = (2.0_f64 / (revs - 1.0)).sqrt();
+        let expected = std::array::from_fn::<_, 3, _>(|j| [initial, first, second][j] * scale * scatter[j]);
+        for (actual, expected) in contributions.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 0.025, "{actual} ≠ {expected} · {row}");
+        }
+        assert!((total - expected.into_iter().sum::<f64>()).abs() < 0.05, "{row}");
+        assert!((total - contributions.into_iter().sum::<f64>()).abs() < 0.021, "{row}");
+        if !first_plane_loaded {
+            assert_eq!(contributions[1], 0.0, "{row}");
+        }
+    }
+    assert_eq!(rows.next(), None);
+}
+
 pub(super) fn sample_count_session(dir: &Path) -> TwoPlaneSession {
     let mut session = session_fixture(dir, Acquisition::MoveSensor(Channel::Ch0));
     session.history = SavedHistory::default();

@@ -333,6 +333,28 @@ pub fn residual_prediction_spreads<const N: usize>(
     weights: [TrialWeight; N],
     installed: [&[TrialWeight]; N],
 ) -> [f64; N] {
+    residual_prediction_spread_contributions(initial, trials, weights, installed).map(PredictionSpread::total)
+}
+
+/// Вклады калибровочных пусков в радиус на одной опоре, в LSB при PGA 1.
+#[derive(Clone, Copy)]
+pub struct PredictionSpread<const N: usize> {
+    pub initial: f64,
+    pub trials:  [f64; N],
+}
+
+impl<const N: usize> PredictionSpread<N> {
+    pub fn total(self) -> f64 {
+        self.initial + self.trials.iter().sum::<f64>()
+    }
+}
+
+pub(super) fn residual_prediction_spread_contributions<const N: usize>(
+    initial: &[RunMeasurement; N],
+    trials: &[[RunMeasurement; N]; N],
+    weights: [TrialWeight; N],
+    installed: [&[TrialWeight]; N],
+) -> [PredictionSpread<N>; N] {
     // При rⱼ = ΣWⱼ/Tⱼ прогноз равен (1 − Σrⱼ)·V₀ + Σrⱼ·Vⱼ.
     // Все столбцы используют один V₀ на опоре, поэтому складываем его веса до взятия модуля.
     let ratios = std::array::from_fn(|j| {
@@ -343,13 +365,7 @@ pub fn residual_prediction_spreads<const N: usize>(
     let sum = ratios
         .into_iter()
         .fold(VibroVector::ZERO.to_complex(), |a, b| a + b);
-    vibration_radii(
-        initial,
-        trials,
-        None,
-        (1.0 - sum).norm(),
-        ratios.map(|r| r.norm()),
-    )
+    vibration_spread_contributions(initial, trials, (1.0 - sum).norm(), ratios.map(|r| r.norm()))
 }
 
 pub(super) fn propagate<const N: usize>(
@@ -372,13 +388,15 @@ pub(super) fn propagate<const N: usize>(
         .iter()
         .copied()
         .fold(VibroVector::ZERO.to_complex(), |a, b| a + b);
-    let vibration_radii = vibration_radii(
+    let contributions = vibration_spread_contributions(
         &initial,
         &trials,
-        control.as_ref(),
         (direct - sum).norm(),
         ratios.map(|r| r.norm()),
     );
+    let vibration_radii = std::array::from_fn::<_, N, _>(|support| {
+        contributions[support].total() + control.as_ref().map_or(0.0, |run| run[support].iq_std)
+    });
     std::array::from_fn(|plane| {
         let radius = inverse_columns
             .iter()
@@ -393,22 +411,17 @@ pub(super) fn propagate<const N: usize>(
     })
 }
 
-fn vibration_radii<const N: usize>(
+fn vibration_spread_contributions<const N: usize>(
     initial: &[RunMeasurement; N],
     trials: &[[RunMeasurement; N]; N],
-    control: Option<&[RunMeasurement; N]>,
     initial_factor: f64,
     trial_factors: [f64; N],
-) -> [f64; N] {
+) -> [PredictionSpread<N>; N] {
     // Сумма радиусов допускает общие источники разброса между пусками.
     std::array::from_fn(|support| {
-        let trial_radius = trials
-            .iter()
-            .zip(trial_factors)
-            .map(|(run, factor)| factor * run[support].iq_std)
-            .sum::<f64>();
-        initial_factor * initial[support].iq_std
-            + trial_radius
-            + control.map_or(0.0, |run| run[support].iq_std)
+        PredictionSpread {
+            initial: initial_factor * initial[support].iq_std,
+            trials:  std::array::from_fn(|plane| trial_factors[plane] * trials[plane][support].iq_std),
+        }
     })
 }

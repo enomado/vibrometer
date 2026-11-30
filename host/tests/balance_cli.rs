@@ -497,6 +497,19 @@ fn replay_operator_report_two_planes() {
 }
 
 #[test]
+fn control_prediction_spread_contributions_operator_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut session = two_plane_rig::session_fixture(dir, Acquisition::MoveSensor(Channel::Ch1));
+    for index in [0, 1] {
+        session.history.selected = Some(ControlIndex(index));
+        write_two_plane_session(dir, &session);
+        let stdout = assert_operator_report(dir, "replay-two-plane", TWO_PLANE_SESSION_NAME, Mode::TwoPlanes);
+        two_plane_rig::assert_control_prediction_spread_contributions(stdout.lines(), index == 1);
+    }
+}
+
+#[test]
 fn replay_operator_report_conflicts_with_history() {
     let temp = tempfile::tempdir().unwrap();
     for command in ["replay-one-plane", "replay-two-plane"] {

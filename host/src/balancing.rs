@@ -53,7 +53,9 @@ pub mod uncertainty;
 
 use self::uncertainty::{
     CorrectionUncertainty,
+    PredictionSpread,
     propagate,
+    residual_prediction_spread_contributions,
     residual_prediction_spreads,
 };
 
@@ -125,9 +127,10 @@ pub struct ResidualPrediction {
 
 #[derive(Clone, Copy)]
 pub struct TwoPlaneResidualPrediction {
-    pub residual:      ResidualPrediction,
+    pub residual:             ResidualPrediction,
     /// Вклады грузов на эту опору в порядке плоскостей.
-    pub contributions: [VibroVector; 2],
+    pub contributions:        [VibroVector; 2],
+    pub spread_contributions: PredictionSpread<2>,
 }
 
 /// Груз в одной плоскости по начальному и пробному пускам.
@@ -305,14 +308,15 @@ impl TwoPlaneMeasurements {
             self.initial.map(|run| run.vector),
             installed.map(|loads| loads.iter().copied()),
         )?;
-        let spreads = residual_prediction_spreads(&self.initial, &self.trials, weights, installed);
+        let spreads = residual_prediction_spread_contributions(&self.initial, &self.trials, weights, installed);
         Ok(std::array::from_fn(|i| {
             TwoPlaneResidualPrediction {
-                residual:      ResidualPrediction {
+                residual:             ResidualPrediction {
                     vector: predictions[i].vector,
-                    spread: spreads[i],
+                    spread: spreads[i].total(),
                 },
-                contributions: predictions[i].contributions,
+                contributions:        predictions[i].contributions,
+                spread_contributions: spreads[i],
             }
         }))
     }

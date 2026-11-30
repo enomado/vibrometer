@@ -8,6 +8,7 @@ use vibro_receiver::capture_summary::{
     CaptureSummary,
     FrameGaps,
     JOURNAL_TIMELINE_TITLE,
+    JournalEntry,
     LOSS_BOUNDARY_NOTE,
     LossCount,
     SAMPLE_GAPS_TITLE,
@@ -51,10 +52,9 @@ fn show_losses(ui: &mut egui::Ui, losses: &[LossCount], outside: Option<String>)
     });
 }
 
-fn show_journal_timeline(ui: &mut egui::Ui, summary: &CaptureSummary<'_>) -> Option<Range<f64>> {
+fn show_journal_timeline(ui: &mut egui::Ui, timeline: &[JournalEntry]) -> Option<Range<f64>> {
     egui::CollapsingHeader::new(JOURNAL_TIMELINE_TITLE)
         .show(ui, |ui| {
-            let timeline = summary.journal_timeline();
             if timeline.is_empty() {
                 ui.label("В границах записи нет событий журнала");
                 return None;
@@ -434,7 +434,11 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                 None
             } else {
                 let frame_gap = show_frame_gaps(ui, summary.frame_gaps(), recording_ticks);
-                let journal_event = show_journal_timeline(ui, &summary);
+                let timeline = summary.journal_timeline();
+                for total in JournalEntry::pause_totals(&timeline) {
+                    ui.label(total.to_string());
+                }
+                let journal_event = show_journal_timeline(ui, &timeline);
                 let sample_gap = show_sample_gaps(ui, &summary);
                 boundary.or(frame_gap).or(journal_event).or(sample_gap)
             };

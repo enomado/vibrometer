@@ -907,6 +907,22 @@ fn capture_pause_unknown_end_cli() {
 }
 
 #[test]
+fn capture_pause_totals_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    for (rec, expected) in capture_rig::capture_pause_totals_cases() {
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        let rows: Vec<_> = out
+            .lines()
+            .map(str::trim)
+            .filter(|row| row.starts_with("Паузы захвата · "))
+            .collect();
+        assert_eq!(rows, expected);
+    }
+}
+
+#[test]
 fn capture_summary_frame_gaps_keep_counts_separate_from_rdata_losses() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("001.parquet");

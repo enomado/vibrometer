@@ -122,14 +122,7 @@ impl fmt::Display for CaptureIssue {
             Self::Transition { tick, state } => {
                 match state {
                     CaptureState::Paused(reason) => {
-                        let reason = match reason {
-                            CapturePause::Startup => "запуск АЦП",
-                            CapturePause::Reconfiguration => "смена настроек",
-                            CapturePause::Retry => "повторный запуск захвата",
-                            CapturePause::Recovering(fault) | CapturePause::Stopped(fault) => {
-                                capture_fault_label(*fault)
-                            }
-                        };
+                        let reason = capture_pause_label(*reason);
                         write!(f, "пауза захвата ({reason}), тик {tick}")
                     }
                     CaptureState::Armed { .. } => write!(f, "начало эпохи захвата, тик {tick}"),
@@ -212,6 +205,15 @@ impl fmt::Display for CaptureIssue {
             }
             Self::ZeroSampleRate => write!(f, "частота дискретизации периода равна нулю"),
         }
+    }
+}
+
+pub(crate) fn capture_pause_label(pause: CapturePause) -> &'static str {
+    match pause {
+        CapturePause::Startup => "запуск АЦП",
+        CapturePause::Reconfiguration => "смена настроек",
+        CapturePause::Retry => "повторный запуск захвата",
+        CapturePause::Recovering(fault) | CapturePause::Stopped(fault) => capture_fault_label(fault),
     }
 }
 
@@ -779,8 +781,13 @@ pub struct CaptureCut {
     /// Пустой диапазон означает переход в одном тике.
     pub ticks: Range<u64>,
     pub issue: CaptureIssue,
-    /// Правый край исключённого диапазона задан пропуском переходов журнала.
-    pub(crate) pause_end_unknown: bool,
+    pub(crate) pause_end_unknown: Option<UnknownPauseEnd>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UnknownPauseEnd {
+    OmittedTransitions,
+    UnconfirmedTail,
 }
 
 fn frame_gaps(capture: &RecordingCapture) -> impl Iterator<Item = &ReceivedFrameGap> {
@@ -804,7 +811,7 @@ pub fn capture_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
             // Оба сэмпла по краям пропуска остаются в своих участках.
             ticks:             gap.before_tick + 1..gap.after_tick,
             issue:             CaptureIssue::FrameGap(gap.clone()),
-            pause_end_unknown: false,
+            pause_end_unknown: None,
         }
     }));
     cuts.sort_unstable_by_key(|cut| cut.ticks.start);
@@ -822,7 +829,7 @@ pub fn journal_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
                 cuts.push(CaptureCut {
                     ticks:             loss.first_tick..loss.last_tick.saturating_add(1),
                     issue:             CaptureIssue::Loss(loss),
-                    pause_end_unknown: false,
+                    pause_end_unknown: None,
                 })
             }
             CaptureEvent::JournalGap(gap) => {
@@ -830,7 +837,7 @@ pub fn journal_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
                 cuts.push(CaptureCut {
                     ticks:             gap.first_tick..end,
                     issue:             CaptureIssue::JournalGap(gap),
-                    pause_end_unknown: false,
+                    pause_end_unknown: None,
                 });
                 if gap.omitted_transitions > 0 {
                     transitions.push((end, None));
@@ -847,7 +854,7 @@ pub fn journal_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
             cuts.push(CaptureCut {
                 ticks:             start..tick,
                 issue:             CaptureIssue::Transition { tick: start, state },
-                pause_end_unknown: next_state.is_none(),
+                pause_end_unknown: next_state.is_none().then_some(UnknownPauseEnd::OmittedTransitions),
             });
         }
         match next_state {
@@ -856,17 +863,24 @@ pub fn journal_cuts(capture: &RecordingCapture, end_tick: u64) -> Vec<CaptureCut
                 cuts.push(CaptureCut {
                     ticks:             tick..tick,
                     issue:             CaptureIssue::Transition { tick, state },
-                    pause_end_unknown: false,
+                    pause_end_unknown: None,
                 })
             }
             None => {}
         }
     }
     if let Some((start, state)) = paused {
+        // Для открытой паузы край записи задаёт длительность только при
+        // подтверждённом журнале до этого края.
+        let pause_end_unknown = capture
+            .journal_coverage
+            .as_ref()
+            .is_none_or(|coverage| coverage.end < end_tick)
+            .then_some(UnknownPauseEnd::UnconfirmedTail);
         cuts.push(CaptureCut {
-            ticks:             start..end_tick,
-            issue:             CaptureIssue::Transition { tick: start, state },
-            pause_end_unknown: false,
+            ticks: start..end_tick,
+            issue: CaptureIssue::Transition { tick: start, state },
+            pause_end_unknown,
         });
     }
     cuts.sort_unstable_by_key(|cut| cut.ticks.start);
