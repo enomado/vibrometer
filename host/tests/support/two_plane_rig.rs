@@ -1,6 +1,7 @@
 use std::f64::consts::TAU;
 use std::path::Path;
 
+use vibro_protocol::CaptureEpoch;
 use vibro_receiver::balancing::session::{
     Acquisition,
     ControlIndex,
@@ -14,8 +15,11 @@ use vibro_receiver::balancing::session::{
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
+    ReceivedPeriod,
     Recording,
+    RecordingCapture,
     Selection,
+    load_recording,
     write_parquet,
 };
 use vibro_types::{
@@ -118,6 +122,48 @@ pub(super) fn session_fixture(dir: &Path, acquisition: Acquisition) -> TwoPlaneS
             selected: Some(ControlIndex(0)),
         },
     }
+}
+
+pub(super) fn sample_count_session(dir: &Path) -> TwoPlaneSession {
+    let mut session = session_fixture(dir, Acquisition::MoveSensor(Channel::Ch0));
+    session.history = SavedHistory::default();
+    let [initial, trial, _] = &session.setup.calibration;
+    let path = dir.join(&initial.first.filename);
+    let mut first = load_recording(&path, None);
+    // 521 отсчёт при шаге 0,5 мс в окне 0,300–0,560 с.
+    // Убираем отсчёт на неполном обороте слева, в 0,3005 с.
+    first.samples.remove(601);
+    write_parquet(&path, &first);
+
+    let path = dir.join(&initial.second.as_ref().unwrap().filename);
+    let mut second = load_recording(&path, None);
+    let from = second.samples[0].tick;
+    let to = second.samples.last().unwrap().tick;
+    second.capture = Some(RecordingCapture {
+        periods:             vec![ReceivedPeriod {
+            epoch:       Some(CaptureEpoch(1)),
+            sample_rate: second.sample_rate,
+            pga:         second.pga,
+            ticks:       from..=to,
+        }],
+        events:              Vec::new(),
+        frame_gaps:          Some(Vec::new()),
+        journal_coverage:    Some(from..to + 1),
+        ended_by_disconnect: false,
+    });
+    write_parquet(&path, &second);
+
+    let path = dir.join(&trial.second.as_ref().unwrap().filename);
+    let mut legacy = load_recording(&path, None);
+    legacy.ticks_reconstructed = true;
+    write_parquet(&path, &legacy);
+
+    let calibration = session
+        .setup
+        .calibrate(None, |run| run.recording_parquet(dir))
+        .unwrap();
+    session.influence = calibration.balance.influence.components();
+    session
 }
 
 /// Отклонения ±A на двух оборотах внутри тестового окна сохраняют средний 1×.

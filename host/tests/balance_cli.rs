@@ -242,6 +242,51 @@ fn balance_run_actual_sample_rate_in_operator_report() {
 }
 
 #[test]
+fn balance_run_sample_count_in_operator_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let session = two_plane_rig::sample_count_session(dir);
+    write_two_plane_session(dir, &session);
+    let report = assert_operator_report(dir, "replay-two-plane", TWO_PLANE_SESSION_NAME, Mode::TwoPlanes);
+    let [initial, trial, _] = &session.setup.calibration;
+    for (role, run, count, edges) in [
+        ("Начальный · опора 1", &initial.first, 520, [2.25, 17.75]),
+        (
+            "Начальный · опора 2",
+            initial.second.as_ref().unwrap(),
+            441,
+            [7.75, 12.25],
+        ),
+        (
+            "Пробный 1 · опора 2",
+            trial.second.as_ref().unwrap(),
+            441,
+            [7.75, 12.25],
+        ),
+    ] {
+        let heading = format!("{role} · {}", run.source_label(Channel::Ch0));
+        let mut rows = report.lines().skip_while(|row| *row != heading).skip(1);
+        let capture = rows.next().expect(&heading);
+        assert!(
+            capture.contains(&format!("· принято сэмплов {count} ·")),
+            "{capture}"
+        );
+        if role.starts_with("Пробный") {
+            assert!(
+                capture.ends_with("шкала времени восстановлена по номиналу"),
+                "{capture}"
+            );
+        }
+        let [leading, trailing] = edges;
+        assert_eq!(
+            rows.nth(2).unwrap().trim(),
+            format!("Вне оценки 1× · в начале {leading:.6} мс · в конце {trailing:.6} мс"),
+            "{heading}"
+        );
+    }
+}
+
+#[test]
 fn balance_run_sample_intervals_report_two_supports() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

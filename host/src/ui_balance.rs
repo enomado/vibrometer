@@ -1920,7 +1920,7 @@ mod tests {
         );
         assert_eq!(
             lines.next().unwrap(),
-            format!("  {}", measured.capture_report()),
+            format!("  {}", measured.capture_report_with_intervals()),
             "{source}"
         );
         assert_eq!(
@@ -2008,11 +2008,18 @@ mod tests {
                     ("Целостность подтверждена", "настройки периода захвата")
                 };
                 let rate = rec.sample_rate.as_u16();
+                let count = rec
+                    .samples
+                    .iter()
+                    .filter(|sample| (from..=to).contains(&sample.tick))
+                    .count();
+                let interval = SYSTIMER_HZ / f64::from(rate);
                 (
                     format!("{role} · {}", run.source_label(channel)),
                     format!(
-                        "  {integrity} · тики окна {from}–{to} · PGA {} · номинальная частота АЦП {rate} Гц ({settings_source}) · фактическая частота сэмплов {rate}.000 Гц",
+                        "  {integrity} · тики окна {from}–{to} · принято сэмплов {count} · PGA {} · номинальная частота АЦП {rate} Гц ({settings_source}) · фактическая частота сэмплов {rate}.000 Гц · интервалы между сэмплами · p99 {interval:.0} тиков ({seconds:.9} с) · максимум {interval:.0} тиков ({seconds:.9} с)",
                         rec.pga,
+                        seconds = interval / SYSTIMER_HZ,
                     ),
                 )
             })
@@ -3674,6 +3681,40 @@ mod tests {
         check(&ui.frame(Vec::new()), partial_label, partial_duration);
         ui.click("Назначить", 0);
         check(&ui.frame(Vec::new()), exact_label, exact_duration);
+    }
+
+    #[test]
+    fn balance_run_sample_count_in_assigned_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let session = two_plane_rig::sample_count_session(dir);
+        fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .references()
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.app.sections.chart = false;
+        ui.screen_height = 1400.0;
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_legacy(LEGACY_TWO_PLANES);
+
+        let output = ui.frame(Vec::new());
+        let rows: Vec<_> = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|row| row.contains("· принято сэмплов "))
+            .collect();
+        let [first, second, _, legacy, ..] = rows.as_slice() else {
+            panic!("нет сводок по обеим опорам начального и пробного пусков: {rows:?}");
+        };
+        assert!(first.contains("· принято сэмплов 520 ·"), "{first}");
+        assert!(second.contains("· принято сэмплов 441 ·"), "{second}");
+        assert!(second.starts_with("Целостность подтверждена"), "{second}");
+        assert!(legacy.contains("· принято сэмплов 441 ·"), "{legacy}");
+        assert!(legacy.ends_with("шкала времени восстановлена по номиналу"), "{legacy}");
     }
 
     #[test]
@@ -7339,6 +7380,7 @@ mod tests {
                 ui.click("Балансировка", 0);
                 ui.click("Две плоскости", 0);
                 ui.open_legacy(LEGACY_TWO_PLANES);
+                ui.scroll("Две плоскости", -280.0);
                 ui
             };
             let check = |copied: &str, control| {
@@ -7726,7 +7768,7 @@ mod tests {
         assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 23.23);
         assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 20.38);
         assert!(!copied.contains("036.parquet") && !copied.contains("037.parquet"));
-        let output = ui.scroll("Контрольный пуск 1", -700.0);
+        let output = ui.scroll(COPY_RESULT_LABEL, -680.0);
         let comparisons = assert_copied_comparisons(&copied, &output, 2);
         assert_copied_control_prediction(&copied, &output, 2);
         assert_copied_residual(&copied, "Ожидаемый 1× · опора 1 · ", 23.23);
