@@ -298,6 +298,18 @@ pub(super) fn recording_with_speed_excursion() -> Recording {
     continuous_plateaus(&SPEED_EXCURSION)
 }
 
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_largest_rpm_step() -> Recording {
+    let mut rec = recording_with_speed_excursion();
+    rec.filename = "001.parquet".into();
+    // Окно пересекает начало спада и обрезает по обороту на каждом краю.
+    rec.selection = Some(Selection {
+        t_from: 0.905,
+        t_to:   1.235,
+    });
+    rec
+}
+
 #[allow(dead_code)] // Сценарий для тестов общего оценщика.
 pub(super) fn recording_with_speed_excursion_and_short_plateau() -> Recording {
     recording_with_speed_excursion_and_short_plateau_at(FAST_REV)

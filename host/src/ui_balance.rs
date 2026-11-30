@@ -2902,6 +2902,58 @@ mod tests {
     }
 
     #[test]
+    fn run_largest_rpm_step_link_marks_pair_in_the_original_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_largest_rpm_step();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let window = rec.selection.clone().unwrap();
+        let (_, bounds, rows) =
+            measure_recording_with_revolutions(&rec, Some(&window), RunLimits::default(), Channel::Ch0)
+                .unwrap();
+        assert!(bounds.t_from > window.t_from && bounds.t_to < window.t_to);
+        let (pair, change) = rows
+            .array_windows::<2>()
+            .map(|pair @ [first, second]| (pair, second.rpm.as_f64() - first.rpm.as_f64()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let from = pair[0].bounds.t_from;
+        let to = pair[1].bounds.t_to;
+
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(window.clone()));
+        ui.click(&format!("Обороты в оценке 1× · CH0 · {}", rows.len()), 0);
+        ui.click(
+            &format!(
+                "Наибольшее изменение между соседними оборотами · {change:+.3} об/мин · {from:.6}–{to:.6} с"
+            ),
+            0,
+        );
+
+        let output = ui.frame(Vec::new());
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        let focused = estimate.focused_run_range.as_ref().unwrap();
+        assert_eq!((focused.t_from, focused.t_to), (from, to));
+        assert_eq!(ui.app.chart.locked_cursor_t, Some(from.midpoint(to)));
+        assert_eq!(estimate.window, window);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == egui::Color32::from_rgb(106, 220, 181))
+                })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn evaluated_window_navigation_preserves_the_assigned_window_and_channel() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = steady_rig::recording_with_partial_window_edges();

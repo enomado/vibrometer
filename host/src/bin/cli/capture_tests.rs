@@ -675,7 +675,7 @@ fn verified_ranges_splits_at_the_frame_gap_and_epoch_and_measures_actual_rate() 
         .lines()
         .map(str::trim)
         .skip_while(|line| !line.starts_with("Длительность подтверждённых участков"))
-        .filter(|line| !line.starts_with("Начало участка · "))
+        .filter(|line| !line.starts_with("Начало участка · ") && !line.starts_with("Конец участка · "))
         .take(7)
         .collect::<Vec<_>>();
     assert_eq!(
@@ -720,6 +720,17 @@ fn verified_range_start_reason_cli() {
             .filter(|row| row.starts_with("Начало участка · "))
             .collect();
         assert_eq!(rows, expected);
+    }
+}
+
+#[test]
+fn capture_verified_range_end_reason_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    for (rec, expected) in capture_rig::verified_range_end_reason_cases() {
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        capture_rig::assert_verified_range_end_rows(out.lines().map(str::trim), &expected);
     }
 }
 

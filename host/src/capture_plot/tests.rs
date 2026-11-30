@@ -1555,6 +1555,21 @@ fn verified_range_start_reason_panel() {
 }
 
 #[test]
+fn capture_verified_range_end_reason_panel() {
+    for (rec, expected) in capture_rig::verified_range_end_reason_cases() {
+        let (_, output) = render(
+            parquet_round_trip(&rec),
+            false,
+            &[SUMMARY_TITLE, VERIFIED_RANGES_TITLE],
+        );
+        capture_rig::assert_verified_range_end_rows(
+            text_shapes(&output).map(|shape| shape.galley.text()),
+            &expected,
+        );
+    }
+}
+
+#[test]
 fn capture_epoch_saturation_counts_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_saturation_counts());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);

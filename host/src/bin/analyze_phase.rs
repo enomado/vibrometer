@@ -387,6 +387,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                         writeln!(out, "{num:>3}  {label} амплитуды 1× · {}", revolution.amplitude_label())?;
                     }
                 }
+                if let Some(step) = RunRevolution::largest_rpm_step(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {step}")?;
+                }
                 let farthest = RunRevolution::farthest_from_mean(&analysis.revolutions);
                 for revolution in &analysis.revolutions {
                     let marker = if farthest.is_some_and(|farthest| std::ptr::eq(revolution, farthest)) {
@@ -443,6 +446,7 @@ mod tests {
     use vibro_receiver::run_estimate::measure_recording_with_revolutions;
     use vibro_types::{
         AdcCount,
+        Rpm,
         SampleCount,
     };
 
@@ -456,6 +460,7 @@ mod tests {
         ExitCode,
         Parser,
         RunLimits,
+        RunRevolution,
         Selection,
         WindowKind,
         analyze,
@@ -1012,6 +1017,77 @@ mod tests {
             );
         }
         assert_eq!(extrema.next(), None, "{out}");
+    }
+
+    #[test]
+    fn run_largest_rpm_step_cli_matches_adjacent_complete_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_largest_rpm_step();
+        let window = rec.selection.as_ref().unwrap();
+        write_parquet(&dir.path().join(&rec.filename), &rec);
+        let cli = Cli::try_parse_from([
+            "analyze-phase",
+            "1",
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--list-revolutions",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+        let out = String::from_utf8(out).unwrap();
+
+        let rows: Vec<_> = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("  1  оборот "))
+            .map(|row| {
+                let mut fields = row.split(" · ");
+                let times = fields.next().unwrap().strip_suffix(" с").unwrap();
+                let (from, to) = times.split_once('–').unwrap();
+                let rpm = fields.next().unwrap().strip_suffix(" об/мин").unwrap();
+                (from, to, rpm.parse::<f64>().unwrap())
+            })
+            .collect();
+        assert!(rows.first().unwrap().0.parse::<f64>().unwrap() > window.t_from);
+        assert!(rows.last().unwrap().1.parse::<f64>().unwrap() < window.t_to);
+        let (from, to, change) = rows
+            .array_windows::<2>()
+            .map(|&[(from, _, first_rpm), (_, to, second_rpm)]| (from, to, second_rpm - first_rpm))
+            .max_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))
+            .unwrap();
+        assert!(change < 0.0, "{out}");
+
+        let mut steps = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("  1  Наибольшее изменение между соседними оборотами · "));
+        let (reported, bounds) = steps.next().expect(&out).split_once(" об/мин · ").unwrap();
+        assert_eq!(bounds, format!("{from}–{to} с"));
+        assert!(reported.starts_with('-'));
+        // Каждая напечатанная скорость и сама разность округлены до 0,001 об/мин.
+        assert!((reported.parse::<f64>().unwrap() - change).abs() < 0.0015);
+        assert_eq!(steps.next(), None);
+    }
+
+    #[test]
+    fn run_largest_rpm_step_prefers_earlier_opposite_change_at_tie() {
+        let rec = steady_rig::recording_with_largest_rpm_step();
+        let (_, _, mut revolutions) = measure_recording_with_revolutions(
+            &rec,
+            rec.selection.as_ref(),
+            RunLimits::default(),
+            Channel::Ch0,
+        )
+        .unwrap();
+        let revolutions = &mut revolutions[..4];
+        for (revolution, rpm) in revolutions.iter_mut().zip([3000.0, 2990.0, 3000.0, 3005.0]) {
+            revolution.rpm = Rpm::new(rpm);
+        }
+        assert!(RunRevolution::largest_rpm_step(&[]).is_none());
+        assert!(RunRevolution::largest_rpm_step(&revolutions[..1]).is_none());
+        let step = RunRevolution::largest_rpm_step(revolutions).unwrap();
+        assert_eq!(step.bounds.t_from, revolutions[0].bounds.t_from);
+        assert_eq!(step.bounds.t_to, revolutions[1].bounds.t_to);
+        assert_eq!(step.change, Rpm::new(-10.0));
     }
 
     #[test]

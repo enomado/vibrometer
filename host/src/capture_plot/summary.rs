@@ -186,15 +186,18 @@ fn show_verified_ranges(
             let row_height = ui.spacing().interact_size.y;
             egui::ScrollArea::both()
                 .id_salt("verified_capture_range_rows")
-                .max_height(180.0)
-                .show_rows(ui, row_height, rows.len() * 2, |ui, visible| {
+                .max_height(252.0)
+                .show_rows(ui, row_height, rows.len() * 3, |ui, visible| {
                     let mut selection = None;
                     for index in visible {
-                        let entry = &rows[index / 2];
-                        if index % 2 == 0 {
-                            ui.add(
-                                egui::Label::new(entry.start_label()).wrap_mode(egui::TextWrapMode::Extend),
-                            );
+                        let entry = &rows[index / 3];
+                        let label = match index % 3 {
+                            0 => Some(entry.start_label()),
+                            2 => Some(entry.end_label()),
+                            _ => None,
+                        };
+                        if let Some(label) = label {
+                            ui.add(egui::Label::new(label).wrap_mode(egui::TextWrapMode::Extend));
                             continue;
                         }
                         let row = egui::Button::selectable(current == Some(&entry.window), entry.to_string())

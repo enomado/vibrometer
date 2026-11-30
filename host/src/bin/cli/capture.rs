@@ -125,6 +125,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             for row in ranges.rows {
                 writeln!(out, "    {}", row.start_label())?;
                 writeln!(out, "    {row} · сэмплов {}", row.range.sample_count)?;
+                writeln!(out, "    {}", row.end_label())?;
             }
         }
         Err(issue) => write_unknown_ranges(out, issue)?,

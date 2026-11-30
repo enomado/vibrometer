@@ -343,6 +343,24 @@ pub struct RunRevolution {
     pub saturated_samples: SampleCount,
 }
 
+/// Изменение сглаженной скорости от первого оборота пары ко второму.
+pub struct RunRpmStep {
+    pub bounds: Selection,
+    pub change: Rpm,
+}
+
+impl std::fmt::Display for RunRpmStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Наибольшее изменение между соседними оборотами · {:+.3} об/мин · {:.6}–{:.6} с",
+            self.change.as_f64(),
+            self.bounds.t_from,
+            self.bounds.t_to,
+        )
+    }
+}
+
 /// Евклидово расстояние до среднего IQ-вектора окна в LSB при PGA 1.
 pub struct IqDistance(f64);
 
@@ -353,6 +371,24 @@ impl std::fmt::Display for IqDistance {
 }
 
 impl RunRevolution {
+    /// Полные обороты оценки передаются в порядке времени.
+    pub fn largest_rpm_step(revolutions: &[Self]) -> Option<RunRpmStep> {
+        // max_by выбирает последний из равных. Обратный обход сохраняет раннюю пару.
+        revolutions
+            .array_windows::<2>()
+            .rev()
+            .map(|[first, second]| {
+                RunRpmStep {
+                    bounds: Selection {
+                        t_from: first.bounds.t_from,
+                        t_to:   second.bounds.t_to,
+                    },
+                    change: Rpm::new(second.rpm.as_f64() - first.rpm.as_f64()),
+                }
+            })
+            .max_by(|a, b| a.change.as_f64().abs().total_cmp(&b.change.as_f64().abs()))
+    }
+
     pub fn amplitude_extrema(revolutions: &[Self]) -> Option<[&Self; 2]> {
         let by_amplitude = |a: &&Self, b: &&Self| a.vector.amplitude.total_cmp(&b.vector.amplitude);
         let min = revolutions.iter().min_by(by_amplitude)?;

@@ -389,6 +389,10 @@ impl VerifiedRangeRow {
         }
         label
     }
+
+    pub fn end_label(&self) -> String {
+        format!("Конец участка · {}", self.range.end_reason)
+    }
 }
 
 impl fmt::Display for VerifiedRangeRow {

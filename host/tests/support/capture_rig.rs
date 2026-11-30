@@ -395,6 +395,86 @@ pub(super) fn verified_range_start_reason_cases() -> [(Recording, Vec<String>); 
     ]
 }
 
+pub(super) fn verified_range_end_reason_cases() -> [(Recording, Vec<(u64, u64, String)>); 3] {
+    let mut rec = recording_with_capture_pauses();
+    let missing_frame = BASE + 24_000;
+    let missing_sample = BOUNDARY + 32_000;
+    rec.samples
+        .retain(|sample| ![missing_frame, missing_sample].contains(&sample.tick));
+    let capture = rec.capture.as_mut().unwrap();
+    capture.events.pop(); // Оставляем паузу между эпохами и штатный конец записи.
+    let frame_before = missing_frame - 8_000;
+    let frame_after = missing_frame + 8_000;
+    capture.frame_gaps = Some(vec![ReceivedFrameGap {
+        missing_frames: 1,
+        before_tick:    frame_before,
+        after_tick:     frame_after,
+    }]);
+    let sample_before = missing_sample - 16_000;
+    let sample_after = missing_sample + 16_000;
+    let pause = BOUNDARY - 32_000;
+    let local_reasons = vec![
+        (
+            BASE,
+            frame_before,
+            format!("пропуск кадров данных (1), тики соседних сэмплов {frame_before}–{frame_after}"),
+        ),
+        (
+            frame_after,
+            pause - 8_000,
+            format!("пауза захвата (смена настроек), тик {pause}"),
+        ),
+        (
+            BOUNDARY,
+            sample_before,
+            format!("разрыв между сэмплами на тиках {sample_before}–{sample_after}"),
+        ),
+        (sample_after, END, "конец записи подтверждён".into()),
+    ];
+
+    let mut disconnected = recording_with_gain_change();
+    disconnected.capture.as_mut().unwrap().ended_by_disconnect = true;
+    let mut unconfirmed = recording_with_gain_change();
+    unconfirmed.capture.as_mut().unwrap().journal_coverage = Some(BASE..END - 16_000);
+    let terminal = |last, reason| {
+        vec![
+            (
+                BASE,
+                BOUNDARY - 8_000,
+                format!("смена эпохи или настроек, первый сэмпл нового периода на тике {BOUNDARY}"),
+            ),
+            (BOUNDARY, last, reason),
+        ]
+    };
+    [
+        (rec, local_reasons),
+        (
+            disconnected,
+            terminal(END - 16_000, format!("запись прервана обрывом связи, последний сэмпл на тике {END}")),
+        ),
+        (
+            unconfirmed,
+            terminal(END - 32_000, "после участка есть неподтверждённый край записи".into()),
+        ),
+    ]
+}
+
+pub(super) fn assert_verified_range_end_rows<'a>(
+    rows: impl Iterator<Item = &'a str>,
+    expected: &[(u64, u64, String)],
+) {
+    let mut rows = rows.filter(|row| {
+        (row.as_bytes().first().is_some_and(u8::is_ascii_digit) && row.contains(" · тики сэмплов "))
+            || row.starts_with("Конец участка · ")
+    });
+    for (from, to, reason) in expected {
+        let bounds = rows.next().expect("строка границ подтверждённого участка");
+        assert!(bounds.contains(&format!(" · тики сэмплов {from}–{to} · ")), "{bounds}");
+        assert_eq!(rows.next(), Some(format!("Конец участка · {reason}").as_str()));
+    }
+    assert_eq!(rows.next(), None);
+}
+
 #[allow(dead_code)] // Сценарий используется в тестах панели и CLI.
 pub(super) fn recording_with_epoch_keyphasor_counts() -> Recording {
     let mut rec = recording_with_capture_pauses();

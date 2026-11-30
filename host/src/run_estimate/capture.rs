@@ -487,6 +487,7 @@ pub(super) struct CaptureSegment<'a> {
     pub settings: CaptureSettings,
     epoch: Option<CaptureEpoch>,
     period_start: u64,
+    period_end: u64,
     starts_after_sample_gap: bool,
 }
 
@@ -557,6 +558,7 @@ fn verified_segments_with_cuts<'a>(
                     settings: period.into(),
                     epoch: period.epoch,
                     period_start: bounds.start,
+                    period_end: bounds.end,
                     starts_after_sample_gap: index > 0,
                 });
             }
@@ -581,12 +583,29 @@ impl fmt::Display for VerifiedRangeStart {
     }
 }
 
+pub enum VerifiedRangeEnd {
+    RecordingEnd,
+    UnconfirmedEdge,
+    Boundary(CaptureIssue),
+}
+
+impl fmt::Display for VerifiedRangeEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RecordingEnd => f.write_str("конец записи подтверждён"),
+            Self::UnconfirmedEdge => f.write_str("после участка есть неподтверждённый край записи"),
+            Self::Boundary(issue) => issue.fmt(f),
+        }
+    }
+}
+
 pub struct VerifiedCaptureRange {
     pub ticks:         RangeInclusive<u64>,
     pub sample_count:  usize,
     pub sample_rate:   SampleRateHz,
     pub pga:           u8,
     pub start_reasons: Vec<VerifiedRangeStart>,
+    pub end_reason:    VerifiedRangeEnd,
 }
 
 impl VerifiedCaptureRange {
@@ -621,15 +640,17 @@ pub fn verified_capture_ranges_with_settings(
     samples: &[Sample],
     capture: &RecordingCapture,
 ) -> Result<Vec<VerifiedCaptureRange>, CaptureIssue> {
-    let (segments, mut cuts) = verified_segments_with_cuts(samples, capture)?;
+    let (segments, cuts) = verified_segments_with_cuts(samples, capture)?;
     // Для начала участка важен конец разрыва. Вложенный разрыв или
     // несколько событий до первого пригодного сэмпла тоже видны в сводке.
-    cuts.sort_by_key(|cut| (cut.ticks.end, cut.ticks.start));
-    let mut cuts = cuts.into_iter().peekable();
-    let mut previous = None::<CaptureSegment<'_>>;
+    let mut cuts_by_end: Vec<_> = cuts.iter().collect();
+    cuts_by_end.sort_by_key(|cut| (cut.ticks.end, cut.ticks.start));
+    let mut cuts_by_end = cuts_by_end.into_iter().peekable();
+    let mut previous = None::<&CaptureSegment<'_>>;
     Ok(segments
-        .into_iter()
-        .map(|segment| {
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
             let ticks = segment.ticks();
             let start = *ticks.start();
             let recording_start = samples[0].tick;
@@ -641,7 +662,7 @@ pub fn verified_capture_ranges_with_settings(
             } else if previous.is_none() && coverage_start > recording_start {
                 start_reasons.push(VerifiedRangeStart::UnconfirmedEdge);
             }
-            while let Some(cut) = cuts.next_if(|cut| cut.ticks.end <= start) {
+            while let Some(cut) = cuts_by_end.next_if(|cut| cut.ticks.end <= start) {
                 if start > recording_start && cut.ticks.end >= coverage_start {
                     has_epoch_transition |= matches!(
                         cut.issue,
@@ -650,10 +671,10 @@ pub fn verified_capture_ranges_with_settings(
                             ..
                         } if segment.epoch == Some(epoch)
                     );
-                    start_reasons.push(VerifiedRangeStart::Boundary(cut.issue));
+                    start_reasons.push(VerifiedRangeStart::Boundary(cut.issue.clone()));
                 }
             }
-            if let Some(before) = &previous {
+            if let Some(before) = previous {
                 let previous_tick = *before.ticks().end();
                 if before.period_start != segment.period_start && !has_epoch_transition {
                     start_reasons.push(VerifiedRangeStart::Boundary(CaptureIssue::PeriodBoundary {
@@ -671,17 +692,65 @@ pub fn verified_capture_ranges_with_settings(
             if start_reasons.is_empty() {
                 start_reasons.push(VerifiedRangeStart::UnconfirmedEdge);
             }
-            let range = VerifiedCaptureRange {
+            let end_reason = verified_range_end(
+                segment,
+                segments.get(index + 1),
+                &cuts,
+                capture,
+                samples.last().unwrap().tick,
+            );
+            previous = Some(segment);
+            VerifiedCaptureRange {
                 ticks,
                 sample_count: segment.samples.len(),
                 sample_rate: segment.settings.sample_rate,
                 pga: segment.settings.pga,
                 start_reasons,
-            };
-            previous = Some(segment);
-            range
+                end_reason,
+            }
         })
         .collect())
+}
+
+fn verified_range_end(
+    segment: &CaptureSegment<'_>,
+    next: Option<&CaptureSegment<'_>>,
+    cuts: &[CaptureCut],
+    capture: &RecordingCapture,
+    last_sample_tick: u64,
+) -> VerifiedRangeEnd {
+    let end = *segment.ticks().end();
+    if end == last_sample_tick {
+        return VerifiedRangeEnd::RecordingEnd;
+    }
+    if let Some(next) = next.filter(|next| next.starts_after_sample_gap) {
+        return VerifiedRangeEnd::Boundary(CaptureIssue::SampleGap {
+            previous_tick: end,
+            next_tick:     next.samples[0].tick,
+        });
+    }
+
+    // Причина конца — первый разрыв после последнего сэмпла до возобновления.
+    // Кадровый разрыв начинается сразу после сэмпла, который ещё подтверждён.
+    let coverage_end = capture.journal_coverage.as_ref().unwrap().end;
+    let next_start = next.map_or(last_sample_tick, |next| next.samples[0].tick);
+    let cut_index = cuts.partition_point(|cut| cut.ticks.start <= end);
+    if let Some(cut) = cuts.get(cut_index)
+        && cut.ticks.start <= next_start
+        && cut.ticks.start < coverage_end
+    {
+        return VerifiedRangeEnd::Boundary(cut.issue.clone());
+    }
+    if let Some(next) = next {
+        return VerifiedRangeEnd::Boundary(CaptureIssue::PeriodBoundary {
+            previous_sample_tick: end,
+            next_sample_tick:     next.period_start,
+        });
+    }
+    if capture.ended_by_disconnect && last_sample_tick < coverage_end.min(segment.period_end) {
+        return VerifiedRangeEnd::Boundary(CaptureIssue::Disconnected { last_sample_tick });
+    }
+    VerifiedRangeEnd::UnconfirmedEdge
 }
 
 /// Непрерывные диапазоны полученных периодов без пересечений.
