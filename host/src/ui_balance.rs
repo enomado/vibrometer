@@ -3151,7 +3151,7 @@ mod tests {
             },
             saturated.t_to,
         );
-        let output = ui.frame(Vec::new());
+        let output = ui.scroll("Найти стационарное окно", -240.0);
         let labels = text_shapes(&output)
             .map(|shape| shape.galley.job.text.as_str())
             .collect::<Vec<_>>();
@@ -3166,7 +3166,7 @@ mod tests {
                 .filter(|text| text.contains("Насыщение ADS1256"))
                 .copied()
                 .collect::<Vec<_>>(),
-            [WARNING, current_warning.as_str()]
+            [current_warning.as_str(), WARNING]
         );
         assert!(labels[listed_window + 1..].contains(&WARNING));
 
@@ -3188,6 +3188,62 @@ mod tests {
                 .collect::<Vec<_>>(),
             [WARNING]
         );
+    }
+
+    #[test]
+    fn chart_run_quality_readable_at_small_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let saturated = recording_with_saturated_plateau();
+        let partial = steady_rig::recording_with_partial_window_edges();
+        let mut shared = Shared::new();
+        for rec in [&saturated, &partial] {
+            let path = dir.path().join(&rec.filename);
+            write_parquet(&path, rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.screen_height = 850.0;
+        let open_run = |ui: &mut Harness, rec: &Recording, window, channel| {
+            ui.app.open_balance_run(ChartRun {
+                filename:        rec.filename.clone(),
+                preview:         crate::strip::RunPreview { window, channel },
+                sample_interval: None,
+            });
+        };
+        let assert_fully_visible = |output: &egui::FullOutput, expected| {
+            assert!(
+                output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == expected
+                        && clipped.clip_rect.contains_rect(text.visual_bounding_rect()))
+                }),
+                "строка целиком не видна после прокрутки: {expected}"
+            );
+        };
+
+        let window = window_between(BOUNDARY + REV, END);
+        open_run(&mut ui, &saturated, window.clone(), Channel::Ch1);
+        let search = "Найти стационарное окно";
+        ui.click(search, 0);
+        let before = button_pos(&ui.frame(Vec::new()), search, 0);
+        let output = ui.scroll_at(before, -160.0);
+        assert!(button_pos(&output, search, 0).y < before.y);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+        assert_fully_visible(
+            &output,
+            "Оценка 1× · Насыщение ADS1256 · число предельных отсчётов 2",
+        );
+
+        let (window, edges) = steady_rig::PARTIAL_WINDOW_CASES[0].clone();
+        open_run(&mut ui, &partial, window.clone(), Channel::Ch0);
+        let at_top = ui.scroll_at(before, 850.0);
+        let before = button_pos(&at_top, search, 0);
+        let output = ui.scroll_at(before, -120.0);
+        assert!(button_pos(&output, search, 0).y < before.y);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+        assert_fully_visible(&output, edges);
+        assert!(text_shapes(&output).all(|shape| {
+            !shape.galley.text().starts_with("Оценка 1× · Насыщение")
+        }));
     }
 
     #[test]

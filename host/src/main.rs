@@ -285,6 +285,13 @@ impl ViewedRunEstimate {
             Ok((run, revolutions)) => {
                 ui.label(run.to_string())
                     .on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+                if let Some(warning) = run.saturation_warning() {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {warning}"));
+                }
+                if let Some(warning) = run.iq_warning() {
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                }
+                ui.label(run.partial_edges.to_string());
                 ui.label(run.adc_headroom.code_report());
                 let tick = run.adc_headroom.tick;
                 let sample_clicked = ui
@@ -292,18 +299,11 @@ impl ViewedRunEstimate {
                     .on_hover_text("Показать отсчёт на графике")
                     .clicked();
                 ui.label(RunIqIntervals::from_measurement(run).to_string());
-                if let Some(warning) = run.iq_warning() {
-                    ui.colored_label(ui.visuals().warn_fg_color, warning);
-                }
-                if let Some(warning) = run.saturation_warning() {
-                    ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {warning}"));
-                }
                 ui.label(run.capture_report());
                 let range_clicked = ui
                     .link(run.evaluated_window_report())
                     .on_hover_text("Показать все полные обороты оценки на графике")
                     .clicked();
-                ui.label(run.partial_edges.to_string());
                 if range_clicked {
                     // Успешная оценка содержит полные обороты в порядке времени.
                     Some(RunSummaryAction::ShowEvaluatedRange(Selection {
@@ -1145,27 +1145,53 @@ impl eframe::App for VibroApp {
                     .open(Some(self.sections.chart))
                     .show(ui, |ui| {
                         // Lane visibility toggles.
-                        {
+                        ui.horizontal_wrapped(|ui| {
                             let names = ["Tacho", channel_label, "1x A", "1x Φ", "2x A", "2x Φ"];
                             for (i, name) in names.iter().enumerate() {
                                 ui.checkbox(&mut self.lane_visible[i], *name);
                             }
-                        }
-                        if ui.button("Fit all").clicked() {
-                            self.chart.fit_all();
-                        }
-                        if ui.button("Clear selection").clicked() {
-                            self.chart.clear_selection();
-                            self.run_estimate = None;
-                            ui.ctx().request_repaint();
-                        }
-                        if ui.button("Clear cursor lock").clicked() {
-                            self.chart.locked_cursor_t = None;
-                        }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Fit all").clicked() {
+                                self.chart.fit_all();
+                            }
+                            if ui.button("Clear selection").clicked() {
+                                self.chart.clear_selection();
+                                self.run_estimate = None;
+                                ui.ctx().request_repaint();
+                            }
+                            if ui.button("Clear cursor lock").clicked() {
+                                self.chart.locked_cursor_t = None;
+                            }
+                        });
                         if let Some(idx) = self.view_recording
                             && ui.button("Найти стационарное окно").clicked()
                         {
                             self.search_steady_windows(idx);
+                            ui.ctx().request_repaint();
+                        }
+                        if let Some(sel) = self.chart.visible_selection() {
+                            let label = if self.chart.run_preview.is_some() { "Окно пуска" } else { "Sel" };
+                            ui.label(format!(
+                                "{label}: {:.3}s – {:.3}s ({:.3}s)",
+                                sel.t_from,
+                                sel.t_to,
+                                sel.t_to - sel.t_from
+                            ));
+                        }
+                        if let Some(estimate) = &mut self.run_estimate
+                            && Some(estimate.recording) == self.view_recording
+                            && let Some(action) = estimate.show_summary(ui)
+                        {
+                            match action {
+                                RunSummaryAction::ShowSample(tick) => {
+                                    self.chart.show_run_sample((tick - start_tick) as f64 / SYSTIMER_HZ);
+                                    estimate.focused_run_range = None;
+                                }
+                                RunSummaryAction::ShowEvaluatedRange(bounds) => {
+                                    estimate.focus_range(&mut self.chart, bounds);
+                                }
+                            }
                             ui.ctx().request_repaint();
                         }
                         match &self.steady_windows {
@@ -1208,30 +1234,6 @@ impl eframe::App for VibroApp {
                                 ui.colored_label(ui.visuals().warn_fg_color, format!("Поиск окна · {error}"));
                             }
                             None => {}
-                        }
-                        if let Some(sel) = self.chart.visible_selection() {
-                            let label = if self.chart.run_preview.is_some() { "Окно пуска" } else { "Sel" };
-                            ui.label(format!(
-                                "{label}: {:.3}s – {:.3}s ({:.3}s)",
-                                sel.t_from,
-                                sel.t_to,
-                                sel.t_to - sel.t_from
-                            ));
-                        }
-                        if let Some(estimate) = &mut self.run_estimate
-                            && Some(estimate.recording) == self.view_recording
-                            && let Some(action) = estimate.show_summary(ui)
-                        {
-                            match action {
-                                RunSummaryAction::ShowSample(tick) => {
-                                    self.chart.show_run_sample((tick - start_tick) as f64 / SYSTIMER_HZ);
-                                    estimate.focused_run_range = None;
-                                }
-                                RunSummaryAction::ShowEvaluatedRange(bounds) => {
-                                    estimate.focus_range(&mut self.chart, bounds);
-                                }
-                            }
-                            ui.ctx().request_repaint();
                         }
                         if let Some(ct) = self.chart.active_cursor_t() {
                             let suffix = if self.chart.locked_cursor_t.is_some() { " [locked]" } else { "" };
