@@ -83,6 +83,7 @@ mod two_planes;
 
 const COPY_RESULT_LABEL: &str = "Копировать результат";
 const EXPORT_RESULT_LABEL: &str = "Выгрузить в TXT";
+const COPY_HISTORY_LOADS_LABEL: &str = "Подставить грузы выбранного пуска";
 
 pub(crate) struct ChartRun {
     pub filename:        String,
@@ -304,7 +305,10 @@ fn show_run_window(
     if let Some(intervals) = run.sample_intervals()
         && ui
             .link(egui::RichText::new(format!("{intervals:#}")).small())
-            .on_hover_text(format!("Показать максимальный интервал на графике · {intervals}"))
+            .on_hover_text(format!(
+                "Показать максимальный интервал на графике · {intervals}\n{}",
+                intervals.shortest_interval()
+            ))
             .clicked()
     {
         *run_action = Some(RunAction::OpenOnChart(ChartRun {
@@ -694,8 +698,15 @@ impl BalancePanel {
             return;
         }
         if self.control.assigned.is_some() {
+            let mut copied_loads = false;
+            if let Some((entry, _)) = self.history.selected()
+                && ui.small_button(COPY_HISTORY_LOADS_LABEL).clicked()
+            {
+                self.installed.fill(&entry.installed);
+                copied_loads = true;
+            }
             let action = self.installed.ui(ui);
-            if action.changed()
+            if (copied_loads || action.changed())
                 && let Some(control) = self.report.as_mut().and_then(|r| r.control.as_mut())
             {
                 control.result.expected = None;
@@ -3798,14 +3809,14 @@ mod tests {
         let check = |output: &egui::FullOutput, expected: &[&str]| {
             let rows: Vec<_> = text_shapes(output)
                 .map(|shape| shape.galley.text())
-                .filter(|text| text.starts_with("Интервалы · p99"))
+                .filter(|text| text.starts_with("Интервалы · мин."))
                 .collect();
             assert_eq!(rows, expected);
         };
         ui.click("Балансировка", 0);
         ui.view_run(0, Some(assigned.clone()));
         ui.click("Назначить", 0);
-        let assigned_summary = "Интервалы · p99 17000 · макс. 20000 тиков";
+        let assigned_summary = "Интервалы · мин. 15000 · p99 17000 · макс. 20000 тиков";
         check(&ui.frame(Vec::new()), &[assigned_summary]);
 
         // Выделение на графике влияет на назначение после нажатия кнопки.
@@ -3818,8 +3829,61 @@ mod tests {
         ui.click("Назначить", 0);
         check(
             &ui.frame(Vec::new()),
-            &["Интервалы · p99 17000 · макс. 23000 тиков"],
+            &["Интервалы · мин. 12000 · p99 17000 · макс. 23000 тиков"],
         );
+        ui.view_run(1, None);
+        ui.click("Назначить", 0);
+        let panel = ui.frame(Vec::new());
+        check(&panel, &[]);
+        assert!(text_shapes(&panel).any(|shape| {
+            shape
+                .galley
+                .text()
+                .contains("шкала времени восстановлена по номиналу")
+        }));
+    }
+
+    #[test]
+    fn assigned_run_shortest_sample_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rec, assigned) = recording_with_run_sample_rate();
+        let mut legacy = legacy_recording(&rec);
+        legacy.filename = "legacy.parquet".into();
+        legacy.ticks_reconstructed = true;
+        let mut shared = Shared::new();
+        for recording in [rec, legacy] {
+            let path = dir.path().join(&recording.filename);
+            write_parquet(&path, &recording);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.app.sections.chart = false;
+        let check = |output: &egui::FullOutput, expected: &[&str]| {
+            let rows: Vec<_> = text_shapes(output)
+                .map(|shape| shape.galley.text())
+                .filter(|text| text.starts_with("Интервалы · мин."))
+                .collect();
+            assert_eq!(rows, expected);
+        };
+        ui.click("Балансировка", 0);
+        ui.view_run(0, Some(assigned.clone()));
+        ui.click("Назначить", 0);
+        let first_row = "Интервалы · мин. 16000 · p99 16000 · макс. 20000 тиков";
+        check(&ui.frame(Vec::new()), &[first_row]);
+
+        let next = BOUNDARY + 11 * REV + 32_000;
+        let extended = Selection {
+            t_to: window_between(BASE, next).t_to,
+            ..assigned
+        };
+        ui.view_run(0, Some(extended));
+        check(&ui.frame(Vec::new()), &[first_row]);
+        ui.click("Назначить", 0);
+        check(
+            &ui.frame(Vec::new()),
+            &["Интервалы · мин. 12000 · p99 16000 · макс. 20000 тиков"],
+        );
+
         ui.view_run(1, None);
         ui.click("Назначить", 0);
         let panel = ui.frame(Vec::new());
@@ -3874,7 +3938,7 @@ mod tests {
         ui.view_run(1, Some(second_window.clone()));
         ui.click("Назначить", 1);
         ui.view_run(0, Some(stored.clone()));
-        let second_link = "Интервалы · p99 16000 · макс. 22000 тиков";
+        let second_link = "Интервалы · мин. 10000 · p99 16000 · макс. 22000 тиков";
         let panel = ui.frame(Vec::new());
         let link = text_shapes(&panel)
             .find(|shape| shape.galley.text() == second_link)
@@ -3929,7 +3993,7 @@ mod tests {
         );
         assert_eq!(
             rows.iter()
-                .filter(|text| text.starts_with("Интервалы · p99"))
+                .filter(|text| text.starts_with("Интервалы · мин."))
                 .count(),
             1
         );
@@ -5543,6 +5607,79 @@ mod tests {
                 .collect();
             assert_two_plane_prediction_phases(&phases, acquisition);
         }
+    }
+
+    #[test]
+    fn one_plane_install_loads_from_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let session = session_rig::write_fixture(dir);
+        let next = RunRef {
+            filename: "014.parquet".into(),
+            ..session.history.entries[0].runs.clone()
+        };
+        fs::copy(dir.join("012.parquet"), dir.join(&next.filename)).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .chain([&next])
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.screen_height = 1450.0;
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        ui.view_run(4, Some(next.window.clone()));
+        ui.click("Назначить", 2);
+
+        let old_loads = [vec![Load::parse("3", "25").unwrap()]];
+        ui.app.balance.installed.fill(&old_loads);
+        ui.click("Рассчитать", 0);
+        let draft = |ui: &Harness| {
+            let report = ui.app.balance.report.as_ref().unwrap();
+            report.control.as_ref().unwrap().result.expected
+        };
+        assert!(draft(&ui).is_some());
+        let saved_file = dir.join(session_rig::FILE);
+        let saved_before = fs::read(&saved_file).unwrap();
+        let entries_before = serde_json::to_value(&session.history.entries).unwrap();
+        let over = button_pos(&ui.frame(Vec::new()), COPY_HISTORY_LOADS_LABEL, 0);
+
+        for (index, expected) in [(0, &[(2.0, -10.0), (2.0, 50.0)][..]), (1, &[][..])] {
+            if index == 1 {
+                ui.scroll_to(over, "Контрольный пуск 2");
+                ui.click("Контрольный пуск 2", 0);
+                ui.scroll_at(over, 800.0);
+            }
+            let output = ui.click(COPY_HISTORY_LOADS_LABEL, 0);
+            let panel = &ui.app.balance;
+            let [loads] = panel.installed.parse().unwrap();
+            let loads: Vec<_> = loads
+                .iter()
+                .map(|load| (load.mass_g.as_f64(), load.angle_deg.as_f64()))
+                .collect();
+            assert_eq!(loads, expected);
+            if expected.is_empty() {
+                assert!(text_shapes(&output).any(|shape| shape.galley.text() == "Без груза"));
+            }
+            assert!(draft(&ui).is_none());
+            assert_eq!(panel.control.assigned.as_ref(), Some(&next));
+            let history = panel.history.snapshot();
+            assert_eq!(history.selected.unwrap().0, index);
+            assert_eq!(serde_json::to_value(history.entries).unwrap(), entries_before);
+            assert_eq!(fs::read(&saved_file).unwrap(), saved_before);
+        }
+
+        ui.click("Добавить контрольный пуск", 0);
+        let history = ui.app.balance.history.snapshot();
+        let [first, second, added] = history.entries.as_slice() else {
+            panic!("ожидались два прежних и один новый пуск");
+        };
+        assert_eq!(serde_json::to_value([first, second]).unwrap(), entries_before);
+        assert_eq!(added.runs, next);
+        assert!(added.installed[0].is_empty());
     }
 
     #[test]

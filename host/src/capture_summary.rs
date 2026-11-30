@@ -520,7 +520,14 @@ impl fmt::Display for SampleIntervalStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [from, to] = self.max_ticks;
         if f.alternate() {
-            return write!(f, "Интервалы · p99 {} · макс. {} тиков", self.p99.0, to - from);
+            let [min_from, min_to] = self.min_ticks;
+            return write!(
+                f,
+                "Интервалы · мин. {} · p99 {} · макс. {} тиков",
+                min_to - min_from,
+                self.p99.0,
+                to - from
+            );
         }
         write!(
             f,
