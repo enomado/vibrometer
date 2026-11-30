@@ -389,6 +389,47 @@ pub(super) fn window_between(from: u64, to: u64) -> Selection {
     }
 }
 
+#[allow(dead_code)] // Общий сценарий для CLI и панели сводки.
+pub(super) fn recording_with_epoch_first_sample_delays() -> Recording {
+    let mut rec = recording_with_epoch_interval_stats();
+    let capture = rec.capture.as_mut().unwrap();
+    let admissions = [
+        (BASE - 8_000, &capture.periods[0]),
+        (BOUNDARY, &capture.periods[1]),
+    ]
+    .map(|(tick, period)| {
+        CaptureEvent::Transition {
+            tick,
+            state: CaptureState::Armed {
+                epoch:       period.epoch.unwrap(),
+                sample_rate: period.sample_rate,
+                pga:         period.pga,
+            },
+        }
+    });
+    capture.events.splice(..0, admissions);
+    rec
+}
+
+#[allow(dead_code)] // CLI и панель показывают один и тот же интервал в строке эпохи.
+pub(super) fn assert_epoch_first_sample_delay_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    let epochs: Vec<_> = rows.filter(|row| row.starts_with("Эпоха ")).collect();
+    assert_eq!(epochs.len(), 4, "{epochs:?}");
+    for (epoch, (row, delay)) in epochs
+        .into_iter()
+        .zip([
+            "до первого сэмпла 8000 тиков (0.000500000 с)",
+            "до первого сэмпла 0 тиков (0.000000000 с)",
+            "интервал до первого сэмпла неизвестен",
+            "интервал до первого сэмпла неизвестен",
+        ])
+        .enumerate()
+    {
+        assert!(row.starts_with(&format!("Эпоха {} ·", epoch + 1)), "{row}");
+        assert!(row.contains(&format!(" · {delay} · ")), "{row}");
+    }
+}
+
 #[allow(dead_code)] // Общий сценарий сводки захвата для CLI и приёмника.
 pub(super) fn recording_with_epoch_interval_stats() -> Recording {
     let mut rec = recording_with_gain_change();
@@ -441,19 +482,19 @@ pub(super) fn recording_with_epoch_interval_stats() -> Recording {
 pub(super) fn assert_epoch_interval_rows<'a>(rows: impl Iterator<Item = &'a str>) {
     let expected = [
         format!(
-            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · принято сэмплов 101 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · интервал до первого сэмпла неизвестен · принято сэмплов 101 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 8100 тиков (0.000506250 с) · максимум 80000 тиков (0.005000000 с)",
             BASE + 872_097
         ),
         format!(
-            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · принято сэмплов 3 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
+            "Эпоха 2 · PGA ×8 · 1000 Гц · тики сэмплов {BOUNDARY}–{} · интервал до первого сэмпла неизвестен · принято сэмплов 3 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами · p99 16004 тиков (0.001000250 с) · максимум 16004 тиков (0.001000250 с)",
             BOUNDARY + 31_994
         ),
         format!(
-            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
+            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
             BOUNDARY + REV
         ),
         format!(
-            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · принято сэмплов 1 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены"
+            "Эпоха 4 · PGA ×8 · 1000 Гц · тики сэмплов {END}–{END} · интервал до первого сэмпла неизвестен · принято сэмплов 1 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены"
         ),
     ];
     let periods: Vec<_> = rows.filter(|row| row.starts_with("Эпоха ")).collect();

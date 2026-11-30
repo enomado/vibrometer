@@ -562,6 +562,11 @@ pub struct Period<'a> {
 }
 
 impl Period<'_> {
+    fn first_sample_delay(&self) -> Option<u64> {
+        let ticks = self.sample_ticks.filter(|_| self.sample_count != 0)?;
+        ticks.start().checked_sub(self.armed_at?)
+    }
+
     pub fn first_saturated_tick(&self, channel: Channel) -> Option<u64> {
         match channel {
             Channel::Ch0 => self.saturation[0].first_tick,
@@ -616,6 +621,15 @@ impl fmt::Display for Period<'_> {
         }
         if let Some(ticks) = self.sample_ticks {
             write!(f, " · тики сэмплов {}–{}", ticks.start(), ticks.end())?;
+        }
+        if let Some(ticks) = self.first_sample_delay() {
+            write!(
+                f,
+                " · до первого сэмпла {ticks} тиков ({:.9} с)",
+                ticks as f64 / SYSTIMER_HZ
+            )?;
+        } else {
+            f.write_str(" · интервал до первого сэмпла неизвестен")?;
         }
         let [ch0, ch1] = self.saturation.map(|channel| channel.count);
         write!(

@@ -47,11 +47,13 @@ use capture_rig::{
     REV,
     assert_capture_pause_duration_rows,
     assert_capture_pause_end,
+    assert_epoch_first_sample_delay_rows,
     assert_epoch_interval_rows,
     assert_epoch_saturation_rows,
     legacy_recording,
     recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
+    recording_with_epoch_first_sample_delays,
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_keyphasor_intervals,
@@ -119,11 +121,15 @@ fn render_app(app: &mut VibroApp, clicks: &[&str]) -> egui::FullOutput {
     };
     let mut output = run_ui(Vec::new());
     for &title in clicks {
-        let pos = text_shapes(&output)
-            .find(|shape| shape.galley.text().starts_with(title))
-            .unwrap_or_else(|| panic!("не виден заголовок {title}"))
-            .visual_bounding_rect()
-            .center();
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                let egui::Shape::Text(shape) = &clipped.shape else { return None };
+                let visible = shape.visual_bounding_rect().intersect(clipped.clip_rect);
+                (visible.is_positive() && shape.galley.text().starts_with(title)).then(|| visible.center())
+            })
+            .unwrap_or_else(|| panic!("не виден заголовок {title}"));
         for pressed in [true, false] {
             output = run_ui(vec![
                 egui::Event::PointerMoved(pos),
@@ -609,16 +615,16 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         epochs,
         [
             format!(
-                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · принято сэмплов 478 · предельные коды ADS1256 · ch0 3 · ch1 0 · принято меток оборота 12 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
+                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · до первого сэмпла 5 тиков (0.000000313 с) · принято сэмплов 478 · предельные коды ADS1256 · ch0 3 · ch1 0 · принято меток оборота 12 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
                 BASE - 5,
                 BOUNDARY - 8000
             ),
             format!(
-                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
+                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены",
                 BOUNDARY - 6000
             ),
             format!(
-                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · принято сэмплов 241 · предельные коды ADS1256 · ch0 1 · ch1 0 · принято меток оборота 13 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
+                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · до первого сэмпла 1000 тиков (0.000062500 с) · принято сэмплов 241 · предельные коды ADS1256 · ch0 1 · ch1 0 · принято меток оборота 13 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
                 BOUNDARY - 1000
             ),
         ]
@@ -844,7 +850,7 @@ fn capture_plot_shows_recovery_timeline_in_tick_order() {
     assert_shown(
         &output,
         &format!(
-            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены"
+            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · интервалы между сэмплами не измерены"
         ),
     );
     let view = app.view_data().unwrap();
@@ -1047,6 +1053,13 @@ fn capture_epoch_keyphasor_counts_panel() {
     let (_, output) = render(parquet_round_trip(&legacy_recording(&rec)), false, &[]);
     assert_shown(&output, "Число меток оборота по эпохам и между ними неизвестно");
     assert!(text_shapes(&output).all(|shape| !shape.galley.text().starts_with("Эпоха ")));
+}
+
+#[test]
+fn capture_epoch_first_sample_delay_panel() {
+    let rec = parquet_round_trip(&recording_with_epoch_first_sample_delays());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
+    assert_epoch_first_sample_delay_rows(text_shapes(&output).map(|shape| shape.galley.text()));
 }
 
 #[test]

@@ -265,7 +265,7 @@ impl RunSlot {
             Ok(RunVectors::Pair([first, second])) => {
                 let first_label = "Опора 1 · ch0";
                 let second_label = "Опора 2 · ch1";
-                show_run(ui, first_label, first);
+                ui.horizontal_wrapped(|ui| show_run(ui, first_label, first));
                 show_saturation_warning(ui, "Опора 1", assigned, Channel::Ch0, first);
                 show_iq_warning(ui, first_label, first);
                 ui.horizontal_wrapped(|ui| {
@@ -912,6 +912,8 @@ fn show_run(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
         run.speed_report()
     ))
     .on_hover_text(format!("{intervals}\nРазброс по оборотам · {run}"));
+    ui.small(format!("Запас ADS1256 · {} LSB АЦП", run.adc_headroom.remaining_lsb()))
+        .on_hover_text(run.adc_headroom.to_string());
 }
 
 fn write_run_iq_intervals(
@@ -3435,6 +3437,93 @@ mod tests {
             &ui.frame(Vec::new()),
             &[("Опора 1 · ch0 · 1×", ch0), ("Опора 2 · ch1 · 1×", ch1)],
         );
+    }
+
+    #[test]
+    fn balance_run_adc_headroom_follows_assigned_windows_and_supports() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = Selection {
+            t_from: 0.025,
+            t_to:   0.225,
+        };
+        let replacement = Selection {
+            t_from: 0.325,
+            t_to:   0.525,
+        };
+        let mut shared = Shared::new();
+        for i in 0..4 {
+            let filename = format!("{:03}.parquet", i + 1);
+            let mut rec =
+                super::rig::recording(8, &filename, 5, |psi| [1000.0 * psi.cos(), 600.0 * psi.sin()]);
+            // Противоположные пределы и разные запасы у опор, окон и записей.
+            for (sample, offset) in [(50, 0), (650, 2)] {
+                rec.samples[sample].ch0.0 = 8_388_607 - (10 * i + offset);
+                rec.samples[sample].ch1.0 = -8_388_608 + (10 * i + offset + 1);
+            }
+            let path = dir.path().join(filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+        let shared = Arc::new(Mutex::new(shared));
+        let assert_headroom = |output: &egui::FullOutput, expected: &[(&str, u32)]| {
+            let mut support = None;
+            let mut rows = Vec::new();
+            for text in text_shapes(output).map(|shape| shape.galley.text()) {
+                if let Some((label, _)) = text.split_once(" · 1× ") {
+                    support = Some(label);
+                }
+                if let Some(lsb) = text
+                    .strip_prefix("Запас ADS1256 · ")
+                    .and_then(|text| text.strip_suffix(" LSB АЦП"))
+                {
+                    rows.push((support.take().unwrap(), lsb.parse::<u32>().unwrap()));
+                }
+            }
+            assert_eq!(rows, expected);
+        };
+        for two_planes in [false, true] {
+            let mut ui = Harness::new(dir.path(), shared.clone());
+            ui.click("Балансировка", 0);
+            if two_planes {
+                ui.click("Две плоскости", 0);
+            }
+            let slots = if two_planes { 4 } else { 3 };
+            for slot in 0..slots {
+                ui.view_run(slot, Some(original.clone()));
+                ui.click("Назначить", slot);
+            }
+            let mut expected = Vec::new();
+            for slot in 0..slots as u32 {
+                if two_planes {
+                    expected.extend([("Опора 1 · ch0", 10 * slot), ("Опора 2 · ch1", 10 * slot + 1)]);
+                } else {
+                    expected.push(("Готов", 10 * slot));
+                }
+            }
+            assert_headroom(&ui.frame(Vec::new()), &expected);
+
+            // Просмотр другого окна сам по себе сохраняет измерение назначенного пуска.
+            ui.view_run(1, Some(replacement.clone()));
+            assert_headroom(&ui.frame(Vec::new()), &expected);
+            ui.click("Назначить", 1);
+            if two_planes {
+                expected[2].1 = 12;
+                expected[3].1 = 13;
+            } else {
+                expected[1].1 = 12;
+            }
+            assert_headroom(&ui.frame(Vec::new()), &expected);
+        }
+
+        let mut ui = Harness::new(dir.path(), shared);
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.click("Перестановка датчика", 0);
+        for support in 0..2 {
+            ui.view_run(support, Some(original.clone()));
+            ui.click("Назначить", support);
+        }
+        assert_headroom(&ui.frame(Vec::new()), &[("Готов", 0), ("Готов", 10)]);
     }
 
     #[test]
@@ -6737,6 +6826,7 @@ mod tests {
         ui.view_run(3, selection);
         ui.click("Назначить", 3);
         ui.click("Рассчитать", 0);
+        ui.scroll("Рассчитать", -150.0);
         let draft = ui.copy_balance_result();
         assert_copied_control_prediction(&draft, &ui.frame(Vec::new()), 0);
         assert_copied_installed_loads(&draft, &["Установлено · нет сведений о грузах"]);
@@ -6870,6 +6960,7 @@ mod tests {
                 ui.fill("Масса", mass);
                 ui.fill("Угол", angle);
             }
+            ui.scroll("Рассчитать", -150.0);
             ui.click("Добавить контрольный пуск", 0);
             let name = "Ротор с двумя опорами";
             ui.name_session("Имя сеанса", name);

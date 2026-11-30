@@ -250,6 +250,10 @@ impl AdcHeadroom {
         }
     }
 
+    pub fn remaining_lsb(&self) -> u32 {
+        self.remaining_lsb
+    }
+
     pub fn code_report(&self) -> String {
         format!(
             "Запас ADS1256 · {} LSB АЦП · код {:+}",
