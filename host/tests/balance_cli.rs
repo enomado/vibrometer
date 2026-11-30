@@ -22,9 +22,13 @@ use control_history_rig::{
     PHASE_ROWS,
     TWO_PLANE_PHASE_ROWS,
     adjacent_control_interval,
+    assert_one_plane_adjacent_iq_response,
     assert_one_plane_prediction_spread,
+    assert_two_plane_adjacent_iq_response,
     assert_two_plane_prediction_phases,
     one_plane_history_spread_oracle,
+    one_plane_iq_response_session,
+    two_plane_iq_response_session,
     write_adjacent_control,
     write_one_plane_prediction_history,
     write_one_plane_prediction_spread_history,
@@ -1812,6 +1816,32 @@ fn compare_adjacent_controls_cli_two_plane() {
                 assert_eq!(second_pair[1], format!("{second_support}{ADJACENT_RPM_MISMATCH}"))
             }
         }
+    }
+}
+
+#[test]
+fn one_plane_adjacent_control_iq_response_operator_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = one_plane_iq_response_session(dir);
+    for index in 0..session.history.entries.len() {
+        session.history.selected = Some(ControlIndex(index));
+        session_rig::write_session(dir, &session);
+        let report = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
+        assert_one_plane_adjacent_iq_response(&report, index);
+    }
+}
+
+#[test]
+fn two_plane_adjacent_control_iq_response_operator_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = two_plane_iq_response_session(dir);
+    for index in 0..session.history.entries.len() {
+        session.history.selected = Some(ControlIndex(index));
+        write_two_plane_session(dir, &session);
+        let report = assert_operator_report(dir, "replay-two-plane", TWO_PLANE_SESSION_NAME, Mode::TwoPlanes);
+        assert_two_plane_adjacent_iq_response(&report, index);
     }
 }
 

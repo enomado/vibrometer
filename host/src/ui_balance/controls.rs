@@ -4,6 +4,8 @@ use vibro_analysis::balance::influence::Correction;
 use vibro_receiver::balancing::ResidualPrediction;
 use vibro_receiver::balancing::report::{
     AdjacentLineKind,
+    ControlIq,
+    ControlRunIq,
     PredictionComparisonText,
     ReportControl,
     amplitude_comparison_text,
@@ -100,7 +102,7 @@ impl<R, L, T> History<R, L, T> {
     }
 }
 
-impl<R, T, const N: usize> History<R, Installed<N>, T> {
+impl<R, T: ControlRunIq<N>, const N: usize> History<R, Installed<N>, T> {
     pub(super) fn report_control<'a>(
         &'a self,
         draft: Option<(&'a R, &'a DraftControl<T, N>)>,
@@ -146,12 +148,7 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
         })
     }
 
-    pub(super) fn show_amplitudes(
-        &self,
-        ui: &mut egui::Ui,
-        initial: [RunMeasurement; N],
-        measure: impl Fn(&T) -> [RunMeasurement; N],
-    ) {
+    pub(super) fn show_amplitudes(&self, ui: &mut egui::Ui, initial: [RunMeasurement; N]) {
         if self.is_empty() {
             return;
         }
@@ -182,7 +179,7 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                         }
                         ui.label(format!("{:.2}", run.vector.amplitude));
                         for (index, result) in self.results().enumerate() {
-                            let value = format!("{:.2}", measure(result)[support].vector.amplitude);
+                            let value = format!("{:.2}", result.iq().measured[support].vector.amplitude);
                             let mut value = egui::RichText::new(value);
                             if self.is_selected(index) {
                                 value = value
@@ -196,7 +193,7 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
                 });
             });
 
-        let Some((index, previous, current)) = self.adjacent_runs(measure) else {
+        let Some((index, previous, current)) = self.adjacent_runs() else {
             return;
         };
         for_each_adjacent_line(index, previous, current, |text, kind| {
@@ -217,25 +214,21 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
         text: &mut String,
         initial: [RunMeasurement; N],
         sources: impl Fn(&R) -> [(&RunRef, Channel); N],
-        measure: impl Fn(&T) -> [RunMeasurement; N],
     ) {
-        if let Some((index, previous, current)) = self.adjacent_runs(&measure) {
+        if let Some((index, previous, current)) = self.adjacent_runs() {
             write_adjacent_comparison(text, index, previous, current);
             let entries = self
                 .entries
                 .iter()
-                .map(|(entry, result)| (entry, measure(result)));
+                .map(|(entry, result)| (entry, result.iq().measured));
             write_control_history(text, index, entries, sources, initial);
         }
     }
 
-    fn adjacent_runs(
-        &self,
-        measure: impl Fn(&T) -> [RunMeasurement; N],
-    ) -> Option<(ControlIndex, Option<[RunMeasurement; N]>, [RunMeasurement; N])> {
+    fn adjacent_runs(&self) -> Option<(ControlIndex, Option<ControlIq<N>>, ControlIq<N>)> {
         let index = self.selected?;
-        let previous = self.previous_result().map(&measure);
-        Some((index, previous, measure(&self.entries[index.0].1)))
+        let previous = self.previous_result().map(ControlRunIq::iq);
+        Some((index, previous, self.entries[index.0].1.iq()))
     }
 
     fn is_selected(&self, index: usize) -> bool {

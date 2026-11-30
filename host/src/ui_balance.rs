@@ -1105,12 +1105,9 @@ impl Report {
             &sessions.calibration_source(Mode::OnePlane),
             control,
         );
-        history.write_report(
-            &mut text,
-            [self.calibration.initial],
-            |run| [(run, self.setup.channel)],
-            |control| [control.run],
-        );
+        history.write_report(&mut text, [self.calibration.initial], |run| {
+            [(run, self.setup.channel)]
+        });
         text
     }
 
@@ -1174,7 +1171,7 @@ impl Report {
                 .map(ControlResult::vectors);
             draw_balance_polar(ui, &calibration, control, None, controls);
         });
-        history.show_amplitudes(ui, [initial], |control| [control.run]);
+        history.show_amplitudes(ui, [initial]);
         transferred
     }
 
@@ -1353,14 +1350,19 @@ mod tests {
     };
     use super::control_history_rig::{
         IQ_DISTANCE_PREFIX,
+        IQ_RESPONSE_PREFIX,
         ONE_PLANE_PREDICTION_PHASE_ROWS,
         PHASE_ROWS,
         PREDICTION_SPREAD_PREFIX,
         TWO_PLANE_PHASE_ROWS,
         adjacent_control_interval,
+        assert_one_plane_adjacent_iq_response,
         assert_one_plane_prediction_spread,
+        assert_two_plane_adjacent_iq_response,
         assert_two_plane_prediction_phases,
         one_plane_history_spread_oracle,
+        one_plane_iq_response_session,
+        two_plane_iq_response_session,
         write_adjacent_control,
         write_one_plane_prediction_history,
         write_one_plane_prediction_spread_history,
@@ -6007,6 +6009,85 @@ mod tests {
         text_shapes(output)
             .filter(|shape| shape.galley.text().starts_with(IQ_DISTANCE_PREFIX))
             .count()
+    }
+
+    fn assert_adjacent_iq_response_panel(ui: &mut Harness, report: &str, rows: &[&str]) {
+        let over = button_pos(&ui.frame(Vec::new()), "Рассчитать", 0);
+        ui.scroll_to(over, COPY_RESULT_LABEL);
+        assert_eq!(ui.copy_balance_result(), report);
+        // Строки расположены рядом с остальными показателями выбранной пары.
+        let anchor = rows.first().copied().unwrap_or("Сравнение 1× · ");
+        let output = ui.scroll_to(over, anchor);
+        let shown: Vec<_> = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|line| line.starts_with(IQ_RESPONSE_PREFIX))
+            .collect();
+        assert_eq!(shown, rows);
+    }
+
+    #[test]
+    fn one_plane_adjacent_control_iq_response_panel() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = one_plane_iq_response_session(dir);
+        let name = session_rig::NAME;
+        let file = SessionFile::Named(SessionName::parse(name).unwrap());
+        for index in 0..session.history.entries.len() {
+            session.history.selected = Some(ControlIndex(index));
+            session_rig::write_session(dir, &session);
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .runs()
+                .chain(session.history.runs())
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.screen_height = 1500.0;
+            ui.click("Балансировка", 0);
+            ui.open_session(name);
+            let report = report::replay(dir, &file, Mode::OnePlane).unwrap();
+            assert_adjacent_iq_response_panel(
+                &mut ui,
+                &report,
+                &assert_one_plane_adjacent_iq_response(&report, index),
+            );
+        }
+    }
+
+    #[test]
+    fn two_plane_adjacent_control_iq_response_panel() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut session = two_plane_iq_response_session(dir);
+        let name = "Ротор Б";
+        let file = SessionFile::Named(SessionName::parse(name).unwrap());
+        for index in 0..session.history.entries.len() {
+            session.history.selected = Some(ControlIndex(index));
+            fs::write(
+                dir.join(file.filename(Mode::TwoPlanes)),
+                serde_json::to_vec(&session).unwrap(),
+            )
+            .unwrap();
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.screen_height = 1500.0;
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_session(name);
+            let report = report::replay(dir, &file, Mode::TwoPlanes).unwrap();
+            assert_adjacent_iq_response_panel(
+                &mut ui,
+                &report,
+                &assert_two_plane_adjacent_iq_response(&report, index),
+            );
+        }
     }
 
     #[test]

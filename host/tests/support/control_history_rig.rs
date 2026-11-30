@@ -15,6 +15,7 @@ use vibro_receiver::balancing::session::{
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
+    Recording,
     Selection,
     write_parquet,
 };
@@ -26,7 +27,11 @@ use vibro_types::{
 
 use super::rig::recording;
 use super::session_rig;
-use super::two_plane_rig::iq_perturbation;
+use super::two_plane_rig::{
+    INSTALLED,
+    TwoPlaneRig,
+    iq_perturbation,
+};
 
 pub(super) fn write_adjacent_control(
     dir: &Path,
@@ -138,25 +143,188 @@ fn write_control(dir: &Path, number: u32, signal: [[f64; 3]; 2], half_speed: boo
             amplitude * (psi - phase_deg.to_radians()).cos() + iq_perturbation(psi, scatter)
         })
     });
-    let rate_factor = if half_speed { 2 } else { 1 };
-    for sample in &mut rec.samples {
-        sample.tick *= rate_factor;
+    rec.selection = Some(Selection {
+        t_from: 0.30,
+        t_to:   0.56,
+    });
+    if half_speed {
+        halve_run_speed(&mut rec);
     }
-    for tick in &mut rec.kp_ticks {
-        *tick *= rate_factor;
-    }
-    rec.sample_rate = SampleRateHz((2000 / rate_factor) as u16);
-    let window = Selection {
-        t_from: 0.30 * rate_factor as f64,
-        t_to:   0.56 * rate_factor as f64,
-    };
-    rec.selection = Some(window);
     write_parquet(&dir.join(name), &rec);
     RunRef::capture(&rec, rec.selection.as_ref()).unwrap()
 }
 
+fn halve_run_speed(rec: &mut Recording) {
+    for sample in &mut rec.samples {
+        sample.tick *= 2;
+    }
+    for tick in &mut rec.kp_ticks {
+        *tick *= 2;
+    }
+    rec.sample_rate = SampleRateHz(rec.sample_rate.0 / 2);
+    let window = rec.selection.as_mut().unwrap();
+    window.t_from *= 2.0;
+    window.t_to *= 2.0;
+}
+
 // В модели `recording` метка на один сэмпл (из 40 на оборот) раньше ψ = 0.
 const MARKER_OFFSET_DEG: f64 = 360.0 / 40.0;
+
+pub(super) fn one_plane_iq_response_session(dir: &Path) -> OnePlaneSession {
+    let write = |number, [i, q]: [f64; 2], half_speed| {
+        let amplitude = i.hypot(q);
+        let phase = q.atan2(i).to_degrees() - MARKER_OFFSET_DEG;
+        write_control(
+            dir,
+            number,
+            [[50.0, 0.0, 0.0], [amplitude, phase, 0.0]],
+            half_speed,
+        )
+    };
+    // V₀ = 420 + 130i, α = 120 + 160i на грамм. После поворота груза на 90°
+    // в контрольных измерениях добавлен дисбаланс с откликом 3 + 4i.
+    let at_zero = Load::parse("2", "0").unwrap();
+    let at_ninety = Load::parse("2", "90").unwrap();
+    let half_at_ninety = Load::parse("1", "90").unwrap();
+    let setup = OnePlaneSetup {
+        initial:    write(10, [420.0, 130.0], false),
+        with_trial: write(11, [660.0, 450.0], false),
+        control:    None,
+        channel:    Channel::Ch1,
+        trial:      at_zero,
+    };
+    let calibration = setup
+        .calibrate(None, |run| run.measure_parquet(dir, setup.channel))
+        .unwrap();
+    OnePlaneSession {
+        setup,
+        influence: calibration.balance.influence.components(),
+        history:   SavedHistory {
+            entries:  [
+                (15, [660.0, 450.0], vec![at_zero], false),
+                (13, [103.0, 374.0], vec![at_ninety], false),
+                (12, [103.0, 374.0], vec![half_at_ninety; 2], false),
+                (14, [103.0, 374.0], vec![at_ninety], true),
+            ]
+            .map(|(number, iq, loads, half_speed)| {
+                Entry {
+                    runs:      write(number, iq, half_speed),
+                    installed: [loads],
+                }
+            })
+            .into(),
+            selected: Some(ControlIndex(0)),
+        },
+    }
+}
+
+pub(super) fn two_plane_iq_response_session(dir: &Path) -> TwoPlaneSession {
+    let mut session = super::two_plane_rig::session_fixture(dir, Acquisition::MoveSensor(Channel::Ch0));
+    let mut recordings = TwoPlaneRig::new().run([None, Some(INSTALLED[1])], true, 40, [12.0, 240.0]);
+    halve_run_speed(&mut recordings[1]);
+    let mut refs = recordings.iter().map(|rec| {
+        write_parquet(&dir.join(&rec.filename), rec);
+        RunRef::capture(rec, rec.selection.as_ref()).unwrap()
+    });
+    session.history.entries.push(Entry {
+        runs:      RunRefs {
+            first:  refs.next().unwrap(),
+            second: refs.next(),
+        },
+        installed: session.history.entries[0].installed.clone(),
+    });
+    session
+}
+
+pub(super) const IQ_RESPONSE_PREFIX: &str = "Отклик 1× на замену грузов · ";
+
+pub(super) fn assert_one_plane_adjacent_iq_response(report: &str, index: usize) -> Vec<&str> {
+    let rows = iq_response_rows(report);
+    match index {
+        0 => assert!(rows.is_empty(), "{report}"),
+        1 => {
+            assert_eq!(rows.len(), 1, "{report}");
+            assert_iq_response(rows[0], "пуск 1 → 2 · ", [-557.0, -76.0], [-560.0, -80.0], 5.0);
+        }
+        2 => {
+            assert_eq!(rows.len(), 1, "{report}");
+            assert_eq!(
+                rows[0],
+                format!(
+                    "{IQ_RESPONSE_PREFIX}пуск 2 → 3 · Δ(I, Q) измерено (+0.00, +0.00) · прогноз (+0.00, +0.00) · |измерение − прогноз| 0.00 LSB при PGA 1"
+                )
+            );
+        }
+        3 => {
+            assert!(rows.is_empty(), "{report}");
+            assert!(report.contains("пуск 3 → 4 · пуски несопоставимы"), "{report}");
+        }
+        _ => unreachable!(),
+    }
+    rows
+}
+
+pub(super) fn assert_two_plane_adjacent_iq_response(report: &str, index: usize) -> Vec<&str> {
+    let rows = iq_response_rows(report);
+    assert_eq!(rows.len(), [0, 2, 1][index], "{report}");
+    // Установлено 3,5 г при 20° в первой плоскости. Для её путей до опор
+    // известны коэффициенты 150∠105° и 55∠315° LSB/г до сдвига метки записи.
+    let expected = [(525.0, 125.0), (192.5, 335.0)].map(|(amplitude, phase)| {
+        let phase = (phase + MARKER_OFFSET_DEG).to_radians();
+        [
+            amplitude * phase.cos(),
+            amplitude * phase.sin(),
+        ]
+    });
+    for (i, row) in rows.iter().enumerate() {
+        let delta = if index == 1 {
+            expected[i]
+        } else {
+            expected[i].map(|v| -v)
+        };
+        let label = format!("пуск {index} → {} · опора {} · ", index + 1, i + 1);
+        assert_iq_response(row, &label, delta, delta, 0.0);
+    }
+    if index == 2 {
+        assert!(
+            report.contains("пуск 2 → 3 · опора 2 · пуски несопоставимы"),
+            "{report}"
+        );
+    }
+    rows
+}
+
+fn iq_response_rows(report: &str) -> Vec<&str> {
+    report
+        .lines()
+        .filter(|row| row.starts_with(IQ_RESPONSE_PREFIX))
+        .collect()
+}
+
+fn assert_iq_response(row: &str, label: &str, measured: [f64; 2], predicted: [f64; 2], difference: f64) {
+    let (actual, rest) = row
+        .strip_prefix(&format!("{IQ_RESPONSE_PREFIX}{label}Δ(I, Q) измерено "))
+        .unwrap()
+        .split_once(" · прогноз ")
+        .unwrap();
+    let (model, error) = rest.split_once(" · |измерение − прогноз| ").unwrap();
+    let near = |value: &str, expected: f64| {
+        let actual = value.parse::<f64>().unwrap();
+        assert!((actual - expected).abs() < 0.15, "{actual} ≠ {expected} · {row}");
+    };
+    for (field, [i, q]) in [(actual, measured), (model, predicted)] {
+        let (re, im) = field
+            .strip_prefix('(')
+            .unwrap()
+            .strip_suffix(')')
+            .unwrap()
+            .split_once(", ")
+            .unwrap();
+        near(re, i);
+        near(im, q);
+    }
+    near(error.strip_suffix(" LSB при PGA 1").unwrap(), difference);
+}
 
 pub(super) fn write_phase_history(dir: &Path) -> OnePlaneSession {
     let mut session = session_rig::write_fixture(dir);

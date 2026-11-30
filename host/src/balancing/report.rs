@@ -101,7 +101,7 @@ pub fn replay(dir: &Path, file: &SessionFile, mode: Mode) -> anyhow::Result<Stri
     }
 }
 
-fn replay_control<R, T, const N: usize>(
+fn replay_control<R, T: ControlRunIq<N>, const N: usize>(
     history: &SavedHistory<R, Installed<N>>,
     legacy: Option<&R>,
     initial: [RunMeasurement; N],
@@ -128,8 +128,16 @@ fn replay_control<R, T, const N: usize>(
             installed,
             result: &result,
         }));
-        let previous = index.0.checked_sub(1).map(|previous| measurements[previous]);
-        write_adjacent_comparison(&mut text, index, previous, current);
+        let previous = index.0.checked_sub(1).map(|previous| {
+            let measured = measurements[previous];
+            let installed = &history.entries[previous].installed;
+            // Если прошлый прогноз недоступен, измеренное сравнение остаётся доступным.
+            let predicted = evaluate(measured, Some(installed))
+                .ok()
+                .and_then(|control| control.iq().predicted);
+            ControlIq { measured, predicted }
+        });
+        write_adjacent_comparison(&mut text, index, previous, result.iq());
         write_control_history(
             &mut text,
             index,
@@ -157,6 +165,24 @@ pub struct OnePlaneControlResult {
     pub expected:    Option<OnePlaneResidualPrediction>,
     pub trim:        Correction,
     pub uncertainty: CorrectionUncertainty,
+}
+
+pub struct ControlIq<const N: usize> {
+    pub measured: [RunMeasurement; N],
+    predicted:    Option<[VibroVector; N]>,
+}
+
+pub trait ControlRunIq<const N: usize> {
+    fn iq(&self) -> ControlIq<N>;
+}
+
+impl ControlRunIq<1> for OnePlaneControlResult {
+    fn iq(&self) -> ControlIq<1> {
+        ControlIq {
+            measured:  [self.run],
+            predicted: self.expected.map(|prediction| [prediction.residual.vector]),
+        }
+    }
 }
 
 impl OnePlaneControlResult {
@@ -191,6 +217,17 @@ impl OnePlaneControlResult {
 pub struct TwoPlaneControlResult {
     pub measured: TwoPlaneControl,
     pub expected: Option<[TwoPlaneResidualPrediction; 2]>,
+}
+
+impl ControlRunIq<2> for TwoPlaneControlResult {
+    fn iq(&self) -> ControlIq<2> {
+        ControlIq {
+            measured:  self.measured.runs,
+            predicted: self
+                .expected
+                .map(|predictions| predictions.map(|p| p.residual.vector)),
+        }
+    }
 }
 
 impl TwoPlaneControlResult {
@@ -472,8 +509,8 @@ pub enum AdjacentLineKind {
 pub fn write_adjacent_comparison<const N: usize>(
     text: &mut String,
     index: ControlIndex,
-    previous: Option<[RunMeasurement; N]>,
-    current: [RunMeasurement; N],
+    previous: Option<ControlIq<N>>,
+    current: ControlIq<N>,
 ) {
     for_each_adjacent_line(index, previous, current, |line, _| {
         writeln!(text, "{line}").unwrap()
@@ -482,8 +519,8 @@ pub fn write_adjacent_comparison<const N: usize>(
 
 pub fn for_each_adjacent_line<const N: usize>(
     index: ControlIndex,
-    previous: Option<[RunMeasurement; N]>,
-    current: [RunMeasurement; N],
+    previous: Option<ControlIq<N>>,
+    current: ControlIq<N>,
     mut line: impl FnMut(String, AdjacentLineKind),
 ) {
     let Some(previous) = previous else {
@@ -494,9 +531,10 @@ pub fn for_each_adjacent_line<const N: usize>(
         return;
     };
     let pair = format!("пуск {} → {}", index.0, index.0 + 1);
-    for (support, (before, after)) in previous.iter().zip(&current).enumerate() {
+    let predictions = previous.predicted.zip(current.predicted);
+    for (i, (before, after)) in previous.measured.iter().zip(&current.measured).enumerate() {
         let support = if N > 1 {
-            format!("опора {} · ", support + 1)
+            format!("опора {} · ", i + 1)
         } else {
             String::new()
         };
@@ -524,6 +562,24 @@ pub fn for_each_adjacent_line<const N: usize>(
                 ),
                 AdjacentLineKind::Info,
             );
+            let measured = after.vector.to_complex() - before.vector.to_complex();
+            let measured_text = iq_components(measured.re, measured.im);
+            let response = match predictions {
+                Some((before, after)) => {
+                    // Начальный 1× сокращается в разности прогнозов для двух наборов грузов.
+                    let predicted = after[i].to_complex() - before[i].to_complex();
+                    let predicted_text = iq_components(predicted.re, predicted.im);
+                    let difference = (measured - predicted).norm();
+                    format!("прогноз {predicted_text} · |измерение − прогноз| {difference:.2} LSB при PGA 1")
+                }
+                None => "LSB при PGA 1 · прогноз недоступен".into(),
+            };
+            line(
+                format!(
+                    "Отклик 1× на замену грузов · {pair} · {support}Δ(I, Q) измерено {measured_text} · {response}"
+                ),
+                AdjacentLineKind::Info,
+            );
         } else {
             line(
                 format!(
@@ -534,6 +590,11 @@ pub fn for_each_adjacent_line<const N: usize>(
             );
         }
     }
+}
+
+fn iq_components(i: f64, q: f64) -> String {
+    let [i, q] = [i, q].map(|value| if value.abs() < 0.005 { 0.0 } else { value });
+    format!("({i:+.2}, {q:+.2})")
 }
 
 pub fn installed_load_lines<const N: usize>(installed: &Installed<N>) -> impl Iterator<Item = String> {

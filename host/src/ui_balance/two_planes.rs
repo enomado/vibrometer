@@ -619,12 +619,9 @@ impl Report {
             &sessions.calibration_source(Mode::TwoPlanes),
             control,
         );
-        history.write_report(
-            &mut text,
-            self.calibration.measurements.initial,
-            |runs| runs.sources(self.setup.acquisition),
-            |control| control.measured.runs,
-        );
+        history.write_report(&mut text, self.calibration.measurements.initial, |runs| {
+            runs.sources(self.setup.acquisition)
+        });
         text
     }
 
@@ -721,7 +718,7 @@ impl Report {
                 draw_balance_polar(ui, &calibration, control, previous, controls);
             }
         });
-        history.show_amplitudes(ui, measurements.initial, |control| control.measured.runs);
+        history.show_amplitudes(ui, measurements.initial);
         transferred
     }
 
