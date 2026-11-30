@@ -326,6 +326,21 @@ impl std::fmt::Display for IqDistance {
 }
 
 impl RunRevolution {
+    pub fn amplitude_extrema(revolutions: &[Self]) -> Option<[&Self; 2]> {
+        let by_amplitude = |a: &&Self, b: &&Self| a.vector.amplitude.total_cmp(&b.vector.amplitude);
+        let min = revolutions.iter().min_by(by_amplitude)?;
+        // max_by выбирает последний из равных. Обратный обход сохраняет ранний оборот.
+        let max = revolutions.iter().rev().max_by(by_amplitude).unwrap();
+        Some([min, max])
+    }
+
+    pub fn amplitude_label(&self) -> String {
+        format!(
+            "{:.6} LSB при PGA 1 · оборот {:.6}–{:.6} с",
+            self.vector.amplitude, self.bounds.t_from, self.bounds.t_to
+        )
+    }
+
     pub fn farthest_from_mean(revolutions: &[Self]) -> Option<&Self> {
         // max_by выбирает последний из равных. В обратном обходе это первый оборот окна.
         revolutions

@@ -196,6 +196,38 @@ pub(super) fn assert_epoch_verified_duration_rows<'a>(rows: impl Iterator<Item =
     }
 }
 
+pub(super) const LONGEST_VERIFIED_BOUNDS: [(u64, u64, &str); 2] = [
+    (
+        BASE + REV + 8_000,
+        BOUNDARY - 8_000,
+        "3504000 тиков (0.219000000 с)",
+    ),
+    (
+        BOUNDARY,
+        BOUNDARY + 6 * REV - 16_000,
+        "1904000 тиков (0.119000000 с)",
+    ),
+];
+
+pub(super) fn recording_with_epoch_longest_verified_range() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let gaps = [(BASE + REV, 8_000), (BOUNDARY + 6 * REV, 16_000)];
+    rec.samples
+        .retain(|sample| gaps.iter().all(|&(missing, _)| sample.tick != missing));
+    rec.capture.as_mut().unwrap().frame_gaps = Some(
+        gaps.into_iter()
+            .map(|(missing, step)| {
+                ReceivedFrameGap {
+                    missing_frames: 1,
+                    before_tick:    missing - step,
+                    after_tick:     missing + step,
+                }
+            })
+            .collect(),
+    );
+    rec
+}
+
 pub(super) fn recording_with_capture_pauses() -> Recording {
     let mut rec = recording_with_gain_change();
     let pause = BOUNDARY - 32_000;

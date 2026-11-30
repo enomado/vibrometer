@@ -1,4 +1,5 @@
 //! Сводка целостности по всей записи для панели и CLI.
+use std::cmp::Reverse;
 use std::collections::{
     BTreeMap,
     HashMap,
@@ -380,6 +381,14 @@ pub struct VerifiedRangeRow {
 }
 
 impl VerifiedRangeRow {
+    pub fn longest_label(&self) -> String {
+        let (from, to) = (self.range.ticks.start(), self.range.ticks.end());
+        format!(
+            "Самый длинный подтверждённый участок · тики {from}–{to} · {}",
+            IntervalTicks(to - from)
+        )
+    }
+
     pub fn start_label(&self) -> String {
         use std::fmt::Write as _;
 
@@ -625,11 +634,27 @@ pub struct Period<'a> {
     pga:          u8,
     armed_at:     Option<u64>,
     sample_ticks: Option<&'a RangeInclusive<u64>>,
+    sample_span:  Option<Range<u64>>,
     sample_count: usize,
     saturation:   [Saturation; 2],
 }
 
 impl Period<'_> {
+    pub fn longest_verified_range<'a>(&self, verified: &'a VerifiedRanges) -> Option<&'a VerifiedRangeRow> {
+        // Участки уже разделены по тем же нормализованным границам, что и эпохи.
+        let span = self.sample_span.as_ref()?;
+        let first = verified
+            .rows
+            .partition_point(|row| *row.range.ticks.start() < span.start);
+        verified.rows[first..]
+            .iter()
+            .take_while(|row| *row.range.ticks.start() < span.end)
+            .max_by_key(|row| {
+                let (from, to) = (row.range.ticks.start(), row.range.ticks.end());
+                (to - from, Reverse(*from))
+            })
+    }
+
     fn first_sample_delay(&self) -> Option<u64> {
         let ticks = self.sample_ticks.filter(|_| self.sample_count != 0)?;
         ticks.start().checked_sub(self.armed_at?)
@@ -764,6 +789,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                     pga,
                     armed_at: Some(tick),
                     sample_ticks: None,
+                    sample_span: None,
                     sample_count: 0,
                     saturation: [Saturation::default(); 2],
                 },
@@ -773,14 +799,14 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
     let sorted = samples.is_sorted_by_key(|sample| sample.tick);
     // Используем те же диапазоны, что для меток и интервалов.
     // Пересечение границ в метаданных не ведёт к двойному подсчёту.
-    let saturation: HashMap<_, _> = period_spans(&capture.periods)
+    let spans: HashMap<_, _> = period_spans(&capture.periods)
         .map(|(period, ticks)| {
             let stats = if sorted {
                 sample_saturation(samples_in_ticks(samples, &ticks).iter())
             } else {
                 sample_saturation(samples.iter().filter(|sample| ticks.contains(&sample.tick)))
             };
-            (std::ptr::from_ref(&period.ticks), stats)
+            (std::ptr::from_ref(&period.ticks), (ticks, stats))
         })
         .collect();
     let mut periods: Vec<_> = capture
@@ -788,6 +814,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
         .iter()
         .map(|period| {
             let start = period.epoch.and_then(|epoch| armed.remove(&epoch.0));
+            let span = spans.get(&std::ptr::from_ref(&period.ticks));
             let sample_count = if sorted {
                 count_samples_in_ordered_range(samples, &period.ticks)
             } else {
@@ -802,11 +829,9 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                 pga: period.pga,
                 armed_at: start.and_then(|entry| entry.armed_at),
                 sample_ticks: Some(&period.ticks),
+                sample_span: span.map(|(ticks, _)| ticks.clone()),
                 sample_count,
-                saturation: saturation
-                    .get(&std::ptr::from_ref(&period.ticks))
-                    .copied()
-                    .unwrap_or_default(),
+                saturation: span.map(|(_, stats)| *stats).unwrap_or_default(),
             }
         })
         .collect();

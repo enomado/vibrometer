@@ -33,6 +33,7 @@ use capture_rig::{
     BASE,
     BOUNDARY,
     END,
+    LONGEST_VERIFIED_BOUNDS,
     REV,
     assert_capture_pause_duration_rows,
     assert_capture_pause_end,
@@ -49,6 +50,7 @@ use capture_rig::{
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_keyphasor_intervals,
+    recording_with_epoch_longest_verified_range,
     recording_with_epoch_losses,
     recording_with_epoch_saturation_counts,
     recording_with_epoch_verified_duration,
@@ -245,6 +247,11 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
             BASE + 8000
         ),
         format!(
+            "Самый длинный подтверждённый участок · тики {}–{} · 3496000 тиков (0.218500000 с)",
+            BASE + REV + 16_000,
+            BOUNDARY - 8_000
+        ),
+        format!(
             "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · интервалы между сэмплами не измерены",
             BOUNDARY - 4000
         ),
@@ -256,6 +263,10 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
         format!(
             "Минимальный интервал между сэмплами · тики {BOUNDARY}–{} · 16000 тиков (0.001000000 с)",
             BOUNDARY + 16_000
+        ),
+        format!(
+            "Самый длинный подтверждённый участок · тики {BOUNDARY}–{} · 3824000 тиков (0.239000000 с)",
+            END - 16_000
         ),
         "Принято меток оборота вне границ сэмплов эпох · 0".to_string(),
         "Потери, учтённые журналом в границах записи".to_string(),
@@ -310,6 +321,25 @@ fn capture_epoch_verified_duration_cli() {
     write_parquet(&dir.path().join("001.parquet"), &rec);
     let output = read_capture_summary(dir.path());
     assert_epoch_verified_duration_rows(output.lines().map(str::trim));
+}
+
+#[test]
+fn capture_epoch_longest_verified_range_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = recording_with_epoch_longest_verified_range();
+    write_parquet(&dir.path().join("001.parquet"), &rec);
+    let output = read_capture_summary(dir.path());
+    let mut rows = output
+        .lines()
+        .map(str::trim)
+        .filter(|row| row.starts_with("Эпоха ") || row.starts_with("Самый длинный подтверждённый участок"));
+    for (index, (from, to, duration)) in LONGEST_VERIFIED_BOUNDS.into_iter().enumerate() {
+        let epoch = rows.next().unwrap();
+        assert!(epoch.starts_with(&format!("Эпоха {} ·", index + 1)), "{epoch}");
+        let want = format!("Самый длинный подтверждённый участок · тики {from}–{to} · {duration}");
+        assert_eq!(rows.next(), Some(want.as_str()), "{output}");
+    }
+    assert_eq!(rows.next(), None, "{output}");
 }
 
 #[test]
@@ -420,7 +450,10 @@ fn capture_epoch_keyphasor_max_interval_cli() {
     let mut rows = out
         .lines()
         .map(str::trim)
-        .filter(|row| !row.starts_with("Минимальный интервал между сэмплами"))
+        .filter(|row| {
+            !row.starts_with("Минимальный интервал между сэмплами")
+                && !row.starts_with("Самый длинный подтверждённый участок")
+        })
         .skip_while(|row| !row.starts_with("Эпоха "));
     for (epoch, count, expected) in [
         (

@@ -2698,6 +2698,49 @@ mod tests {
     }
 
     #[test]
+    fn run_amplitude_extrema_links_focus_complete_revolutions() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_run_amplitude_extrema();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let window = rec.selection.clone().unwrap();
+        let (_, _, rows) =
+            measure_recording_with_revolutions(&rec, Some(&window), RunLimits::default(), Channel::Ch0)
+                .unwrap();
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(window.clone()));
+        ui.click(&format!("Обороты в оценке 1× · CH0 · {}", rows.len()), 0);
+
+        for (label, row, from, to) in [
+            ("Минимум", &rows[1], 0.06, 0.08),
+            ("Максимум", &rows[2], 0.08, 0.10),
+        ] {
+            ui.click(&format!("{label} амплитуды 1× · {}", row.amplitude_label()), 0);
+            let output = ui.frame(Vec::new());
+            let estimate = ui.app.run_estimate.as_ref().unwrap();
+            let focused = estimate.focused_revolution.as_ref().unwrap();
+            assert_eq!((focused.t_from, focused.t_to), (from, to));
+            assert_eq!(ui.app.chart.locked_cursor_t, Some(from.midpoint(to)));
+            assert_eq!(estimate.window, window);
+            assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+            assert_eq!(
+                output
+                    .shapes
+                    .iter()
+                    .filter(|shape| {
+                        matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. }
+                            if stroke.color == egui::Color32::from_rgb(106, 220, 181))
+                    })
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
     fn chart_jumps_to_run_revolution_without_changing_the_estimate() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = recording_with_saturated_plateau();

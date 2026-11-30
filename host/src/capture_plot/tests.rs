@@ -44,6 +44,7 @@ use capture_rig::{
     BASE,
     BOUNDARY,
     END,
+    LONGEST_VERIFIED_BOUNDS,
     REV,
     assert_capture_pause_duration_rows,
     assert_capture_pause_end,
@@ -60,6 +61,7 @@ use capture_rig::{
     recording_with_epoch_interval_stats,
     recording_with_epoch_keyphasor_counts,
     recording_with_epoch_keyphasor_intervals,
+    recording_with_epoch_longest_verified_range,
     recording_with_epoch_losses,
     recording_with_epoch_saturation_counts,
     recording_with_epoch_verified_duration,
@@ -1071,6 +1073,29 @@ fn capture_epoch_verified_duration_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_verified_duration());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
     assert_epoch_verified_duration_rows(text_shapes(&output).map(|shape| shape.galley.text()));
+}
+
+#[test]
+fn capture_epoch_longest_verified_range_panel() {
+    let rec = parquet_round_trip(&recording_with_epoch_longest_verified_range());
+    for (from, to, _) in LONGEST_VERIFIED_BOUNDS {
+        let expected = window_between(from, to);
+        let label = format!(
+            "Самый длинный участок · {:.6}–{:.6} с",
+            expected.t_from, expected.t_to
+        );
+        let (app, output) = render(rec.clone(), false, &[SUMMARY_TITLE, &label]);
+        assert_eq!(app.chart.visible_selection(), Some(&expected));
+        assert_eq!(app.run_estimate.as_ref().unwrap().window, expected);
+        let selection_border = egui::Color32::from_rgba_premultiplied(35, 65, 128, 50);
+        let duration = seconds(END, BASE);
+        for time in [expected.t_from, expected.t_to] {
+            assert!(graph_lines(&output, selection_border).any(|(rect, [top, bottom])| {
+                let x = rect.left() + (time / duration) as f32 * rect.width();
+                (top.x - x).abs() < 1.0 && top.x == bottom.x
+            }));
+        }
+    }
 }
 
 #[test]

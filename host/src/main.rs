@@ -341,6 +341,17 @@ impl ViewedRunEstimate {
                     focused = Some(revolution.bounds.clone());
                 }
             });
+            if let Some(extrema) = RunRevolution::amplitude_extrema(revolutions) {
+                for (label, revolution) in ["Минимум", "Максимум"].into_iter().zip(extrema) {
+                    if ui
+                        .link(format!("{label} амплитуды 1× · {}", revolution.amplitude_label()))
+                        .on_hover_text("Показать оборот на графике")
+                        .clicked()
+                    {
+                        focused = Some(revolution.bounds.clone());
+                    }
+                }
+            }
             ui.small("Амплитуда в LSB при PGA 1");
             let row_height = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::both()

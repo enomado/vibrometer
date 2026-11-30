@@ -251,7 +251,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                 }
             }
             let verified = summary.verified_ranges();
-            let selection = match &verified {
+            let mut selection = match &verified {
                 Ok(ranges) => {
                     ui.label(ranges.duration_label());
                     ui.label(ranges.sample_counts_label());
@@ -323,6 +323,18 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                                     if ui.link(link).on_hover_text(&label).clicked() {
                                         show_interval(gap.ticks.clone(), label);
                                     }
+                                }
+                                if let Ok(ranges) = &verified
+                                    && let Some(range) = period.longest_verified_range(ranges)
+                                    && ui
+                                        .link(format!(
+                                            "Самый длинный участок · {:.6}–{:.6} с",
+                                            range.window.t_from, range.window.t_to
+                                        ))
+                                        .on_hover_text(range.longest_label())
+                                        .clicked()
+                                {
+                                    selection = Some(range.window.clone());
                                 }
                                 if let Some(intervals) = intervals {
                                     let shortest = intervals.shortest_interval();

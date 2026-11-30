@@ -96,6 +96,20 @@ pub(super) fn recording_with_partial_window_edges() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий для CLI и графика.
+pub(super) fn recording_with_run_amplitude_extrema() -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.selection = Some(PARTIAL_WINDOW_CASES[0].0.clone());
+    // Внутри окна полные обороты 2–9. Обе крайние амплитуды
+    // повторяются, а неполные обороты содержат ещё более крайние значения.
+    let scales = [2, 0, 2, 1, 3, 1, 2, 3, 2, 2, 4, 2];
+    for sample in &mut rec.samples {
+        let revolution = ((sample.tick - BASE) / FAST_REV) as usize;
+        sample.ch0.0 *= scales[revolution];
+    }
+    rec
+}
+
 // Границы оборотов при 3000 об/мин идут через 20 мс от начала записи.
 #[allow(dead_code)] // Строки в отчётах CLI и приёмника.
 pub(super) const PARTIAL_WINDOW_CASES: [(Selection, &str); 3] = [

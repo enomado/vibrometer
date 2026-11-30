@@ -74,6 +74,11 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         if let Some(intervals) = intervals {
             writeln!(out, "    {}", intervals.shortest_interval())?;
         }
+        if let Ok(ranges) = &verified
+            && let Some(range) = period.longest_verified_range(ranges)
+        {
+            writeln!(out, "    {}", range.longest_label())?;
+        }
     }
     if let Some(issue) = issue {
         writeln!(out, "  Интервалы между сэмплами по эпохам неизвестны · {issue}")?;

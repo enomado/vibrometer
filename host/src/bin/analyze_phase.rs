@@ -380,6 +380,11 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 for segment in analysis.rejected_segments {
                     writeln!(out, "{num:>3}  {comment:<16}  {segment}")?;
                 }
+                if let Some(extrema) = RunRevolution::amplitude_extrema(&analysis.revolutions) {
+                    for (label, revolution) in ["Минимум", "Максимум"].into_iter().zip(extrema) {
+                        writeln!(out, "{num:>3}  {label} амплитуды 1× · {}", revolution.amplitude_label())?;
+                    }
+                }
                 let farthest = RunRevolution::farthest_from_mean(&analysis.revolutions);
                 for revolution in &analysis.revolutions {
                     let marker = if farthest.is_some_and(|farthest| std::ptr::eq(revolution, farthest)) {
@@ -926,6 +931,43 @@ mod tests {
             }
             assert!((sum / count as f64 - row.run.vector.to_complex()).norm() < 0.0001);
         }
+    }
+
+    #[test]
+    fn run_amplitude_extrema_cli_reports_earliest_complete_revolutions() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_run_amplitude_extrema();
+        write_parquet(&dir.path().join(&rec.filename), &rec);
+        let cli = Cli::try_parse_from([
+            "analyze-phase",
+            "1",
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--list-revolutions",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+        let out = String::from_utf8(out).unwrap();
+        let mut extrema = out.lines().filter(|row| row.contains(" амплитуды 1× · "));
+        for (label, from, to, expected) in [
+            ("Минимум", "0.060000", "0.080000", 1200.0),
+            ("Максимум", "0.080000", "0.100000", 3600.0),
+        ] {
+            let row = extrema.next().unwrap();
+            let amplitude = row
+                .strip_prefix(&format!("  1  {label} амплитуды 1× · "))
+                .and_then(|row| row.strip_suffix(&format!(" LSB при PGA 1 · оборот {from}–{to} с")))
+                .unwrap_or_else(|| panic!("неверная строка экстремума: {row}"));
+            assert!((amplitude.parse::<f64>().unwrap() - expected).abs() < 1.0, "{row}");
+            assert!(
+                out.lines().any(|row| row.starts_with(&format!(
+                    "  1  оборот {from}–{to} с · 3000.000 об/мин · 1× {amplitude} LSB"
+                ))),
+                "{out}"
+            );
+        }
+        assert_eq!(extrema.next(), None, "{out}");
     }
 
     #[test]
