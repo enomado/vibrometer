@@ -522,6 +522,29 @@ pub(super) fn recording_with_selected_acceleration() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Оракул для графика и CLI по списку оборотов при расширенном допуске CV.
+pub(super) fn unsteady_speed_extrema_rows<'a>(
+    revolutions: impl DoubleEndedIterator<Item = (f64, &'a Selection)> + Clone,
+) -> [(String, Selection); 2] {
+    let by_rpm = |a: &(f64, &Selection), b: &(f64, &Selection)| a.0.total_cmp(&b.0);
+    let slowest = revolutions.clone().min_by(by_rpm).unwrap();
+    let fastest = revolutions.clone().rev().max_by(by_rpm).unwrap();
+    assert!(revolutions.filter(|&(rpm, _)| rpm == slowest.0).count() > 1);
+    [
+        ("Самый медленный полный оборот", slowest),
+        ("Самый быстрый полный оборот", fastest),
+    ]
+    .map(|(label, (rpm, bounds))| {
+        (
+            format!(
+                "{label} · {rpm:.3} об/мин · {:.6}–{:.6} с",
+                bounds.t_from, bounds.t_to
+            ),
+            bounds.clone(),
+        )
+    })
+}
+
 #[allow(dead_code)] // Численный оракул для сообщений приёмника и CLI.
 pub(super) fn speed_report_from_revolutions(rpm: impl Iterator<Item = f64> + Clone) -> String {
     let min = rpm.clone().min_by(f64::total_cmp).unwrap();

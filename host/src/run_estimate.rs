@@ -80,8 +80,9 @@ pub enum RunError {
     },
     DiscontinuousWindow,
     UnsteadySpeed {
-        speed: RunSpeed,
-        limit: f64,
+        speed:   RunSpeed,
+        limit:   f64,
+        extrema: [Selection; 2],
     },
     NoSteadyWindow {
         limit:    f64,
@@ -126,7 +127,7 @@ impl std::fmt::Display for RunError {
                 write!(f, "в окне {found} полных оборотов, нужно {required}")
             }
             Self::DiscontinuousWindow => write!(f, "в окне пропущены обороты"),
-            Self::UnsteadySpeed { speed, limit } => {
+            Self::UnsteadySpeed { speed, limit, .. } => {
                 write!(
                     f,
                     "нестационарное окно · {speed} при пределе {:.2} %",
@@ -185,6 +186,29 @@ impl std::fmt::Display for RunError {
 }
 
 impl std::error::Error for RunError {
+}
+
+impl RunError {
+    pub fn unsteady_speed_extrema(&self) -> Option<[(String, &Selection); 2]> {
+        let Self::UnsteadySpeed { speed, extrema, .. } = self else {
+            return None;
+        };
+        Some(
+            [
+                ("Самый медленный полный оборот", speed.rpm_min, &extrema[0]),
+                ("Самый быстрый полный оборот", speed.rpm_max, &extrema[1]),
+            ]
+            .map(|(label, rpm, bounds)| {
+                let label = format!(
+                    "{label} · {:.3} об/мин · {:.6}–{:.6} с",
+                    rpm.as_f64(),
+                    bounds.t_from,
+                    bounds.t_to
+                );
+                (label, bounds)
+            }),
+        )
+    }
 }
 
 /// Скорость по полным оборотам окна, включая окна, отклонённые по CV.
@@ -1332,9 +1356,16 @@ impl<'a> RunWindow<'a> {
         }
         let selected = Self { points, speed };
         if speed.cv() > limits.max_cv {
+            let (speed, extrema) = selected.speed_summary_with_extrema();
             return Err(RunError::UnsteadySpeed {
-                speed: selected.speed_summary(),
+                speed,
                 limit: limits.max_cv,
+                extrema: extrema.map(|point| {
+                    Selection {
+                        t_from: point.t_from,
+                        t_to:   point.t_to,
+                    }
+                }),
             });
         }
         let measured = Rpm::new(speed.mean);
@@ -1439,19 +1470,29 @@ impl<'a> RunWindow<'a> {
     }
 
     fn speed_summary(&self) -> RunSpeed {
-        let first = self.points[0].rpm;
-        let last = self.points.last().unwrap().rpm;
-        let (min, max) = self.points[1..].iter().fold((first, first), |(min, max), point| {
-            (min.min(point.rpm), max.max(point.rpm))
+        self.speed_summary_with_extrema().0
+    }
+
+    fn speed_summary_with_extrema(&self) -> (RunSpeed, [&OrderPoint; 2]) {
+        let first = &self.points[0];
+        let last = self.points.last().unwrap();
+        // Строгое сравнение оставляет ранний оборот при равной скорости.
+        let extrema = self.points[1..].iter().fold([first, first], |[min, max], point| {
+            [
+                if point.rpm < min.rpm { point } else { min },
+                if point.rpm > max.rpm { point } else { max },
+            ]
         });
-        RunSpeed {
+        let [min, max] = extrema;
+        let speed = RunSpeed {
             rpm:         Rpm::new(self.speed.mean),
-            rpm_min:     Rpm::new(min),
-            rpm_max:     Rpm::new(max),
-            rpm_change:  Rpm::new(last - first),
+            rpm_min:     Rpm::new(min.rpm),
+            rpm_max:     Rpm::new(max.rpm),
+            rpm_change:  Rpm::new(last.rpm - first.rpm),
             revolutions: self.speed.n,
             rpm_cv:      self.speed.cv(),
-        }
+        };
+        (speed, extrema)
     }
 
     fn measure_in_bounds<const N: usize>(

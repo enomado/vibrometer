@@ -30,6 +30,7 @@ use vibro_receiver::run_estimate::{
     MAX_RPM_CV,
     MIN_REVOLUTIONS,
     RejectedSegment,
+    RunError,
     RunLimits,
     RunMeasurement,
     RunRevolution,
@@ -423,7 +424,17 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                     )?;
                 }
             }
-            Err(e) => writeln!(out, "{num:>3}  {comment:<16}  ОШИБКА: {e}")?,
+            Err(e) => {
+                writeln!(out, "{num:>3}  {comment:<16}  ОШИБКА: {e}")?;
+                if let Some(extrema) = e
+                    .downcast_ref::<RunError>()
+                    .and_then(RunError::unsteady_speed_extrema)
+                {
+                    for (label, _) in extrema {
+                        writeln!(out, "{num:>3}  {label}")?;
+                    }
+                }
+            }
         }
     }
     Ok(if measured {
@@ -726,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_window_speed_report_in_cli() {
+    fn run_unsteady_speed_extrema_and_speed_report_in_cli() {
         let dir = tempfile::tempdir().unwrap();
         let rec = steady_rig::recording_with_selected_acceleration();
         let path = dir.path().join(&rec.filename);
@@ -741,6 +752,9 @@ mod tests {
         .unwrap();
         let speed = steady_rig::speed_report_from_revolutions(revolutions.iter().map(|rev| rev.rpm.as_f64()));
         let expected = format!("ОШИБКА: нестационарное окно · {speed} при пределе 1.00 %");
+        let extrema = steady_rig::unsteady_speed_extrema_rows(
+            revolutions.iter().map(|rev| (rev.rpm.as_f64(), &rev.bounds)),
+        );
 
         for flags in [&[][..], &["--list-revolutions"][..]] {
             let cli = Cli::try_parse_from(
@@ -753,6 +767,12 @@ mod tests {
             assert_eq!(run(cli, &mut output).unwrap(), ExitCode::FAILURE);
             let output = String::from_utf8(output).unwrap();
             assert!(output.lines().any(|line| line.ends_with(&expected)), "{output}");
+            let reported = output
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("1  "))
+                .filter(|line| line.starts_with("Самый "))
+                .collect::<Vec<_>>();
+            assert_eq!(reported, extrema.each_ref().map(|(label, _)| label.as_str()));
         }
     }
 

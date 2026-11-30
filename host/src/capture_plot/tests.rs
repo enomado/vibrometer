@@ -1684,6 +1684,46 @@ fn run_partial_window_edges_on_chart() {
 }
 
 #[test]
+fn run_unsteady_speed_extrema_focus_complete_revolutions_on_chart() {
+    use vibro_receiver::run_estimate::{
+        RunLimits,
+        measure_recording_with_revolutions,
+    };
+
+    let rec = parquet_round_trip(&steady_rig::recording_with_selected_acceleration());
+    let window = rec.selection.clone().unwrap();
+    let (_, _, revolutions) = measure_recording_with_revolutions(
+        &rec,
+        Some(&window),
+        RunLimits::new(0.5, 5).unwrap(),
+        Channel::Ch0,
+    )
+    .unwrap();
+    let extrema = steady_rig::unsteady_speed_extrema_rows(
+        revolutions.iter().map(|rev| (rev.rpm.as_f64(), &rev.bounds)),
+    );
+    let (mut app, _) = render(rec, false, &[]);
+    for (label, bounds) in extrema {
+        let output = render_app(&mut app, &[&label]);
+        assert_shown(&output, &label);
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.focused_run_range.as_ref(), Some(&bounds));
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, Channel::Ch0);
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        assert_eq!(app.chart.selection.as_ref(), Some(&window));
+        assert_eq!(
+            app.chart.locked_cursor_t,
+            Some(bounds.t_from.midpoint(bounds.t_to))
+        );
+        assert_eq!(
+            graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn run_saturated_revolution_count_panel() {
     let rec = parquet_round_trip(&steady_rig::recording_with_run_saturated_revolutions());
     let window = rec.selection.clone().unwrap();

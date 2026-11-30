@@ -276,7 +276,7 @@ struct ViewedRunEstimate {
 
 enum RunSummaryAction {
     ShowSample(u64),
-    ShowEvaluatedRange(Selection),
+    ShowRange(Selection),
 }
 
 impl ViewedRunEstimate {
@@ -307,7 +307,7 @@ impl ViewedRunEstimate {
                     .clicked();
                 if range_clicked {
                     // Успешная оценка содержит полные обороты в порядке времени.
-                    Some(RunSummaryAction::ShowEvaluatedRange(Selection {
+                    Some(RunSummaryAction::ShowRange(Selection {
                         t_from: revolutions.first().unwrap().bounds.t_from,
                         t_to:   revolutions.last().unwrap().bounds.t_to,
                     }))
@@ -317,7 +317,21 @@ impl ViewedRunEstimate {
             }
             Err(err) => {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {err}"));
-                None
+                let extrema = err.unsteady_speed_extrema()?;
+                ui.horizontal_wrapped(|ui| {
+                    let mut focused = None;
+                    for (label, bounds) in extrema {
+                        if ui
+                            .link(label)
+                            .on_hover_text("Показать оборот на графике")
+                            .clicked()
+                        {
+                            focused = Some(RunSummaryAction::ShowRange(bounds.clone()));
+                        }
+                    }
+                    focused
+                })
+                .inner
             }
         }
     }
@@ -1226,7 +1240,7 @@ impl eframe::App for VibroApp {
                                     self.chart.show_run_sample((tick - start_tick) as f64 / SYSTIMER_HZ);
                                     estimate.focused_run_range = None;
                                 }
-                                RunSummaryAction::ShowEvaluatedRange(bounds) => {
+                                RunSummaryAction::ShowRange(bounds) => {
                                     estimate.focus_range(&mut self.chart, bounds);
                                 }
                             }
