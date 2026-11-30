@@ -529,34 +529,50 @@ fn longest_unconfirmed_journal_label_in(
     }
 }
 
-/// Границы выделения заданы в тиках относительно `origin` и могут быть дробными.
-pub fn selected_longest_unconfirmed_journal_range_label(
-    origin: u64,
-    window: Range<f64>,
-    confirmed_journal: &[Range<u64>],
-) -> String {
-    let title = format!("{LONGEST_UNCONFIRMED_JOURNAL} в выделении");
-    let duration = window.end - window.start;
-    if !duration.is_finite() || duration <= 0.0 {
-        return format!("{title} · {}", IntervalTicks(0));
+pub struct SelectedJournalGapSummary {
+    origin:  u64,
+    longest: Option<Range<f64>>,
+}
+
+impl SelectedJournalGapSummary {
+    /// Границы выделения заданы в тиках относительно `origin` и могут быть дробными.
+    pub fn new(origin: u64, window: Range<f64>, confirmed_journal: &[Range<u64>]) -> Self {
+        let duration = window.end - window.start;
+        let longest = (duration.is_finite() && duration > 0.0)
+            .then(|| {
+                unconfirmed_journal_ranges(window, confirmed_journal, |tick| relative_tick(origin, tick))
+                    .max_by(|a, b| {
+                        (a.end - a.start)
+                            .total_cmp(&(b.end - b.start))
+                            .then_with(|| b.start.total_cmp(&a.start))
+                    })
+            })
+            .flatten();
+        Self { origin, longest }
     }
-    let gaps = unconfirmed_journal_ranges(window, confirmed_journal, |tick| relative_tick(origin, tick));
-    let longest = gaps.max_by(|a, b| {
-        (a.end - a.start)
-            .total_cmp(&(b.end - b.start))
-            .then_with(|| b.start.total_cmp(&a.start))
-    });
-    let Some(span) = longest else {
-        return format!("{title} · {}", IntervalTicks(0));
-    };
-    let duration = span.end - span.start;
-    format!(
-        "{title} · тики {}–{} · {} тиков ({:.9} с)",
-        format_tick(origin, span.start),
-        format_tick(origin, span.end),
-        format_tick(0, duration),
-        duration / SYSTIMER_HZ,
-    )
+
+    pub fn times(&self) -> Option<Range<f64>> {
+        let span = self.longest.as_ref()?;
+        Some(span.start / SYSTIMER_HZ..span.end / SYSTIMER_HZ)
+    }
+}
+
+impl std::fmt::Display for SelectedJournalGapSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{LONGEST_UNCONFIRMED_JOURNAL} в выделении")?;
+        let Some(span) = &self.longest else {
+            return write!(f, " · {}", IntervalTicks(0));
+        };
+        let duration = span.end - span.start;
+        write!(
+            f,
+            " · тики {}–{} · {} тиков ({:.9} с)",
+            format_tick(self.origin, span.start),
+            format_tick(self.origin, span.end),
+            format_tick(0, duration),
+            duration / SYSTIMER_HZ,
+        )
+    }
 }
 
 pub const VERIFIED_DURATION: &str = "Длительность подтверждённых участков";

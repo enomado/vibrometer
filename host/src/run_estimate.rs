@@ -1,6 +1,7 @@
 //! Оценка 1× по полным оборотам выбранного окна. Настройки графика не
 //! участвуют в расчёте, фаза — запаздывание пика после метки.
 
+use std::cmp::Ordering;
 use std::f64::consts::{
     PI,
     TAU,
@@ -459,6 +460,22 @@ impl std::fmt::Display for RunRpmStep {
     }
 }
 
+/// Разность числа сэмплов IQ от первого полного оборота пары ко второму.
+pub struct RunSampleCountStep {
+    pub bounds: Selection,
+    change:     i128,
+}
+
+impl std::fmt::Display for RunSampleCountStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Наибольшее изменение числа сэмплов IQ между соседними оборотами · {:+} · {:.6}–{:.6} с",
+            self.change, self.bounds.t_from, self.bounds.t_to,
+        )
+    }
+}
+
 /// Изменение амплитуды 1× от первого оборота пары ко второму в LSB при PGA 1.
 pub struct RunAmplitudeStep {
     pub bounds: Selection,
@@ -598,6 +615,17 @@ impl RunRevolution {
     }
 
     /// Список оценки содержит смежные полные обороты в порядке времени.
+    pub fn largest_sample_count_step(revolutions: &[Self]) -> Option<RunSampleCountStep> {
+        let count = |rev: &Self| rev.iq_sample_count.as_usize() as i128;
+        let (bounds, change) = Self::largest_adjacent_step(
+            revolutions,
+            |first, second| count(second) - count(first),
+            |a, b| a.abs().cmp(&b.abs()),
+        )?;
+        Some(RunSampleCountStep { bounds, change })
+    }
+
+    /// Список оценки содержит смежные полные обороты в порядке времени.
     pub fn longest_saturated_sequence(revolutions: &[Self]) -> Option<RunSaturatedRevolutionSequence> {
         // max_by_key берёт последний из равных. Обратный обход сохраняет раннюю группу.
         let sequence = revolutions
@@ -715,6 +743,18 @@ impl RunRevolution {
     }
 
     fn largest_step_by(revolutions: &[Self], value: impl Fn(&Self) -> f64) -> Option<(Selection, f64)> {
+        Self::largest_adjacent_step(
+            revolutions,
+            |first, second| value(second) - value(first),
+            |a, b| a.abs().total_cmp(&b.abs()),
+        )
+    }
+
+    fn largest_adjacent_step<T>(
+        revolutions: &[Self],
+        change: impl Fn(&Self, &Self) -> T,
+        compare_magnitude: impl Fn(&T, &T) -> Ordering,
+    ) -> Option<(Selection, T)> {
         // max_by выбирает последний из равных. Обратный обход сохраняет раннюю пару.
         revolutions
             .array_windows::<2>()
@@ -725,10 +765,10 @@ impl RunRevolution {
                         t_from: first.bounds.t_from,
                         t_to:   second.bounds.t_to,
                     },
-                    value(second) - value(first),
+                    change(first, second),
                 )
             })
-            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .max_by(|(_, a), (_, b)| compare_magnitude(a, b))
     }
 
     /// Обороты с неопределённой фазой исключают обе соседние пары.

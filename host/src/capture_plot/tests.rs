@@ -1248,6 +1248,58 @@ fn capture_selected_longest_unconfirmed_journal_range_panel() {
 }
 
 #[test]
+fn capture_selected_longest_unconfirmed_journal_link() {
+    let (mut rec, windows) = capture_rig::selected_longest_unconfirmed_journal_fixture();
+    let selection = window_between(BASE + REV, BASE + 4 * REV);
+    rec.selection = Some(selection.clone());
+    let duration = seconds(rec.samples.last().unwrap().tick, BASE);
+    let rec = parquet_round_trip(&rec);
+    let prefix = "Самый длинный интервал без подтверждённого покрытия журнала в выделении";
+    let fractional_start = (40_000.5_f64) / SYSTIMER_HZ;
+    let cases = [
+        (1, None, Some(80_000..100_000)),
+        (0, Some(fractional_start), Some(40_000..64_000)),
+        (3, None, None),
+    ];
+    for (index, fractional, bounds) in cases {
+        let (from, to, _) = &windows[index];
+        let mut window = window_between(*from, *to);
+        if let Some(start) = fractional {
+            window.t_from = start;
+        }
+        let (app, output) = render_with_chart(rec.clone(), false, &[prefix], |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window:  window.clone(),
+                    channel: Channel::Ch1,
+                },
+                duration,
+            );
+        });
+        if let Some(bounds) = bounds {
+            let from = fractional.unwrap_or(seconds(BASE + bounds.start, BASE));
+            let to = seconds(BASE + bounds.end, BASE);
+            let marker = app.chart.capture_focus.as_ref().unwrap();
+            assert!((marker.from - from).abs() < 1e-12);
+            assert!((marker.to - to).abs() < 1e-12);
+            assert!((app.chart.locked_cursor_t.unwrap() - from.midpoint(to)).abs() < 1e-12);
+            assert_shown(&output, &marker.label);
+            assert_shown(&output, "Захват");
+            assert!(graph_lines(&output, WARNING_COLOR).any(|(_, [left, right])| right.x - left.x > 3.1));
+        } else {
+            assert!(app.chart.capture_focus.is_none());
+            assert!(app.chart.locked_cursor_t.is_none());
+            assert_shown(&output, &format!("{prefix} · {}", windows[index].2));
+        }
+        assert_eq!(app.chart.selection.as_ref(), Some(&selection));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, Channel::Ch1);
+    }
+}
+
+#[test]
 fn capture_selected_epoch_journal_coverage_panel() {
     let (rec, _, _) = capture_rig::selected_epoch_journal_coverage_fixture();
     let rec = parquet_round_trip(&rec);
@@ -1600,6 +1652,48 @@ fn run_revolution_sample_count_extrema_links() {
         assert_eq!(estimate.window, window);
         assert_eq!(estimate.channel, channel);
     }
+}
+
+#[test]
+fn run_revolution_sample_count_step_opens_earlier_pair() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_revolution_sample_count_range());
+    let window = rec.selection.clone().unwrap();
+    let origin = rec.samples[0].tick;
+    let duration = seconds(rec.samples.last().unwrap().tick, origin);
+    let channel = Channel::Ch1;
+    let link = "Наибольшее изменение числа сэмплов IQ между соседними оборотами · -2 · 0.060000–0.100000 с";
+    let (app, output) = render_with_chart(
+        rec,
+        false,
+        &["Обороты в оценке 1× · CH1 · 8", link],
+        |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window: window.clone(),
+                    channel,
+                },
+                duration,
+            );
+        },
+    );
+    let bounds = Selection {
+        t_from: 0.060,
+        t_to:   0.100,
+    };
+    let estimate = app.run_estimate.as_ref().unwrap();
+    assert_eq!(estimate.focused_run_range.as_ref(), Some(&bounds));
+    assert_eq!(
+        app.chart.locked_cursor_t,
+        Some(bounds.t_from.midpoint(bounds.t_to))
+    );
+    assert_eq!(
+        graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).count(),
+        2
+    );
+    assert_eq!(app.chart.selection.as_ref(), Some(&window));
+    assert_eq!(app.chart.visible_selection(), Some(&window));
+    assert_eq!(estimate.window, window);
+    assert_eq!(estimate.channel, channel);
 }
 
 #[test]

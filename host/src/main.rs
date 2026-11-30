@@ -367,6 +367,14 @@ impl ViewedRunEstimate {
                     }
                 });
             }
+            if let Some(step) = RunRevolution::largest_sample_count_step(revolutions)
+                && ui
+                    .link(step.to_string())
+                    .on_hover_text("Показать пару оборотов на графике")
+                    .clicked()
+            {
+                focused = Some(step.bounds);
+            }
             if let Some(sequence) = RunRevolution::longest_saturated_sequence(revolutions)
                 && ui
                     .link(sequence.to_string())

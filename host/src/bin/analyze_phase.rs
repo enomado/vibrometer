@@ -86,7 +86,8 @@ struct Cli {
 
     /// Показать 1× каждого полного оборота, расстояние до среднего IQ,
     /// долю амплитуды после усреднения, сравнение IQ, скорости и CV по половинам окна,
-    /// число оборотов вне допуска скорости и самую длинную последовательность оборотов с насыщением.
+    /// скачок числа сэмплов IQ, число оборотов вне допуска скорости
+    /// и самую длинную последовательность оборотов с насыщением.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
 
@@ -397,6 +398,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 for segment in analysis.rejected_segments {
                     writeln!(out, "{num:>3}  {comment:<16}  {segment}")?;
                 }
+                if let Some(step) = RunRevolution::largest_sample_count_step(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {step}")?;
+                }
                 if let Some(sequence) = RunRevolution::longest_saturated_sequence(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {sequence}")?;
                 }
@@ -610,6 +614,44 @@ mod tests {
             .filter_map(|line| line.strip_prefix("  1  Сэмплов в оценке 1× на полный оборот"))
             .collect();
         assert_eq!(rows, [format!(" · минимум {min} · максимум {max}")], "{output}");
+    }
+
+    #[test]
+    fn run_revolution_sample_count_step_in_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_revolution_sample_count_range();
+        let path = dir.path().join(&rec.filename);
+        let mut window = rec.selection.clone().unwrap();
+        let cases: [(_, &[_], _); 2] = [
+            (
+                window.t_from,
+                &[40, 41, 39, 38, 40, 40, 40, 40],
+                "-2 · 0.060000–0.100000 с",
+            ),
+            (0.070, &[39, 38, 40, 40, 40, 40], "+2 · 0.100000–0.140000 с"),
+        ];
+        let prefix = "  1  Наибольшее изменение числа сэмплов IQ между соседними оборотами · ";
+        for (from, counts, expected) in cases {
+            window.t_from = from;
+            rec.selection = Some(window.clone());
+            write_parquet(&path, &rec);
+            let loaded = load_recording(&path).unwrap();
+            assert_eq!(steady_rig::complete_revolution_sample_counts(&loaded), counts);
+
+            let args = ["analyze-phase", "1", "--dir", dir.path().to_str().unwrap()];
+            for list in [false, true] {
+                let flag = list.then_some("--list-revolutions");
+                let cli = Cli::try_parse_from(args.into_iter().chain(flag)).unwrap();
+                let mut output = Vec::new();
+                assert_eq!(run(cli, &mut output).unwrap(), ExitCode::SUCCESS);
+                let output = String::from_utf8(output).unwrap();
+                let steps: Vec<_> = output
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(prefix))
+                    .collect();
+                assert_eq!(steps, list.then_some(expected).as_slice(), "{output}");
+            }
+        }
     }
 
     #[test]

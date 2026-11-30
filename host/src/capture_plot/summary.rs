@@ -12,6 +12,7 @@ use vibro_receiver::capture_summary::{
     LOSS_BOUNDARY_NOTE,
     LossCount,
     SAMPLE_GAPS_TITLE,
+    SelectedJournalGapSummary,
     SelectedJournalSamples,
     UNKNOWN_EPOCH_KEYPHASOR_COUNTS,
     UNKNOWN_FRAME_GAPS,
@@ -23,7 +24,6 @@ use vibro_receiver::capture_summary::{
     longest_unconfirmed_journal_range_label,
     loss_details,
     selected_journal_coverage_label,
-    selected_longest_unconfirmed_journal_range_label,
     unconfirmed_journal_duration_label,
 };
 use vibro_receiver::order_tracking::Channel;
@@ -237,18 +237,28 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     let selected_samples = current.map(|window| {
         SelectedJournalSamples::from_selection(&view.samples, view.start_tick(), window, confirmed)
     });
-    if let Some(ticks) = &selected_ticks {
+    let selected_gap = selected_ticks.as_ref().and_then(|ticks| {
         ui.label(selected_journal_coverage_label(
             view.start_tick(),
             ticks.clone(),
             confirmed,
         ));
-        ui.label(selected_longest_unconfirmed_journal_range_label(
-            view.start_tick(),
-            ticks.clone(),
-            confirmed,
-        ));
-    }
+        let gap = SelectedJournalGapSummary::new(view.start_tick(), ticks.clone(), confirmed);
+        let label = gap.to_string();
+        let Some(times) = gap.times() else {
+            ui.label(label);
+            return None;
+        };
+        ui.link(&label)
+            .on_hover_text("Показать пробел журнала на графике")
+            .clicked()
+            .then_some(Action::ShowCaptureInterval(CaptureMark {
+                from:       times.start,
+                to:         times.end,
+                label,
+                is_warning: true,
+            }))
+    });
     if let Some(samples) = &selected_samples {
         ui.label(samples.label());
     }
@@ -263,12 +273,12 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         ui.label(longest_unconfirmed_journal_range_label(&view.samples, &[]));
         ui.label(UNKNOWN_VERIFIED_COUNTS);
         ui.label(UNKNOWN_EPOCH_KEYPHASOR_COUNTS);
-        return None;
+        return selected_gap;
     };
 
     let coverage = summary.coverage_title();
     let recording_ticks = view.start_tick()..=view.end_tick();
-    egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
+    let recording_action = egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -516,5 +526,6 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                 .or_else(|| selection.map(Action::SelectWindow))
         })
         .body_returned
-        .flatten()
+        .flatten();
+    selected_gap.or(recording_action)
 }
