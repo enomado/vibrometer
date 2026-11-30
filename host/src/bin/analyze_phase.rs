@@ -180,7 +180,7 @@ impl fmt::Display for AnalysisRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} · {} · полные обороты {:.3}–{:.3} с · {} · {} · {} · {}",
+            "{} · {} · полные обороты {:.3}–{:.3} с · {} · {} · {} · {} · {}",
             self.run,
             RunIqIntervals::from_measurement(&self.run),
             self.bounds.t_from,
@@ -188,7 +188,8 @@ impl fmt::Display for AnalysisRow {
             self.run.capture_report(),
             self.run.evaluated_window_report(),
             self.run.partial_edges,
-            self.run.adc_headroom
+            self.run.adc_headroom,
+            self.run.saturated_revolutions_report()
         )?;
         if self.kind != WindowKind::Measured {
             write!(f, " · разброс IQ {:.2} LSB", self.run.iq_std)?;
@@ -1059,29 +1060,14 @@ mod tests {
     }
 
     #[test]
-    fn revolution_saturation_reports_only_the_selected_channels_samples_in_each_revolution() {
+    fn run_saturated_revolution_count_cli() {
         let dir = tempfile::tempdir().unwrap();
-        let mut rec = steady_rig::recording_with_two_channel_plateaus();
-        let start = rec.kp_ticks[0];
-        let period = rec.kp_ticks[1] - start;
-        let step = rec.samples[1].tick - rec.samples[0].tick;
-        let sample_idx = |revolution, step_in_revolution| {
-            ((period * revolution + step * step_in_revolution) / step) as usize
-        };
-        rec.samples[sample_idx(3, 1)].ch1 = AdcCount(8_388_607);
-        rec.samples[sample_idx(3, 2)].ch1 = AdcCount(-8_388_608);
-        rec.samples[sample_idx(4, 0)].ch1 = AdcCount(8_388_607);
-        rec.samples[sample_idx(5, 1)].ch0 = AdcCount(-8_388_608);
-        // Этот отсчёт в выделении между его началом и первым полным оборотом.
-        rec.samples[sample_idx(1, 20)].ch1 = AdcCount(8_388_607);
-        rec.selection = Some(Selection {
-            t_from: 0.025,
-            t_to:   0.215,
-        });
+        let rec = steady_rig::recording_with_run_saturated_revolutions();
+        let period = rec.kp_ticks[1] - rec.kp_ticks[0];
         write_parquet(&dir.path().join("001.parquet"), &rec);
 
         for (channel, total, saturated_revolutions) in
-            [("ch0", 1, &[(5, 1)][..]), ("ch1", 4, &[(3, 2), (4, 1)][..])]
+            [("ch0", 1, &[(5, 1)][..]), ("ch1", 5, &[(3, 2), (4, 1)][..])]
         {
             let cli = Cli::try_parse_from([
                 "analyze-phase",
@@ -1098,6 +1084,13 @@ mod tests {
             let out = String::from_utf8(out).unwrap();
             assert!(
                 out.contains(&format!("Насыщение ADS1256 · число предельных отсчётов {total}")),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!(
+                    "Полные обороты с насыщением ADS1256 · {} из 8",
+                    saturated_revolutions.len()
+                )),
                 "{out}"
             );
             let rows = out

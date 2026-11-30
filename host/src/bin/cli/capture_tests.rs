@@ -42,6 +42,7 @@ use capture_rig::{
     assert_epoch_interval_rows,
     assert_epoch_saturation_rows,
     assert_epoch_verified_duration_rows,
+    assert_epoch_verified_sample_count_rows,
     legacy_recording,
     recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
@@ -54,6 +55,7 @@ use capture_rig::{
     recording_with_epoch_losses,
     recording_with_epoch_saturation_counts,
     recording_with_epoch_verified_duration,
+    recording_with_epoch_verified_sample_counts,
     recording_with_gain_change,
     verified_range_start_reason_cases,
     window_between,
@@ -238,7 +240,7 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
         format!("[{BASE}, {})", BASE + REV),
         format!("[{}, {})", BASE + REV + 8001, END + 1),
         format!(
-            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · интервал до первого сэмпла неизвестен · принято сэмплов 480 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.237000 с · 98.96 % времени эпохи · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 8000 тиков (0.000500000 с) · потери по журналу · Очередь сэмплов · 5, Очередь меток оборота · 4, Ошибки RDATA · 5, Отсчёты без тика · 6, Таймауты DRDY · 7",
+            "Эпоха 1 · PGA ×2 · 2000 Гц · тики сэмплов {BASE}–{} · интервал до первого сэмпла неизвестен · принято сэмплов 480 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.237000 с · 98.96 % времени эпохи · Сэмплы в подтверждённых участках · 476 · вне участков · 4 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 8000 тиков (0.000500000 с) · потери по журналу · Очередь сэмплов · 5, Очередь меток оборота · 4, Ошибки RDATA · 5, Отсчёты без тика · 6, Таймауты DRDY · 7",
             BOUNDARY - 8000
         ),
         "Пар соседних меток оборота в эпохе нет".to_string(),
@@ -252,12 +254,12 @@ fn capture_summary_reports_epochs_coverage_and_boundary_losses_without_analysis(
             BOUNDARY - 8_000
         ),
         format!(
-            "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · интервалы между сэмплами не измерены",
+            "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · Сэмплы в подтверждённых участках · 0 · вне участков · 0 · интервалы между сэмплами не измерены",
             BOUNDARY - 4000
         ),
         "Пар соседних меток оборота в эпохе нет".to_string(),
         format!(
-            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · до первого сэмпла 0 тиков (0.000000000 с) · принято сэмплов 241 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.239000 с · 99.58 % времени эпохи · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)"
+            "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {BOUNDARY} · тики сэмплов {BOUNDARY}–{END} · до первого сэмпла 0 тиков (0.000000000 с) · принято сэмплов 241 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.239000 с · 99.58 % времени эпохи · Сэмплы в подтверждённых участках · 240 · вне участков · 1 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)"
         ),
         "Пар соседних меток оборота в эпохе нет".to_string(),
         format!(
@@ -321,6 +323,15 @@ fn capture_epoch_verified_duration_cli() {
     write_parquet(&dir.path().join("001.parquet"), &rec);
     let output = read_capture_summary(dir.path());
     assert_epoch_verified_duration_rows(output.lines().map(str::trim));
+}
+
+#[test]
+fn capture_epoch_verified_sample_counts_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = recording_with_epoch_verified_sample_counts();
+    write_parquet(&dir.path().join("001.parquet"), &rec);
+    let output = read_capture_summary(dir.path());
+    assert_epoch_verified_sample_count_rows(output.lines().map(str::trim));
 }
 
 #[test]
@@ -580,7 +591,7 @@ fn capture_sample_gaps_reports_unlogged_gap_within_its_epoch() {
 }
 
 #[test]
-fn verified_ranges_reports_missing_journal_on_legacy_parquet() {
+fn capture_epoch_verified_sample_counts_legacy_cli() {
     let dir = tempfile::tempdir().unwrap();
     let mut rec = legacy_recording(&recording_with_gain_change());
     rec.kp_ticks.clear();

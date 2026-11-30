@@ -232,6 +232,8 @@ pub struct RunMeasurement {
     pub partial_edges:     PartialWindowEdges,
     /// Число предельных кодов выбранного канала во всём окне захвата, включая его края.
     pub saturated_samples: SampleCount,
+    /// Число полных оборотов оценки с предельным кодом выбранного канала.
+    pub(crate) saturated_revolutions: usize,
     /// Ближайший к предельному коду отсчёт в том же окне.
     pub adc_headroom:      AdcHeadroom,
     pub revolutions:       usize,
@@ -481,6 +483,13 @@ impl RunMeasurement {
                 self.saturated_samples
             )
         })
+    }
+
+    pub fn saturated_revolutions_report(&self) -> String {
+        format!(
+            "Полные обороты с насыщением ADS1256 · {} из {}",
+            self.saturated_revolutions, self.revolutions
+        )
     }
 
     /// Если область разброса достигает нуля, направление среднего вектора ненадёжно.
@@ -1310,7 +1319,9 @@ impl<'a> RunWindow<'a> {
         let mut unit_sum = VibroVector::ZERO.to_complex();
         let mut iq_m2 = 0.0;
         let mut phase_count = 0;
+        let mut saturated_revolutions = 0;
         for point in self.points {
+            saturated_revolutions += usize::from(point.saturated_samples(channel) != SampleCount::ZERO);
             let v = point.vv_1x(channel);
             amps.push(v.amplitude);
             iq_m2 += (v.to_complex() - mean).norm_sqr();
@@ -1341,6 +1352,7 @@ impl<'a> RunWindow<'a> {
             iq_sample_count,
             partial_edges: PartialWindowEdges::between(capture_window, &self.bounds()),
             saturated_samples,
+            saturated_revolutions,
             adc_headroom,
             revolutions: n,
             rpm: speed.rpm,

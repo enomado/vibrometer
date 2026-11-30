@@ -428,6 +428,7 @@ mod tests {
             iq_sample_count: vibro_types::SampleCount(400),
             partial_edges: PartialWindowEdges::default(),
             saturated_samples: vibro_types::SampleCount::ZERO,
+            saturated_revolutions: 0,
             adc_headroom: AdcHeadroom::new(BASE, vibro_types::AdcCount::ZERO),
             iq_std,
             revolutions: 20,

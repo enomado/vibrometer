@@ -285,6 +285,7 @@ impl ViewedRunEstimate {
             Ok((run, revolutions)) => {
                 ui.label(run.to_string())
                     .on_hover_text("LSB при PGA 1. ± показывает разброс по оборотам.");
+                ui.label(run.saturated_revolutions_report());
                 if let Some(warning) = run.saturation_warning() {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Оценка 1× · {warning}"));
                 }

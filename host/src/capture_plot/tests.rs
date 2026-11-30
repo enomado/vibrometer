@@ -53,6 +53,7 @@ use capture_rig::{
     assert_epoch_interval_rows,
     assert_epoch_saturation_rows,
     assert_epoch_verified_duration_rows,
+    assert_epoch_verified_sample_count_rows,
     legacy_recording,
     recording_with_capture_pause_and_gap,
     recording_with_capture_pauses,
@@ -65,6 +66,7 @@ use capture_rig::{
     recording_with_epoch_losses,
     recording_with_epoch_saturation_counts,
     recording_with_epoch_verified_duration,
+    recording_with_epoch_verified_sample_counts,
     recording_with_gain_change,
     verified_capture_fraction_cases,
     verified_range_start_reason_cases,
@@ -429,7 +431,7 @@ fn capture_plot_keeps_wave_when_journal_has_no_confirmed_ticks() {
 }
 
 #[test]
-fn capture_plot_draws_legacy_parquet_at_recorded_pga() {
+fn capture_epoch_verified_sample_counts_legacy_panel() {
     let rec = parquet_round_trip(&legacy_recording(&recording_with_gain_change()));
     assert!(rec.capture.is_none());
     let (app, output) = render(rec, false, &[]);
@@ -621,16 +623,16 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
         epochs,
         [
             format!(
-                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · до первого сэмпла 5 тиков (0.000000313 с) · принято сэмплов 478 · предельные коды ADS1256 · ch0 3 · ch1 0 · принято меток оборота 12 · Длительность подтверждённых участков · 0.237500 с · 99.16 % времени эпохи · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
+                "Эпоха 1 · PGA ×2 · 2000 Гц · допуск DRDY на тике {} · тики сэмплов {BASE}–{} · до первого сэмпла 5 тиков (0.000000313 с) · принято сэмплов 478 · предельные коды ADS1256 · ch0 3 · ch1 0 · принято меток оборота 12 · Длительность подтверждённых участков · 0.237500 с · 99.16 % времени эпохи · Сэмплы в подтверждённых участках · 477 · вне участков · 1 · интервалы между сэмплами · p99 8000 тиков (0.000500000 с) · максимум 24000 тиков (0.001500000 с)",
                 BASE - 5,
                 BOUNDARY - 8000
             ),
             format!(
-                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · интервалы между сэмплами не измерены",
+                "Эпоха 2 · PGA ×4 · 500 Гц · допуск DRDY на тике {} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · Сэмплы в подтверждённых участках · 0 · вне участков · 0 · интервалы между сэмплами не измерены",
                 BOUNDARY - 6000
             ),
             format!(
-                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · до первого сэмпла 1000 тиков (0.000062500 с) · принято сэмплов 241 · предельные коды ADS1256 · ch0 1 · ch1 0 · принято меток оборота 13 · Длительность подтверждённых участков · 0.239000 с · 99.58 % времени эпохи · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
+                "Эпоха 3 · PGA ×8 · 1000 Гц · допуск DRDY на тике {} · тики сэмплов {BOUNDARY}–{END} · до первого сэмпла 1000 тиков (0.000062500 с) · принято сэмплов 241 · предельные коды ADS1256 · ch0 1 · ch1 0 · принято меток оборота 13 · Длительность подтверждённых участков · 0.239000 с · 99.58 % времени эпохи · Сэмплы в подтверждённых участках · 240 · вне участков · 1 · интервалы между сэмплами · p99 16000 тиков (0.001000000 с) · максимум 16000 тиков (0.001000000 с)",
                 BOUNDARY - 1000
             ),
         ]
@@ -675,7 +677,7 @@ fn capture_plot_shows_all_epochs_and_confirmed_journal_with_selection() {
     assert_shown(
         &output,
         &format!(
-            "Целостность подтверждена · тики окна {}–{}",
+            "Целостность подтверждена · тики окна {}–{} · принято сэмплов 438 · из них в оценке 1× 320 · PGA 2 · номинальная частота АЦП 2000 Гц (настройки периода захвата) · фактическая частота сэмплов 2000.000 Гц",
             middle.start(),
             middle.end()
         ),
@@ -856,7 +858,7 @@ fn capture_plot_shows_recovery_timeline_in_tick_order() {
     assert_shown(
         &output,
         &format!(
-            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · интервалы между сэмплами не измерены"
+            "Эпоха 2 · PGA ×2 · 2000 Гц · допуск DRDY на тике {after_reset} · интервал до первого сэмпла неизвестен · принято сэмплов 0 · предельные коды ADS1256 · ch0 0 · ch1 0 · принято меток оборота 0 · Длительность подтверждённых участков · 0.000000 с · доля времени эпохи неопределённа · Сэмплы в подтверждённых участках · 0 · вне участков · 0 · интервалы между сэмплами не измерены"
         ),
     );
     let view = app.view_data().unwrap();
@@ -1073,6 +1075,13 @@ fn capture_epoch_verified_duration_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_verified_duration());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
     assert_epoch_verified_duration_rows(text_shapes(&output).map(|shape| shape.galley.text()));
+}
+
+#[test]
+fn capture_epoch_verified_sample_counts_panel() {
+    let rec = parquet_round_trip(&recording_with_epoch_verified_sample_counts());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
+    assert_epoch_verified_sample_count_rows(text_shapes(&output).map(|shape| shape.galley.text()));
 }
 
 #[test]
@@ -1360,6 +1369,32 @@ fn run_partial_window_edges_on_chart() {
 }
 
 #[test]
+fn run_saturated_revolution_count_panel() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_run_saturated_revolutions());
+    let window = rec.selection.clone().unwrap();
+    let duration = seconds(rec.samples.last().unwrap().tick, rec.samples[0].tick);
+    for (channel, revolutions, samples) in [(Channel::Ch0, 1, 1), (Channel::Ch1, 2, 5)] {
+        let (_, output) = render_with_chart(rec.clone(), false, &[], |chart| {
+            chart.open_run(
+                crate::strip::RunPreview {
+                    window: window.clone(),
+                    channel,
+                },
+                duration,
+            );
+        });
+        assert_shown(
+            &output,
+            &format!("Полные обороты с насыщением ADS1256 · {revolutions} из 8"),
+        );
+        assert_shown(
+            &output,
+            &format!("Оценка 1× · Насыщение ADS1256 · число предельных отсчётов {samples}"),
+        );
+    }
+}
+
+#[test]
 fn run_adc_headroom_panel() {
     let rec = parquet_round_trip(&steady_rig::recording_with_adc_headroom());
     let window = rec.selection.clone().unwrap();
@@ -1378,6 +1413,7 @@ fn run_adc_headroom_panel() {
     );
     let output = render_app(&mut app, &["тик 4298479296"]);
     assert_shown(&output, "Запас ADS1256 · 0 LSB АЦП · код -8388608");
+    assert_shown(&output, "Полные обороты с насыщением ADS1256 · 0 из 9");
     assert_eq!(app.chart.locked_cursor_t, Some(window.t_to));
     assert_eq!(app.chart.selection.as_ref(), Some(&window));
     assert_eq!(app.chart.visible_selection(), Some(&window));

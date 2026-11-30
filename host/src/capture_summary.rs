@@ -361,11 +361,12 @@ impl VerifiedRanges {
     }
 
     pub fn sample_counts_label(&self) -> String {
-        format!(
-            "Сэмплы в подтверждённых участках · {} · вне участков · {}",
-            self.inside, self.outside
-        )
+        verified_sample_counts_label(self.inside, self.outside)
     }
+}
+
+fn verified_sample_counts_label(inside: usize, outside: usize) -> String {
+    format!("Сэмплы в подтверждённых участках · {inside} · вне участков · {outside}")
 }
 
 fn verified_duration_label(duration_ticks: u64, total_ticks: u64, scope: &str) -> String {
@@ -674,19 +675,24 @@ pub struct Period<'a> {
 }
 
 impl Period<'_> {
-    pub fn longest_verified_range<'a>(&self, verified: &'a VerifiedRanges) -> Option<&'a VerifiedRangeRow> {
+    fn verified_rows<'a>(&self, verified: &'a VerifiedRanges) -> &'a [VerifiedRangeRow] {
         // Участки уже разделены по тем же нормализованным границам, что и эпохи.
-        let span = self.sample_span.as_ref()?;
-        let first = verified
-            .rows
-            .partition_point(|row| *row.range.ticks.start() < span.start);
-        verified.rows[first..]
-            .iter()
-            .take_while(|row| *row.range.ticks.start() < span.end)
-            .max_by_key(|row| {
-                let (from, to) = (row.range.ticks.start(), row.range.ticks.end());
-                (to - from, Reverse(*from))
-            })
+        let Some(span) = &self.sample_span else {
+            return &[];
+        };
+        let before = |tick| {
+            verified
+                .rows
+                .partition_point(|row| *row.range.ticks.start() < tick)
+        };
+        &verified.rows[before(span.start)..before(span.end)]
+    }
+
+    pub fn longest_verified_range<'a>(&self, verified: &'a VerifiedRanges) -> Option<&'a VerifiedRangeRow> {
+        self.verified_rows(verified).iter().max_by_key(|row| {
+            let (from, to) = (row.range.ticks.start(), row.range.ticks.end());
+            (to - from, Reverse(*from))
+        })
     }
 
     fn first_sample_delay(&self) -> Option<u64> {
@@ -734,9 +740,20 @@ impl Period<'_> {
             || format!("{VERIFIED_DURATION} неизвестна"),
             |verified| verified.epoch_duration_label(intervals),
         );
+        let counts = verified.map_or_else(
+            || UNKNOWN_VERIFIED_COUNTS.to_owned(),
+            |verified| {
+                let inside = self
+                    .verified_rows(verified)
+                    .iter()
+                    .map(|row| row.range.sample_count)
+                    .sum();
+                verified_sample_counts_label(inside, self.sample_count - inside)
+            },
+        );
         match intervals {
-            Some(stats) => format!("{label} · {duration} · {stats}"),
-            None => format!("{label} · {duration} · интервалы между сэмплами не измерены"),
+            Some(stats) => format!("{label} · {duration} · {counts} · {stats}"),
+            None => format!("{label} · {duration} · {counts} · интервалы между сэмплами не измерены"),
         }
     }
 }
@@ -772,20 +789,17 @@ impl fmt::Display for Period<'_> {
     }
 }
 
-fn count_samples_in_ordered_range(samples: &[Sample], ticks: &RangeInclusive<u64>) -> usize {
-    let from = samples.partition_point(|sample| sample.tick < *ticks.start());
-    samples[from..].partition_point(|sample| sample.tick <= *ticks.end())
-}
-
 #[derive(Clone, Copy, Default)]
 struct Saturation {
     count:      usize,
     first_tick: Option<u64>,
 }
 
-fn sample_saturation<'a>(samples: impl Iterator<Item = &'a Sample>) -> [Saturation; 2] {
+fn period_sample_stats<'a>(samples: impl Iterator<Item = &'a Sample>) -> (usize, [Saturation; 2]) {
+    let mut count = 0;
     let mut channels = [Saturation::default(); 2];
     for sample in samples {
+        count += 1;
         for (channel, value) in channels.iter_mut().zip([sample.ch0, sample.ch1]) {
             if is_ads1256_saturated(value) {
                 channel.count += 1;
@@ -797,7 +811,7 @@ fn sample_saturation<'a>(samples: impl Iterator<Item = &'a Sample>) -> [Saturati
             }
         }
     }
-    channels
+    (count, channels)
 }
 
 fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<'a>> {
@@ -831,14 +845,14 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
         }
     }
     let sorted = samples.is_sorted_by_key(|sample| sample.tick);
-    // Используем те же диапазоны, что для меток и интервалов.
+    // Используем те же диапазоны, что для меток, интервалов и подтверждённых участков.
     // Пересечение границ в метаданных не ведёт к двойному подсчёту.
     let spans: HashMap<_, _> = period_spans(&capture.periods)
         .map(|(period, ticks)| {
             let stats = if sorted {
-                sample_saturation(samples_in_ticks(samples, &ticks).iter())
+                period_sample_stats(samples_in_ticks(samples, &ticks).iter())
             } else {
-                sample_saturation(samples.iter().filter(|sample| ticks.contains(&sample.tick)))
+                period_sample_stats(samples.iter().filter(|sample| ticks.contains(&sample.tick)))
             };
             (std::ptr::from_ref(&period.ticks), (ticks, stats))
         })
@@ -849,14 +863,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
         .map(|period| {
             let start = period.epoch.and_then(|epoch| armed.remove(&epoch.0));
             let span = spans.get(&std::ptr::from_ref(&period.ticks));
-            let sample_count = if sorted {
-                count_samples_in_ordered_range(samples, &period.ticks)
-            } else {
-                samples
-                    .iter()
-                    .filter(|sample| period.ticks.contains(&sample.tick))
-                    .count()
-            };
+            let (sample_count, saturation) = span.map(|(_, stats)| *stats).unwrap_or_default();
             Period {
                 epoch: period.epoch,
                 sample_rate: period.sample_rate,
@@ -865,7 +872,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                 sample_ticks: Some(&period.ticks),
                 sample_span: span.map(|(ticks, _)| ticks.clone()),
                 sample_count,
-                saturation: span.map(|(_, stats)| *stats).unwrap_or_default(),
+                saturation,
             }
         })
         .collect();
