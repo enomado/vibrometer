@@ -40,6 +40,24 @@ pub(crate) struct CaptureMark {
 }
 
 impl CaptureMark {
+    pub(crate) fn assigned_run_interval(
+        ticks: RangeInclusive<u64>,
+        recording: &RangeInclusive<u64>,
+    ) -> Option<Self> {
+        let (from, to) = ticks.into_inner();
+        // Обе отметки должны соответствовать тикам в открытой записи.
+        if !recording.contains(&from) || !recording.contains(&to) {
+            return None;
+        }
+        let start = *recording.start();
+        Some(Self {
+            from:       seconds(from, start),
+            to:         seconds(to, start),
+            label:      format!("Максимальный интервал пуска · тики соседних сэмплов {from}–{to}"),
+            is_warning: false,
+        })
+    }
+
     fn disconnect(recording: &RangeInclusive<u64>) -> Self {
         let last_sample_tick = *recording.end();
         let t = seconds(last_sample_tick, *recording.start());

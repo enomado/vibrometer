@@ -47,6 +47,7 @@ use super::sessions::{
     Picker,
 };
 use super::{
+    COPY_RESULT_LABEL,
     PanelRun,
     RunAction,
     RunChannels,
@@ -464,21 +465,25 @@ impl Panel {
         show_status(ui, &self.status);
         if let Some(report) = &mut self.report {
             let acquisition = report.setup.acquisition;
+            let mut primary_copy_visible = false;
             if report.show(
                 ui,
                 &self.history,
                 &mut self.preview,
                 &mut self.installed,
                 |ui, report| {
-                    if let Some(status) = self.sessions.result_buttons(ui, dir, Mode::TwoPlanes, || {
+                    let actions = self.sessions.result_buttons(ui, dir, Mode::TwoPlanes, || {
                         report.operator_text(&self.history, &self.sessions)
-                    }) {
+                    });
+                    primary_copy_visible = ui.clip_rect().contains_rect(actions.response.rect);
+                    if let Some(status) = actions.inner {
                         self.status = Some(status);
                     }
                 },
             ) {
                 self.status = Some(Ok(TRANSFER_PREVIEW_STATUS.into()));
             }
+            let mut copy_selected = false;
             self.history.show(
                 ui,
                 |ui, runs, control| {
@@ -516,8 +521,17 @@ impl Panel {
                         );
                     }
                 },
-                |ui, control| control.show_trim(ui),
+                |ui, control| {
+                    // Когда общий результат ушёл вверх, отчёт доступен рядом с докоррекцией.
+                    if !primary_copy_visible {
+                        copy_selected |= ui.button(COPY_RESULT_LABEL).clicked();
+                    }
+                    control.show_trim(ui);
+                },
             );
+            if copy_selected {
+                ui.ctx().copy_text(report.operator_text(&self.history, &self.sessions));
+            }
         }
     }
 }

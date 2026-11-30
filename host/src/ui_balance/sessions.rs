@@ -81,8 +81,9 @@ impl Picker {
         dir: &Path,
         mode: Mode,
         operator_text: impl Fn() -> String,
-    ) -> Option<Result<String, String>> {
-        if ui.button(COPY_RESULT_LABEL).clicked() {
+    ) -> egui::InnerResponse<Option<Result<String, String>>> {
+        let copy = ui.button(COPY_RESULT_LABEL);
+        if copy.clicked() {
             ui.ctx().copy_text(operator_text());
         }
         let file = match &self.active {
@@ -92,16 +93,18 @@ impl Picker {
         let export = ui
             .add_enabled(file.is_some(), egui::Button::new(EXPORT_RESULT_LABEL))
             .on_disabled_hover_text("Сохраните рассчитанный сеанс под именем");
-        if let Some(file) = file
+        let status = if let Some(file) = file
             && export.clicked()
         {
-            return Some(
+            Some(
                 file.write_operator_report(dir, mode, &operator_text())
                     .map(|path| format!("Результат выгружен · {}", path.display()))
                     .map_err(|error| format!("Не удалось выгрузить результат: {error:#}")),
-            );
-        }
-        None
+            )
+        } else {
+            None
+        };
+        egui::InnerResponse::new(status, copy)
     }
 
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, dir: &Path, mode: Mode, can_save: bool) -> Option<Action> {

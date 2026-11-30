@@ -693,12 +693,20 @@ impl VibroApp {
                 .and_then(|(idx, rec)| {
                     let first = rec.samples.first()?;
                     let last = rec.samples.last().unwrap();
-                    Some((idx, last.tick.saturating_sub(first.tick) as f64 / SYSTIMER_HZ))
+                    Some((idx, first.tick..=last.tick))
                 })
         };
-        if let Some((idx, duration)) = viewed {
+        if let Some((idx, ticks)) = viewed {
+            let duration = ticks.end().saturating_sub(*ticks.start()) as f64 / SYSTIMER_HZ;
             self.switch_recording(Some(idx));
             self.chart.open_run(run.preview, duration);
+            if let Some(mark) = run
+                .sample_interval
+                .and_then(|pair| capture_plot::CaptureMark::assigned_run_interval(pair, &ticks))
+            {
+                self.chart.locked_cursor_t = Some(mark.from.midpoint(mark.to));
+                self.chart.capture_focus = Some(mark);
+            }
             self.sections.chart = true;
             self.balance.open = false;
         } else {

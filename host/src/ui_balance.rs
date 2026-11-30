@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::ops::RangeInclusive;
 use std::path::{
     Path,
     PathBuf,
@@ -84,8 +85,22 @@ const COPY_RESULT_LABEL: &str = "Копировать результат";
 const EXPORT_RESULT_LABEL: &str = "Выгрузить в TXT";
 
 pub(crate) struct ChartRun {
-    pub filename: String,
-    pub preview:  RunPreview,
+    pub filename:        String,
+    pub preview:         RunPreview,
+    pub sample_interval: Option<RangeInclusive<u64>>,
+}
+
+impl ChartRun {
+    fn new(assigned: &RunRef, channel: Channel) -> Self {
+        Self {
+            filename:        assigned.filename.clone(),
+            preview:         RunPreview {
+                window: assigned.window.clone(),
+                channel,
+            },
+            sample_interval: None,
+        }
+    }
 }
 
 pub(crate) enum RunAction {
@@ -155,13 +170,7 @@ impl PanelRun for RunRef {
         };
         for &(label, channel) in links {
             if ui.link(label).clicked() {
-                *run_action = Some(RunAction::OpenOnChart(ChartRun {
-                    filename: self.filename.clone(),
-                    preview:  RunPreview {
-                        window: self.window.clone(),
-                        channel,
-                    },
-                }));
+                *run_action = Some(RunAction::OpenOnChart(ChartRun::new(self, channel)));
             }
         }
     }
@@ -224,7 +233,7 @@ impl RunSlot {
         ui: &mut egui::Ui,
         role: &str,
         channels: RunChannels,
-        source: &RunSource<'_>,
+        rows: &mut RunRows<'_>,
         reference_rpm: Option<Rpm>,
     ) {
         let Some(assigned) = &self.assigned else { return };
@@ -233,6 +242,7 @@ impl RunSlot {
             .as_ref()
             .is_none_or(|(cached, _)| *cached != channels)
         {
+            let source = &rows.source;
             let result = match channels {
                 RunChannels::Single(channel) => {
                     assigned
@@ -249,13 +259,13 @@ impl RunSlot {
         }
         match &self.checked.as_ref().unwrap().1 {
             Ok(RunVectors::Single(run)) => {
-                ui.horizontal_wrapped(|ui| {
-                    show_run(ui, "Готов", run);
-                    show_run_window(ui, run);
-                });
                 let RunChannels::Single(channel) = channels else {
                     unreachable!("для пуска рассчитан один канал");
                 };
+                ui.horizontal_wrapped(|ui| {
+                    show_run(ui, "Готов", run);
+                    show_run_window(ui, run, assigned, channel, rows.run_action);
+                });
                 show_saturation_warning(ui, role, assigned, channel, run);
                 show_iq_warning(ui, role, run);
                 show_rpm_warning(ui, role, reference_rpm, run);
@@ -268,7 +278,7 @@ impl RunSlot {
                 show_iq_warning(ui, first_label, first);
                 ui.horizontal_wrapped(|ui| {
                     show_run(ui, second_label, second);
-                    show_run_window(ui, second);
+                    show_run_window(ui, second, assigned, Channel::Ch1, rows.run_action);
                 });
                 show_saturation_warning(ui, "Опора 2", assigned, Channel::Ch1, second);
                 show_iq_warning(ui, second_label, second);
@@ -284,10 +294,23 @@ impl RunSlot {
     }
 }
 
-fn show_run_window(ui: &mut egui::Ui, run: &RunMeasurement) {
-    if let Some(intervals) = run.sample_intervals() {
-        ui.small(format!("{intervals:#}"))
-            .on_hover_text(intervals.to_string());
+fn show_run_window(
+    ui: &mut egui::Ui,
+    run: &RunMeasurement,
+    assigned: &RunRef,
+    channel: Channel,
+    run_action: &mut Option<RunAction>,
+) {
+    if let Some(intervals) = run.sample_intervals()
+        && ui
+            .link(egui::RichText::new(format!("{intervals:#}")).small())
+            .on_hover_text(format!("Показать максимальный интервал на графике · {intervals}"))
+            .clicked()
+    {
+        *run_action = Some(RunAction::OpenOnChart(ChartRun {
+            sample_interval: Some(intervals.longest_interval()),
+            ..ChartRun::new(assigned, channel)
+        }));
     }
     ui.small(run.capture_report());
     ui.small(run.evaluated_window_report());
@@ -691,9 +714,10 @@ impl BalancePanel {
                 &mut self.preview,
                 &mut self.installed,
                 |ui, report| {
-                    if let Some(status) = self.sessions.result_buttons(ui, &self.dir, Mode::OnePlane, || {
+                    let actions = self.sessions.result_buttons(ui, &self.dir, Mode::OnePlane, || {
                         report.operator_text(&self.history, &self.sessions)
-                    }) {
+                    });
+                    if let Some(status) = actions.inner {
                         self.status = Some(status);
                     }
                 },
@@ -912,7 +936,7 @@ fn run_row(
             }));
         }
     }
-    slot.show_check(ui, role, channels, &rows.source, reference_rpm);
+    slot.show_check(ui, role, channels, rows, reference_rpm);
     changed
 }
 
@@ -1297,9 +1321,10 @@ mod tests {
     const LEGACY_TWO_PLANES: &str = "balance-2planes-session.json";
 
     struct Harness {
-        app:   VibroApp,
-        ctx:   egui::Context,
-        frame: eframe::Frame,
+        app:           VibroApp,
+        ctx:           egui::Context,
+        frame:         eframe::Frame,
+        screen_height: f32,
     }
 
     impl Harness {
@@ -1312,7 +1337,8 @@ mod tests {
             Self {
                 app,
                 ctx,
-                frame: eframe::Frame::_new_kittest(),
+                frame:         eframe::Frame::_new_kittest(),
+                screen_height: 1000.0,
             }
         }
 
@@ -1321,7 +1347,7 @@ mod tests {
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(1200.0, 1000.0),
+                        egui::vec2(1200.0, self.screen_height),
                     )),
                     events,
                     ..Default::default()
@@ -1403,6 +1429,10 @@ mod tests {
         fn scroll(&mut self, over: &str, delta: f32) -> egui::FullOutput {
             let output = self.frame(Vec::new());
             let pos = button_pos(&output, over, 0);
+            self.scroll_at(pos, delta)
+        }
+
+        fn scroll_at(&mut self, pos: egui::Pos2, delta: f32) -> egui::FullOutput {
             self.frame(vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::MouseWheel {
@@ -2598,11 +2628,12 @@ mod tests {
         assert_rows(&ui.frame(Vec::new()), "CH0", &second_ch0_rows);
 
         ui.app.open_balance_run(ChartRun {
-            filename: "two-plateaus.parquet".into(),
-            preview:  crate::strip::RunPreview {
+            filename:        "two-plateaus.parquet".into(),
+            preview:         crate::strip::RunPreview {
                 window:  second,
                 channel: Channel::Ch1,
             },
+            sample_interval: None,
         });
         assert_rows(&ui.frame(Vec::new()), "CH1", &second_ch1_rows);
 
@@ -2643,11 +2674,12 @@ mod tests {
             ),
         ] {
             ui.app.open_balance_run(ChartRun {
-                filename: rec.filename.clone(),
-                preview:  crate::strip::RunPreview {
+                filename:        rec.filename.clone(),
+                preview:         crate::strip::RunPreview {
                     window,
                     channel: Channel::Ch1,
                 },
+                sample_interval: None,
             });
             assert_interval(&ui.frame(Vec::new()), expected);
         }
@@ -2815,11 +2847,12 @@ mod tests {
         let window = steady_rig::PARTIAL_WINDOW_CASES[0].0.clone();
         let channel = Channel::Ch1;
         ui.app.open_balance_run(ChartRun {
-            filename: rec.filename,
-            preview:  crate::strip::RunPreview {
+            filename:        rec.filename,
+            preview:         crate::strip::RunPreview {
                 window: window.clone(),
                 channel,
             },
+            sample_interval: None,
         });
         ui.click("В оценке 1× · 0.160000 с · 85.11 % окна", 0);
         let output = ui.frame(Vec::new());
@@ -2885,10 +2918,11 @@ mod tests {
         let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
         ui.app.open_balance_run(ChartRun {
             filename,
-            preview: crate::strip::RunPreview {
+            preview:         crate::strip::RunPreview {
                 window: window.clone(),
                 channel,
             },
+            sample_interval: None,
         });
         ui.click(&format!("Обороты в оценке 1× · CH1 · {}", rows.len()), 0);
         ui.click(&label, 0);
@@ -3653,6 +3687,109 @@ mod tests {
                 .text()
                 .contains("шкала времени восстановлена по номиналу")
         }));
+    }
+
+    #[test]
+    fn assigned_run_longest_interval_navigation_uses_the_selected_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, first_window) = recording_with_run_sample_rate();
+        let stored = window_between(BASE + REV, BOUNDARY - 8000);
+        first.selection = Some(stored.clone());
+        let mut second = first.clone();
+        second.filename = "support-2.parquet".into();
+        let second_window = Selection {
+            t_from: first_window.t_from + 0.000025,
+            ..first_window
+        };
+        // У опоры 2 самый длинный интервал находится у левого края окна.
+        let gap_start = BOUNDARY + REV - 16_000;
+        let gap_end = BOUNDARY + REV + 6000;
+        let index = second
+            .samples
+            .binary_search_by_key(&(BOUNDARY + REV), |s| s.tick)
+            .unwrap();
+        second.samples[index].tick = gap_end;
+        let mut legacy = legacy_recording(&first);
+        legacy.filename = "legacy.parquet".into();
+        legacy.ticks_reconstructed = true;
+        let second_path = dir.path().join(&second.filename);
+        let mut shared = Shared::new();
+        for rec in [first, second, legacy] {
+            let path = dir.path().join(&rec.filename);
+            write_parquet(&path, &rec);
+            shared.recordings.push(load_recording(&path, None));
+        }
+
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.app.sections.chart = false;
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.click("Перестановка датчика", 0);
+        ui.click("ch1", 0);
+        ui.view_run(0, Some(first_window));
+        ui.click("Назначить", 0);
+        ui.view_run(1, Some(second_window.clone()));
+        ui.click("Назначить", 1);
+        ui.view_run(0, Some(stored.clone()));
+        let second_link = "Интервалы · p99 16000 · макс. 22000 тиков";
+        let panel = ui.frame(Vec::new());
+        let link = text_shapes(&panel)
+            .find(|shape| shape.galley.text() == second_link)
+            .expect("ожидалась ссылка интервала опоры 2");
+        // В строке с переносом нажимаем текст максимума в последней строке.
+        let row = link.galley.rows.last().unwrap();
+        ui.click_at(link.pos + row.rect().center().to_vec2());
+        let output = ui.frame(Vec::new());
+
+        let gap = window_between(gap_start, gap_end);
+        assert_eq!(ui.app.view_recording, Some(1));
+        assert!(!ui.app.balance.open);
+        let preview = ui.app.chart.run_preview.as_ref().unwrap();
+        assert_eq!(preview.channel, Channel::Ch1);
+        assert_eq!(preview.window, second_window);
+        assert_eq!(ui.app.chart.locked_cursor_t, Some(gap.t_from.midpoint(gap.t_to)));
+        let mark = ui.app.chart.capture_focus.as_ref().unwrap();
+        assert_eq!((mark.from, mark.to), (gap.t_from, gap.t_to));
+        assert!(mark.label.ends_with(&format!("{gap_start}–{gap_end}")));
+        let (points, rect) = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                match &shape.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.width == 5.0 && stroke.color == egui::Color32::from_rgb(105, 170, 235) =>
+                    {
+                        Some((points, shape.clip_rect))
+                    }
+                    _ => None,
+                }
+            })
+            .expect("ожидалась отметка на шкале «Захват»");
+        let x = |time| {
+            rect.left()
+                + (rect.width() as f64 * (time - second_window.t_from)
+                    / (second_window.t_to - second_window.t_from)) as f32
+        };
+        assert!((points[0].x + 1.5 - x(gap.t_from)).abs() < 1.0);
+        assert!((points[1].x - 1.5 - x(gap.t_to)).abs() < 1.0);
+        assert_eq!(ui.app.chart.selection.as_ref(), Some(&stored));
+        assert_eq!(load_recording(&second_path, None).selection, Some(stored));
+
+        ui.click("Балансировка", 0);
+        ui.app.switch_recording(Some(2));
+        ui.click("Назначить", 1);
+        let panel = ui.frame(Vec::new());
+        let rows: Vec<_> = text_shapes(&panel).map(|shape| shape.galley.text()).collect();
+        assert!(
+            rows.iter()
+                .any(|text| text.contains("шкала времени восстановлена по номиналу"))
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|text| text.starts_with("Интервалы · p99"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -5263,6 +5400,55 @@ mod tests {
                 .collect();
             assert_two_plane_prediction_phases(&phases, acquisition);
         }
+    }
+
+    #[test]
+    fn two_plane_result_scroll_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let session = two_plane_rig::session_fixture(dir, Acquisition::MoveSensor(Channel::Ch1));
+        fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .references()
+            .chain(session.history.runs().flat_map(RunRefs::refs))
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.screen_height = 850.0;
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        let output = ui.frame(Vec::new());
+        let over = button_pos(&output, "Две плоскости", 0) + egui::vec2(200.0, 340.0);
+        let scroll_to = |ui: &mut Harness, label: &str, delta: f32| {
+            let mut output = ui.frame(Vec::new());
+            for _ in 0..12 {
+                if text_shapes(&output).any(|shape| shape.galley.text().starts_with(label)) {
+                    return;
+                }
+                output = ui.scroll_at(over, delta);
+            }
+            panic!("прокрутка не показала {label}");
+        };
+        scroll_to(&mut ui, "Открыть сеанс", -180.0);
+        ui.open_legacy(LEGACY_TWO_PLANES);
+        scroll_to(&mut ui, "Контрольный пуск 2", -180.0);
+        ui.click("Контрольный пуск 2", 0);
+        scroll_to(&mut ui, "Докоррекция в плоскости 2", -180.0);
+        let output = ui.frame(Vec::new());
+        assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[564.42, 45.0]);
+        assert_shown_amplitudes(&output, "Остаток · опора 2 · ", &[255.27, 80.92]);
+        let copied = ui.copy_balance_result();
+        assert_copied_lines(
+            &copied,
+            &[
+                "Контрольный пуск · опора 1 · 038.parquet · 0.300–0.560 с · ch1",
+                "Контрольный пуск · опора 2 · 039.parquet · 0.340–0.560 с · ch1",
+            ],
+        );
+        assert_copied_residual(&copied, "Остаток 1× · опора 1 · ", 45.0);
+        assert_copied_residual(&copied, "Остаток 1× · опора 2 · ", 80.92);
     }
 
     #[test]
