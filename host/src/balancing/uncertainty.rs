@@ -304,22 +304,33 @@ impl AdjacentControlComparison {
 /// Сравнение измеренного и прогнозного остатка 1×.
 pub struct ResidualComparison {
     /// Модуль разности и радиус её разброса в LSB при PGA 1.
-    pub difference: f64,
-    pub spread:     f64,
+    pub difference:   f64,
+    pub spread:       f64,
+    measured_spread:  f64,
+    predicted_spread: f64,
     /// Угловые интервалы в порядке «прогноз → измерение».
-    pub phase:      PhaseComparison,
+    pub phase:        PhaseComparison,
 }
 
 impl ResidualComparison {
     pub fn between(measured: &RunMeasurement, expected: ResidualPrediction) -> Self {
         Self {
-            difference: (measured.vector - expected.vector).amplitude,
-            spread:     measured.iq_std + expected.spread,
-            phase:      PhaseComparison {
+            difference:       (measured.vector - expected.vector).amplitude,
+            spread:           measured.iq_std + expected.spread,
+            measured_spread:  measured.iq_std,
+            predicted_spread: expected.spread,
+            phase:            PhaseComparison {
                 before: PhaseInterval::around(expected.vector, expected.spread),
                 after:  PhaseInterval::around(measured.vector, measured.iq_std),
             },
         }
+    }
+
+    pub fn spread_sources_report(&self, support: impl fmt::Display) -> String {
+        format!(
+            "Слагаемые порога расхождения 1× · {support}контрольный пуск {:.2} LSB при PGA 1 · прогноз {:.2} LSB при PGA 1",
+            self.measured_spread, self.predicted_spread,
+        )
     }
 
     pub fn exceeds_spread(&self) -> bool {

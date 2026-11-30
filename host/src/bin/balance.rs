@@ -484,6 +484,7 @@ fn print_control_prediction(
         comparison.spread,
         comparison.verdict(),
     );
+    println!("{}", comparison.spread_sources_report(support));
     println!(
         "Фазы остатка 1× · {support}прогноз → измерение · {}",
         comparison.phase,

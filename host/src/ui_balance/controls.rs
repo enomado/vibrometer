@@ -437,6 +437,7 @@ pub(super) fn show_residual_comparison(
         };
         ui.label(label)
             .on_hover_text("Модуль разности векторов 1× и оценка её разброса по IQ отдельных оборотов.");
+        ui.label(prediction.spread_sources);
         ui.label(prediction.phase)
             .on_hover_text("Интервал прогноза по разбросу IQ калибровочных пусков, интервал измерения по разбросу IQ контрольного пуска.");
     }

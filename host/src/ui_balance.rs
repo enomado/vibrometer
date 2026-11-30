@@ -5907,7 +5907,7 @@ mod tests {
         let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
         ui.click("Балансировка", 0);
         ui.open_session(session_rig::NAME);
-        let output = ui.scroll("Рассчитать", -750.0);
+        let output = ui.scroll("Рассчитать", -680.0);
         let phases: Vec<_> = text_shapes(&output)
             .map(|shape| shape.galley.text())
             .filter(|row| row.starts_with("Фазы остатка 1×"))
@@ -6009,7 +6009,7 @@ mod tests {
             ui.click("Балансировка", 0);
             ui.click("Две плоскости", 0);
             ui.open_legacy(LEGACY_TWO_PLANES);
-            let output = ui.scroll("Рассчитать", -650.0);
+            let output = ui.scroll("Рассчитать", -750.0);
             let phases: Vec<_> = text_shapes(&output)
                 .map(|shape| shape.galley.text())
                 .filter(|row| row.starts_with("Фазы остатка 1×"))
@@ -6695,6 +6695,65 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    fn assert_residual_comparison_spread_sources_panel(ui: &mut Harness, report: &str, supports: usize) {
+        assert_eq!(ui.copy_balance_result(), report);
+        let rows: Vec<_> = report
+            .lines()
+            .filter(|row| row.starts_with("Слагаемые порога расхождения 1× · "))
+            .collect();
+        assert_eq!(rows.len(), supports, "{report}");
+        let calculate = button_pos(&ui.frame(Vec::new()), "Рассчитать", 0);
+        for row in rows {
+            let output = ui.scroll_to(calculate, row);
+            assert!(
+                text_shapes(&output).any(|shape| shape.galley.text() == row),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn residual_comparison_spread_sources_one_plane_panel_matches_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = write_one_plane_prediction_spread_history(dir);
+        let file = SessionFile::Named(SessionName::parse(session_rig::NAME).unwrap());
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        let report = report::replay(dir, &file, Mode::OnePlane).unwrap();
+        assert_residual_comparison_spread_sources_panel(&mut ui, &report, 1);
+    }
+
+    #[test]
+    fn residual_comparison_spread_sources_two_plane_panel_matches_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = write_two_plane_prediction_history(dir, Acquisition::Together);
+        let file = SessionFile::Legacy;
+        fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .references()
+            .chain(session.history.runs().flat_map(RunRefs::refs))
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_legacy(LEGACY_TWO_PLANES);
+        let report = report::replay(dir, &file, Mode::TwoPlanes).unwrap();
+        assert_residual_comparison_spread_sources_panel(&mut ui, &report, 2);
     }
 
     #[test]
@@ -8487,7 +8546,8 @@ mod tests {
         assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Ожидаемый 1×")));
         assert!(text_shapes(&output).all(|shape| !shape.galley.job.text.starts_with("Расхождение 1×")));
         ui.click("Рассчитать", 0);
-        let output = ui.scroll_down("Рассчитать");
+        let calculate = button_pos(&ui.frame(Vec::new()), "Рассчитать", 0);
+        let output = ui.scroll_at(calculate, -400.0);
         assert_shown_amplitudes(&output, "Остаток · опора 1 · ", &[45.0]);
         assert_shown_amplitudes(&output, "Остаток · опора 2 · ", &[80.92]);
         assert_shown_amplitudes(&output, "Ожидаемый 1× · опора 1 · ", &[113.30]);
@@ -8499,6 +8559,7 @@ mod tests {
         assert_rendered_weight(&output, "Докоррекция в плоскости 1", 0.5, 20.0);
         assert_rendered_weight(&output, "Докоррекция в плоскости 2", 0.5, 135.0);
 
+        ui.scroll_at(calculate, 400.0);
         ui.click("Обновить сеанс", 0);
         session = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let mut matrix: [[[f64; 2]; 2]; 2] = serde_json::from_value(session["influence"].clone()).unwrap();

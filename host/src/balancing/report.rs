@@ -696,6 +696,7 @@ pub fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeC
 pub struct PredictionComparisonText {
     pub expected:       String,
     pub difference:     String,
+    pub spread_sources: String,
     pub phase:          String,
     pub exceeds_spread: bool,
 }
@@ -717,6 +718,7 @@ impl PredictionComparisonText {
                 comparison.spread,
                 comparison.verdict(),
             ),
+            spread_sources: comparison.spread_sources_report(support_label),
             phase:          format!(
                 "Фазы остатка 1× · {support_label}прогноз → измерение · {}",
                 comparison.phase,
@@ -741,8 +743,8 @@ fn write_control_residual(
         let prediction = PredictionComparisonText::new(&support_label, initial_amplitude, control, expected);
         writeln!(
             text,
-            "{}\n{}\n{}",
-            prediction.expected, prediction.difference, prediction.phase
+            "{}\n{}\n{}\n{}",
+            prediction.expected, prediction.difference, prediction.spread_sources, prediction.phase
         )
         .unwrap();
     }

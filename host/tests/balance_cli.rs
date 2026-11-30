@@ -527,6 +527,87 @@ fn control_prediction_spread_contributions_operator_report() {
     }
 }
 
+fn assert_residual_comparison_spread_sources<'a>(
+    output: &'a str,
+    support: &str,
+    [measured, predicted]: [f64; 2],
+) -> &'a str {
+    let prefix = format!("Слагаемые порога расхождения 1× · {support}контрольный пуск ");
+    let mut sources = output.lines().filter(|line| line.starts_with(&prefix));
+    let row = sources.next().unwrap_or_else(|| panic!("{output}"));
+    assert!(sources.next().is_none(), "{output}");
+    let (measured_text, predicted_text) = row
+        .strip_prefix(&prefix)
+        .unwrap()
+        .split_once(" · прогноз ")
+        .unwrap();
+    let parse = |text: &str| {
+        text.strip_suffix(" LSB при PGA 1")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let actual = [parse(measured_text), parse(predicted_text)];
+    for (value, expected) in actual.into_iter().zip([measured, predicted]) {
+        assert!((value - expected).abs() < 0.1, "{value} ≠ {expected} · {row}");
+    }
+
+    let prefix = format!("Расхождение 1× · {support}");
+    let comparison = output.lines().find(|line| line.starts_with(&prefix)).unwrap();
+    let (_, threshold) = comparison
+        .split_once(" · разброс по оборотам ")
+        .or_else(|| comparison.split_once(" · разброс IQ "))
+        .unwrap();
+    let (threshold, _) = threshold.split_once(" LSB при PGA 1 · ").unwrap();
+    let threshold = threshold.parse::<f64>().unwrap();
+    assert!(
+        (threshold - actual.into_iter().sum::<f64>()).abs() < 0.015,
+        "{output}"
+    );
+    row
+}
+
+#[test]
+fn residual_comparison_spread_sources_one_plane_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut session = write_one_plane_prediction_spread_history(dir);
+    // Два отклонения ±80 LSB на 12 контрольных оборотах.
+    let measured = 80.0 * (2.0_f64 / 11.0).sqrt();
+    for (index, terms) in one_plane_history_spread_oracle().into_iter().enumerate() {
+        session.history.selected = Some(ControlIndex(index));
+        session_rig::write_session(dir, &session);
+        let report = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
+        let standard = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME]));
+        let expected = [measured, terms.into_iter().sum()];
+        assert_eq!(
+            assert_residual_comparison_spread_sources(&report, "", expected),
+            assert_residual_comparison_spread_sources(&standard, "", expected),
+        );
+    }
+}
+
+#[test]
+fn residual_comparison_spread_sources_two_planes_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let session = write_two_plane_prediction_history(dir, Acquisition::Together);
+    write_two_plane_session(dir, &session);
+    let report = assert_operator_report(dir, "replay-two-plane", TWO_PLANE_SESSION_NAME, Mode::TwoPlanes);
+    let standard = assert_success(cli(dir, &["replay-two-plane", TWO_PLANE_SESSION_NAME]));
+    let scale = (2.0_f64 / 11.0).sqrt();
+    // Радиусы прогноза из геометрии установленных грузов и разбросов калибровочных пусков.
+    for (support, expected) in [
+        ("опора 1 · ", [12.0 * scale, 34.83]),
+        ("опора 2 · ", [60.0 * scale, 48.54]),
+    ] {
+        assert_eq!(
+            assert_residual_comparison_spread_sources(&report, support, expected),
+            assert_residual_comparison_spread_sources(&standard, support, expected),
+        );
+    }
+}
+
 #[test]
 fn replay_operator_report_conflicts_with_history() {
     let temp = tempfile::tempdir().unwrap();
@@ -2246,9 +2327,14 @@ fn two_plane_control_prediction() {
         let remaining_lines: Vec<_> = wrong
             .lines()
             .filter(|line| {
-                !["Ожидаемый 1×", "Расхождение 1×", "Фазы остатка 1×"]
-                    .iter()
-                    .any(|label| line.starts_with(label))
+                ![
+                    "Ожидаемый 1×",
+                    "Расхождение 1×",
+                    "Слагаемые порога расхождения 1×",
+                    "Фазы остатка 1×",
+                ]
+                .iter()
+                .any(|label| line.starts_with(label))
             })
             .collect();
         assert_eq!(remaining_lines, legacy.lines().collect::<Vec<_>>());
@@ -2481,21 +2567,32 @@ fn one_plane_control_prediction() {
         let (sin2, cos2) = (-10.0_f64).to_radians().sin_cos();
         let re = ((2.0 + extra_grams) * cos1 + 2.0 * cos2) / trial.grams;
         let im = ((2.0 + extra_grams) * sin1 + 2.0 * sin2) / trial.grams;
-        let radius = (24.0 * (1.0 - re).hypot(im) + 36.0 * re.hypot(im) + 60.0) * (2.0_f64 / 11.0).sqrt();
+        let scale = (2.0_f64 / 11.0).sqrt();
+        let prediction = [24.0 * (1.0 - re).hypot(im), 36.0 * re.hypot(im)].map(|term| term * scale);
+        let measured = 60.0 * scale;
+        let predicted = prediction.into_iter().sum::<f64>();
         assert_control_prediction(
             &stdout,
             "",
             [x.hypot(y), expected_phase],
-            [extra, radius],
+            [extra, measured + predicted],
             verdict,
         );
+        assert_residual_comparison_spread_sources(&stdout, "", [measured, predicted]);
+        assert_one_plane_prediction_spread(stdout.lines(), prediction);
 
         let previous_lines: Vec<_> = stdout
             .lines()
             .filter(|line| {
-                !["Ожидаемый 1×", "Расхождение 1×", "Фазы остатка 1×"]
-                    .iter()
-                    .any(|label| line.starts_with(label))
+                ![
+                    "Ожидаемый 1×",
+                    "Расхождение 1×",
+                    "Слагаемые порога расхождения 1×",
+                    "Фазы остатка 1×",
+                    control_history_rig::PREDICTION_SPREAD_PREFIX,
+                ]
+                .iter()
+                .any(|label| line.starts_with(label))
             })
             .collect();
         assert_eq!(previous_lines, legacy.lines().collect::<Vec<_>>());
