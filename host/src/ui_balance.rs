@@ -1348,6 +1348,7 @@ mod tests {
         write_adjacent_control,
         write_one_plane_prediction_history,
         write_phase_history,
+        write_relative_control_reduction,
         write_two_plane_phase_history,
         write_two_plane_prediction_history,
     };
@@ -6472,6 +6473,33 @@ mod tests {
         let exported = export_and_compare_with_clipboard(&mut ui, &path);
         assert_eq!(replay(), exported);
         assert_eq!(exported, second);
+    }
+
+    #[test]
+    fn relative_control_reduction_panel_matches_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = write_relative_control_reduction(dir, [600.0, 140.0], [575.0, 100.0]);
+        let name = session_rig::NAME;
+        let file = SessionFile::Named(SessionName::parse(name).unwrap());
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(name);
+
+        let replay = report::replay(dir, &file, Mode::OnePlane).unwrap();
+        let prefix = "Относительное снижение 1× · -";
+        let expected = replay.lines().find(|row| row.starts_with(prefix)).unwrap();
+        let calculate = button_pos(&ui.frame(Vec::new()), "Рассчитать", 0);
+        let output = ui.scroll_to(calculate, prefix);
+        assert!(text_shapes(&output).any(|shape| shape.galley.text() == expected));
+        assert!(ui.copy_balance_result().lines().any(|row| row == expected));
     }
 
     #[test]

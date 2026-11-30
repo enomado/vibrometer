@@ -102,6 +102,17 @@ impl AmplitudeComparison {
     pub fn is_decrease(&self) -> bool {
         self.control.upper < self.initial.lower
     }
+
+    pub fn relative_reduction_label(&self) -> String {
+        if self.initial.lower == 0.0 {
+            return "Относительное снижение 1× · диапазон не определён (нижняя граница начальной амплитуды равна нулю)"
+                .into();
+        }
+        // 1 − Aконтр/Aнач убывает по контрольной амплитуде и растёт по начальной.
+        let lower_percent = 100.0 * (1.0 - self.control.upper / self.initial.lower);
+        let upper_percent = 100.0 * (1.0 - self.control.lower / self.initial.upper);
+        format!("Относительное снижение 1× · {lower_percent:.2}–{upper_percent:.2} %")
+    }
 }
 
 impl fmt::Display for AmplitudeComparison {

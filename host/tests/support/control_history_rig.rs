@@ -41,6 +41,40 @@ pub(super) fn write_adjacent_control(
     )
 }
 
+pub(super) fn write_relative_control_reduction(
+    dir: &Path,
+    initial: [f64; 2],
+    control: [f64; 2],
+) -> OnePlaneSession {
+    let write = |number, signal| write_adjacent_control(dir, number, [[50.0, 0.0], signal], false);
+    let setup = OnePlaneSetup {
+        initial:    write(10, initial),
+        with_trial: write(11, [1200.0, 0.0]),
+        control:    None,
+        channel:    Channel::Ch1,
+        trial:      Load {
+            mass_g:    MassGrams::new(2.0),
+            angle_deg: AngleDeg::new(0.0),
+        },
+    };
+    let calibration = setup
+        .calibrate(None, |run| run.measure_parquet(dir, setup.channel))
+        .unwrap();
+    let session = OnePlaneSession {
+        setup,
+        influence: calibration.balance.influence.components(),
+        history: SavedHistory {
+            entries:  vec![Entry {
+                runs:      write(12, control),
+                installed: [vec![]],
+            }],
+            selected: Some(ControlIndex(0)),
+        },
+    };
+    session_rig::write_session(dir, &session);
+    session
+}
+
 fn write_control(dir: &Path, number: u32, signal: [[f64; 3]; 2], half_speed: bool) -> RunRef {
     let name = format!("{number:03}.parquet");
     let mut rec = recording(16, &name, 5, |psi| {

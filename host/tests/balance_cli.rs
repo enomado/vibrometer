@@ -174,6 +174,49 @@ fn replay_operator_report_one_plane() {
 }
 
 #[test]
+fn relative_control_reduction_operator_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    // Два возмущённых оборота из 12 дают радиус, равный амплитуде
+    // возмущения, умноженной на √(2/11).
+    for (initial, control, expected, verdict) in [
+        (
+            [600.0, 40.0],
+            [250.0, 60.0],
+            Some([52.73, 63.63]),
+            "снижение различимо",
+        ),
+        (
+            [600.0, 140.0],
+            [575.0, 100.0],
+            Some([-14.31, 19.30]),
+            "интервалы перекрываются",
+        ),
+        ([25.0, 100.0], [250.0, 60.0], None, "рост различим"),
+    ] {
+        control_history_rig::write_relative_control_reduction(dir, initial, control);
+        let stdout = assert_operator_report(dir, "replay-one-plane", session_rig::NAME, Mode::OnePlane);
+        assert!(stdout.contains(&format!("Изменение 1× · {verdict}")), "{stdout}");
+        let mut rows = stdout
+            .lines()
+            .filter_map(|row| row.strip_prefix("Относительное снижение 1× · "));
+        let range = rows.next().unwrap_or_else(|| panic!("{stdout}"));
+        assert!(rows.next().is_none(), "{stdout}");
+        if let Some(expected) = expected {
+            let (lower, upper) = range.strip_suffix(" %").unwrap().split_once('–').unwrap();
+            for (shown, expected) in [lower, upper].into_iter().zip(expected) {
+                assert!((shown.parse::<f64>().unwrap() - expected).abs() < 0.1, "{range}");
+            }
+        } else {
+            assert_eq!(
+                range,
+                "диапазон не определён (нижняя граница начальной амплитуды равна нулю)"
+            );
+        }
+    }
+}
+
+#[test]
 fn balance_run_actual_sample_rate_in_operator_report() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

@@ -431,6 +431,11 @@ pub(super) fn show_residual_comparison(
         amplitude_comparison_text(support, &comparison),
         comparison.is_decrease(),
     );
+    if support.is_none() {
+        ui.label(comparison.relative_reduction_label()).on_hover_text(
+            "Границы рассчитаны по крайним амплитудам начального и контрольного пусков. Отрицательное снижение соответствует росту.",
+        );
+    }
 }
 
 pub(super) fn new_session(ui: &mut egui::Ui) -> bool {

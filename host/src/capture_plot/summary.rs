@@ -275,7 +275,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
             };
             let interval = egui::ScrollArea::both()
                 .id_salt("capture_periods_and_losses")
-                .max_height(180.0)
+                .max_height(220.0)
                 .show(ui, |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     let mut interval = None;
@@ -297,6 +297,17 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                         }
                     };
                     let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                    let interval_mark = |ticks: RangeInclusive<u64>, label| {
+                        let (from, to) = ticks.into_inner();
+                        let times = capture_mark_times(&(from..to), &recording_ticks)
+                            .expect("обе границы интервала входят в запись");
+                        CaptureMark {
+                            from: times.start,
+                            to: times.end,
+                            label,
+                            is_warning: false,
+                        }
+                    };
                     for (period, intervals) in periods {
                         let label = period.label_with_interval_stats(intervals, &marks, verified.as_ref().ok());
                         let row_size = egui::vec2(ui.available_width(), row_height);
@@ -304,23 +315,12 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                             row_size,
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                let mut show_interval = |ticks: RangeInclusive<u64>, label| {
-                                    let (from, to) = ticks.into_inner();
-                                    let times = capture_mark_times(&(from..to), &recording_ticks)
-                                        .expect("обе границы интервала входят в запись");
-                                    interval = Some(CaptureMark {
-                                        from: times.start,
-                                        to: times.end,
-                                        label,
-                                        is_warning: false,
-                                    });
-                                };
                                 if let Some(gap) = period.longest_keyphasor_interval(&marks) {
                                     let link =
                                         format!("Макс. интервал меток · {:.9} с", gap.duration_seconds());
                                     let label = gap.to_string();
                                     if ui.link(link).on_hover_text(&label).clicked() {
-                                        show_interval(gap.ticks.clone(), label);
+                                        interval = Some(interval_mark(gap.ticks.clone(), label));
                                     }
                                 }
                                 if let Ok(ranges) = &verified
@@ -343,7 +343,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                                     );
                                     let shortest_label = shortest.to_string();
                                     if ui.link(link).on_hover_text(&shortest_label).clicked() {
-                                        show_interval(shortest.ticks, shortest_label);
+                                        interval = Some(interval_mark(shortest.ticks, shortest_label));
                                     }
                                     if ui
                                         .link(label)
@@ -356,7 +356,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                                             ticks.start(),
                                             ticks.end(),
                                         );
-                                        show_interval(ticks, label);
+                                        interval = Some(interval_mark(ticks, label));
                                     }
                                 } else {
                                     ui.label(label);
@@ -377,8 +377,23 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                                     .filter(|tick| recording_ticks.contains(tick))
                                     .map(|tick| (name, tick))
                             });
-                        if first_saturated.iter().any(Option::is_some) {
+                        let delay = period.first_sample_delay();
+                        if delay.is_some() || first_saturated.iter().any(Option::is_some) {
                             ui.horizontal_wrapped(|ui| {
+                                if let Some(delay) = delay {
+                                    let label = delay.to_string();
+                                    if ui
+                                        .link(&label)
+                                        .on_hover_text("Показать интервал на графике")
+                                        .clicked()
+                                    {
+                                        let (armed, first) = delay.ticks.into_inner();
+                                        // Допуск может предшествовать записи. На оси доступна
+                                        // только часть до первого сэмпла в границах записи.
+                                        let visible = armed.max(*recording_ticks.start())..=first;
+                                        interval = Some(interval_mark(visible, label));
+                                    }
+                                }
                                 for (name, tick) in first_saturated.into_iter().flatten() {
                                     let label =
                                         format!("{name} · первый предельный отсчёт ADS1256 · тик {tick}");

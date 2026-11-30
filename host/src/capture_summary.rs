@@ -651,6 +651,27 @@ pub fn clip_capture_ticks(cut: &Range<u64>, recording: &RangeInclusive<u64>) -> 
     (from <= to && (cut.start >= start || cut.end > start)).then_some(from..to)
 }
 
+pub struct FirstSampleDelay {
+    pub ticks: RangeInclusive<u64>,
+}
+
+impl FirstSampleDelay {
+    fn duration(&self) -> IntervalTicks {
+        IntervalTicks(self.ticks.end() - self.ticks.start())
+    }
+}
+
+impl fmt::Display for FirstSampleDelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (from, to) = (self.ticks.start(), self.ticks.end());
+        write!(
+            f,
+            "Допуск DRDY → первый сэмпл · тики {from}–{to} · {}",
+            self.duration()
+        )
+    }
+}
+
 pub struct Period<'a> {
     epoch:             Option<CaptureEpoch>,
     sample_rate:       SampleRateHz,
@@ -658,6 +679,7 @@ pub struct Period<'a> {
     armed_at:          Option<u64>,
     sample_ticks:      Option<&'a RangeInclusive<u64>>,
     sample_span:       Option<Range<u64>>,
+    first_sample_tick: Option<u64>,
     sample_count:      usize,
     saturation:        [Saturation; 2],
     settings_conflict: Option<CaptureIssue>,
@@ -684,9 +706,10 @@ impl Period<'_> {
         })
     }
 
-    fn first_sample_delay(&self) -> Option<u64> {
-        let ticks = self.sample_ticks.filter(|_| self.sample_count != 0)?;
-        ticks.start().checked_sub(self.armed_at?)
+    pub fn first_sample_delay(&self) -> Option<FirstSampleDelay> {
+        let first = self.first_sample_tick?;
+        let armed = self.armed_at?;
+        (armed <= first).then_some(FirstSampleDelay { ticks: armed..=first })
     }
 
     pub fn first_saturated_tick(&self, channel: Channel) -> Option<u64> {
@@ -780,12 +803,8 @@ impl fmt::Display for Period<'_> {
         if let Some(ticks) = self.sample_ticks {
             write!(f, " · тики сэмплов {}–{}", ticks.start(), ticks.end())?;
         }
-        if let Some(ticks) = self.first_sample_delay() {
-            write!(
-                f,
-                " · до первого сэмпла {ticks} тиков ({:.9} с)",
-                ticks as f64 / SYSTIMER_HZ
-            )?;
+        if let Some(delay) = self.first_sample_delay() {
+            write!(f, " · до первого сэмпла {}", delay.duration())?;
         } else {
             f.write_str(" · интервал до первого сэмпла неизвестен")?;
         }
@@ -804,10 +823,14 @@ struct Saturation {
     first_tick: Option<u64>,
 }
 
-fn period_sample_stats<'a>(samples: impl Iterator<Item = &'a Sample>) -> (usize, [Saturation; 2]) {
+fn period_sample_stats<'a>(
+    samples: impl Iterator<Item = &'a Sample>,
+) -> (Option<u64>, usize, [Saturation; 2]) {
+    let mut first_tick: Option<u64> = None;
     let mut count = 0;
     let mut channels = [Saturation::default(); 2];
     for sample in samples {
+        first_tick = Some(first_tick.map_or(sample.tick, |tick| tick.min(sample.tick)));
         count += 1;
         for (channel, value) in channels.iter_mut().zip([sample.ch0, sample.ch1]) {
             if is_ads1256_saturated(value) {
@@ -820,7 +843,7 @@ fn period_sample_stats<'a>(samples: impl Iterator<Item = &'a Sample>) -> (usize,
             }
         }
     }
-    (count, channels)
+    (first_tick, count, channels)
 }
 
 fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<'a>> {
@@ -847,6 +870,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                     armed_at: Some(tick),
                     sample_ticks: None,
                     sample_span: None,
+                    first_sample_tick: None,
                     sample_count: 0,
                     saturation: [Saturation::default(); 2],
                     settings_conflict: None,
@@ -874,7 +898,8 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
         .map(|period| {
             let start = period.epoch.and_then(|epoch| armed.remove(&epoch.0));
             let span = spans.get(&std::ptr::from_ref(&period.ticks));
-            let (sample_count, saturation) = span.map(|(_, stats)| *stats).unwrap_or_default();
+            let (first_sample_tick, sample_count, saturation) =
+                span.map(|(_, stats)| *stats).unwrap_or_default();
             Period {
                 epoch: period.epoch,
                 sample_rate: period.sample_rate,
@@ -882,6 +907,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                 armed_at: start.and_then(|entry| entry.armed_at),
                 sample_ticks: Some(&period.ticks),
                 sample_span: span.map(|(ticks, _)| ticks.clone()),
+                first_sample_tick,
                 sample_count,
                 saturation,
                 settings_conflict: period.epoch.and_then(|epoch| conflicts.get(&epoch.0).cloned()),

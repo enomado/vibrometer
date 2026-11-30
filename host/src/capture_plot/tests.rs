@@ -16,6 +16,7 @@ use vibro_protocol::{
     CaptureLossKind,
     CaptureLosses,
     CapturePause,
+    CaptureState,
 };
 use vibro_receiver::recording_file::{
     self,
@@ -1217,6 +1218,69 @@ fn capture_epoch_first_sample_delay_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_first_sample_delays());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
     assert_epoch_first_sample_delay_rows(text_shapes(&output).map(|shape| shape.galley.text()));
+}
+
+#[test]
+fn capture_epoch_first_sample_delay_navigation() {
+    let mut rec = recording_with_epoch_first_sample_delays();
+    let selection = window_between(BASE + 8_100, BOUNDARY);
+    rec.selection = Some(selection.clone());
+
+    let mut delayed = rec.clone();
+    let admission = delayed
+        .capture
+        .as_mut()
+        .unwrap()
+        .events
+        .iter_mut()
+        .find_map(|event| {
+            match event {
+                CaptureEvent::Transition {
+                    tick,
+                    state:
+                        CaptureState::Armed {
+                            epoch: CaptureEpoch(2),
+                            ..
+                        },
+                } => Some(tick),
+                _ => None,
+            }
+        })
+        .unwrap();
+    *admission -= 8_000;
+    for (rec, from, to, duration) in [
+        (&delayed, BOUNDARY - 8_000, BOUNDARY, "8000 тиков (0.000500000 с)"),
+        (&rec, BOUNDARY, BOUNDARY, "0 тиков (0.000000000 с)"),
+        (&rec, BASE - 8_000, BASE, "8000 тиков (0.000500000 с)"),
+    ] {
+        let label = format!("Допуск DRDY → первый сэмпл · тики {from}–{to} · {duration}");
+        let (app, output) = render(parquet_round_trip(rec), false, &[SUMMARY_TITLE, &label]);
+        let (start, end) = (seconds(from.max(BASE), BASE), seconds(to, BASE));
+        let marker = app.chart.capture_focus.as_ref().unwrap();
+        assert_eq!((marker.from, marker.to), (start, end));
+        assert_eq!(marker.label, label);
+        assert_eq!(app.chart.locked_cursor_t, Some(start.midpoint(end)));
+        assert_eq!(app.chart.visible_selection(), Some(&selection));
+        let rows: Vec<_> = text_shapes(&output).map(|shape| shape.galley.text()).collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with("Допуск DRDY → первый сэмпл"))
+                .count(),
+            2,
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                row.starts_with("Эпоха 3 ·") && row.contains("интервал до первого сэмпла неизвестен")
+            }),
+            "{rows:?}"
+        );
+        assert!(
+            graph_lines(&output, egui::Color32::from_rgb(105, 170, 235))
+                .next()
+                .is_some()
+        );
+    }
 }
 
 #[test]
