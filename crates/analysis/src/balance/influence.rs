@@ -247,6 +247,13 @@ pub fn solve_2planes(runs: &TwoPlaneRuns) -> Result<[Correction; 2], BalanceErro
 #[derive(Debug, Clone, Copy)]
 pub struct InfluenceMatrix(Mat2x2);
 
+#[derive(Debug, Clone, Copy)]
+pub struct TwoPlaneResidual {
+    pub vector:        VibroVector,
+    /// Вклады грузов на эту опору в порядке плоскостей.
+    pub contributions: [VibroVector; 2],
+}
+
 impl InfluenceMatrix {
     pub fn from_runs(runs: &TwoPlaneRuns) -> Result<Self, BalanceError> {
         Self::checked(trial_matrix(runs))
@@ -280,10 +287,30 @@ impl InfluenceMatrix {
         initial: [VibroVector; 2],
         installed: [impl IntoIterator<Item = TrialWeight>; 2],
     ) -> Result<[VibroVector; 2], BalanceError> {
-        let [first, second] = self.0.mul_vec(installed.map(sum_weights));
-        let [initial_first, initial_second] = initial.map(VibroVector::to_complex);
-        let predicted = [initial_first + first, initial_second + second].map(VibroVector::from_complex);
-        if predicted.iter().any(|vector| !vector.amplitude.is_finite()) {
+        Ok(self
+            .predict_residual_with_contributions(initial, installed)?
+            .map(|prediction| prediction.vector))
+    }
+
+    /// Прогноз по опорам с отдельными комплексными слагаемыми Aᵢ₁W₁ и Aᵢ₂W₂.
+    pub fn predict_residual_with_contributions(
+        self,
+        initial: [VibroVector; 2],
+        installed: [impl IntoIterator<Item = TrialWeight>; 2],
+    ) -> Result<[TwoPlaneResidual; 2], BalanceError> {
+        let [w1, w2] = installed.map(sum_weights);
+        let predicted = std::array::from_fn(|support| {
+            let [a1, a2] = self.0.data[support];
+            let [first, second] = [a1 * w1, a2 * w2];
+            TwoPlaneResidual {
+                vector:        VibroVector::from_complex(initial[support].to_complex() + (first + second)),
+                contributions: [first, second].map(VibroVector::from_complex),
+            }
+        });
+        if predicted
+            .iter()
+            .any(|prediction| !prediction.vector.amplitude.is_finite())
+        {
             return Err(BalanceError::NonFiniteResidual);
         }
         Ok(predicted)

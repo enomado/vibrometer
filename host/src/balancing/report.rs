@@ -42,6 +42,7 @@ use super::{
     ResidualPrediction,
     TwoPlaneBalance,
     TwoPlaneControl,
+    TwoPlaneResidualPrediction,
 };
 use crate::order_tracking::Channel;
 use crate::run_estimate::RunMeasurement;
@@ -186,7 +187,7 @@ impl OnePlaneControlResult {
 
 pub struct TwoPlaneControlResult {
     pub measured: TwoPlaneControl,
-    pub expected: Option<[ResidualPrediction; 2]>,
+    pub expected: Option<[TwoPlaneResidualPrediction; 2]>,
 }
 
 impl TwoPlaneControlResult {
@@ -358,8 +359,17 @@ pub fn two_plane_text(
                 Some(support),
                 &measurements.initial[i],
                 measured,
-                result.expected.map(|predictions| predictions[i]),
+                result.expected.map(|predictions| predictions[i].residual),
             );
+            if let Some(predictions) = result.expected {
+                for line in plane_contribution_lines(
+                    support,
+                    measurements.initial[i].vector.amplitude,
+                    predictions[i].contributions,
+                ) {
+                    writeln!(text, "{line}").unwrap();
+                }
+            }
         }
         write_installed_loads(&mut text, installed);
         if result.expected.is_none() {
@@ -587,6 +597,17 @@ pub fn residual_vector_text(vector: VibroVector, initial_amplitude: f64) -> Stri
     } else {
         amplitude
     }
+}
+
+pub fn plane_contribution_lines(
+    support: usize,
+    initial_amplitude: f64,
+    contributions: [VibroVector; 2],
+) -> impl Iterator<Item = String> {
+    contributions.into_iter().enumerate().map(move |(plane, vector)| {
+        let vector = residual_vector_text(vector, initial_amplitude);
+        format!("Вклад плоскости {} в 1× · опора {support} · {vector}", plane + 1)
+    })
 }
 
 pub fn amplitude_comparison_text(support: Option<usize>, comparison: &AmplitudeComparison) -> String {

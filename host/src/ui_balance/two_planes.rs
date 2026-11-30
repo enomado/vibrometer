@@ -4,12 +4,13 @@ use std::sync::Mutex;
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::balance::influence::InfluenceMatrix;
-use vibro_receiver::balancing::ResidualPrediction;
+use vibro_receiver::balancing::TwoPlaneResidualPrediction;
 use vibro_receiver::balancing::report::{
     CALIBRATION_LABELS,
     PREDICTION_HINT,
     TwoPlaneControlResult as ControlResult,
     matrix_conditioning_text,
+    plane_contribution_lines,
     two_plane_text,
 };
 use vibro_receiver::balancing::session::{
@@ -79,7 +80,9 @@ impl RunSlots {
     fn sources(&self, acquisition: Acquisition) -> [Option<(&RunRef, Channel)>; 2] {
         let first = self.first.assigned.as_ref();
         match acquisition {
-            Acquisition::Together => [Channel::Ch0, Channel::Ch1].map(|channel| first.map(|run| (run, channel))),
+            Acquisition::Together => {
+                [Channel::Ch0, Channel::Ch1].map(|channel| first.map(|run| (run, channel)))
+            }
             Acquisition::MoveSensor(channel) => {
                 [first, self.second.assigned.as_ref()].map(|run| run.map(|run| (run, channel)))
             }
@@ -408,13 +411,19 @@ impl Panel {
         {
             control = entry.runs.sources(self.acquisition).map(Some);
         }
-        let sources = self.calibration.each_ref().map(|slots| slots.sources(self.acquisition));
+        let sources = self
+            .calibration
+            .each_ref()
+            .map(|slots| slots.sources(self.acquisition));
         let assignments = CALIBRATION_LABELS
             .into_iter()
             .zip(sources)
             .chain([("Контрольный", control)]);
         let assigned = assignments.flat_map(|(role, sources)| {
-            sources.into_iter().flatten().map(move |(run, channel)| (role, run, channel))
+            sources
+                .into_iter()
+                .flatten()
+                .map(move |(run, channel)| (role, run, channel))
         });
         show_run_overlaps(ui, assigned);
         ui.label("Пробный груз ставьте только в указанной плоскости. Углы — от метки против вращения. Сохраняйте радиус установки в каждой плоскости.");
@@ -530,7 +539,8 @@ impl Panel {
                 },
             );
             if copy_selected {
-                ui.ctx().copy_text(report.operator_text(&self.history, &self.sessions));
+                ui.ctx()
+                    .copy_text(report.operator_text(&self.history, &self.sessions));
             }
         }
     }
@@ -707,7 +717,7 @@ impl Report {
         &self,
         ui: &mut egui::Ui,
         loads: &mut InstalledFields<2>,
-    ) -> Option<(Installed<2>, [ResidualPrediction; 2])> {
+    ) -> Option<(Installed<2>, [TwoPlaneResidualPrediction; 2])> {
         if ui.button(PREFILL_PREVIEW_LABEL).clicked() {
             let installed = self
                 .calibration
@@ -739,7 +749,13 @@ impl Report {
                     .zip(self.calibration.measurements.initial)
                     .enumerate()
                 {
-                    show_prediction_preview(prediction, ui, Some(i + 1), initial.vector.amplitude);
+                    let support = i + 1;
+                    let initial_amplitude = initial.vector.amplitude;
+                    show_prediction_preview(prediction.residual, ui, Some(support), initial_amplitude);
+                    for line in plane_contribution_lines(support, initial_amplitude, prediction.contributions)
+                    {
+                        ui.small(line);
+                    }
                 }
                 ui.button(TRANSFER_PREVIEW_LABEL)
                     .on_hover_text("Заменить грузы черновика списками из прогноза")
@@ -764,7 +780,7 @@ impl ShowControlResult for ControlResult {
     fn vectors(&self, support: usize) -> ControlVectors<'_> {
         ControlVectors {
             measured: &self.measured.runs[support],
-            expected: self.expected.map(|predictions| predictions[support]),
+            expected: self.expected.map(|predictions| predictions[support].residual),
         }
     }
 
@@ -780,7 +796,15 @@ impl ShowControlResult for ControlResult {
             .zip(expected)
             .enumerate()
         {
-            show_residual_comparison(ui, Some(i + 1), &initial, &run, expected);
+            let support = i + 1;
+            show_residual_comparison(ui, Some(support), &initial, &run, expected.map(|p| p.residual));
+            if let Some(prediction) = expected {
+                for line in
+                    plane_contribution_lines(support, initial.vector.amplitude, prediction.contributions)
+                {
+                    ui.small(line);
+                }
+            }
         }
         if self.expected.is_none() {
             ui.small(PREDICTION_HINT);

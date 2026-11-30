@@ -123,6 +123,13 @@ pub struct ResidualPrediction {
     pub spread: f64,
 }
 
+#[derive(Clone, Copy)]
+pub struct TwoPlaneResidualPrediction {
+    pub residual:      ResidualPrediction,
+    /// Вклады грузов на эту опору в порядке плоскостей.
+    pub contributions: [VibroVector; 2],
+}
+
 /// Груз в одной плоскости по начальному и пробному пускам.
 ///
 /// `trial.angle_rad` — угол пробного груза от метки против вращения.
@@ -293,16 +300,19 @@ impl TwoPlaneMeasurements {
         weights: [TrialWeight; 2],
         influence: InfluenceMatrix,
         installed: [&[TrialWeight]; 2],
-    ) -> Result<[ResidualPrediction; 2], BalanceError> {
-        let vectors = influence.predict_residual(
+    ) -> Result<[TwoPlaneResidualPrediction; 2], BalanceError> {
+        let predictions = influence.predict_residual_with_contributions(
             self.initial.map(|run| run.vector),
             installed.map(|loads| loads.iter().copied()),
         )?;
         let spreads = residual_prediction_spreads(&self.initial, &self.trials, weights, installed);
         Ok(std::array::from_fn(|i| {
-            ResidualPrediction {
-                vector: vectors[i],
-                spread: spreads[i],
+            TwoPlaneResidualPrediction {
+                residual:      ResidualPrediction {
+                    vector: predictions[i].vector,
+                    spread: spreads[i],
+                },
+                contributions: predictions[i].contributions,
             }
         }))
     }

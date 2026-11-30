@@ -5775,6 +5775,92 @@ mod tests {
     }
 
     #[test]
+    fn control_residual_plane_contributions() {
+        use vibro_analysis::balance::influence::InfluenceMatrix;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let acquisition = Acquisition::MoveSensor(Channel::Ch1);
+        let mut session = two_plane_rig::session_fixture(dir, acquisition);
+        // Два груза по 3,5 г под углами ±60° от 20° дают тот же суммарный вектор 3,5 г при 20°.
+        session.history.entries[1].installed[0] = vec![
+            Load::parse("3.5", "-40").unwrap(),
+            Load::parse("3.5", "80").unwrap(),
+        ];
+        let name = "Вклады грузов";
+        let file = dir.join(format!("balance-2planes-session--{name}.json"));
+        fs::write(file, serde_json::to_vec(&session).unwrap()).unwrap();
+
+        let recording = |run: &RunRef| run.recording_parquet(dir);
+        let matrix = InfluenceMatrix::from_components(session.influence).unwrap();
+        let calibration = session.setup.calibrate(Some(matrix), recording).unwrap();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .references()
+            .chain(session.history.runs().flat_map(RunRefs::refs))
+            .map(|run| recording(run).unwrap())
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.screen_height = 1600.0;
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_session(name);
+        let output = ui.frame(Vec::new());
+        let over = button_pos(&output, "Две плоскости", 0) + egui::vec2(200.0, 340.0);
+        ui.scroll_to(over, "Контрольный пуск 2");
+
+        // Амплитуды и фазы путей модели с учётом сдвига метки на 9°.
+        let oracle = [
+            [(525.0, 134.0_f64), (170.0, -14.0)],
+            [(192.5, -16.0), (260.0, 48.0)],
+        ];
+        for (index, entry) in session.history.entries.iter().enumerate() {
+            if index == 1 {
+                ui.scroll_at(over, 300.0);
+                ui.scroll_to(over, "Контрольный пуск 2");
+                ui.click("Контрольный пуск 2", 0);
+            }
+            let runs = entry.runs.measure(acquisition, recording).unwrap();
+            let result =
+                report::TwoPlaneControlResult::evaluate(&calibration, runs, Some(&entry.installed)).unwrap();
+            let output = ui.scroll_to(over, "Докоррекция в плоскости 2");
+            let shown: Vec<_> = text_shapes(&output)
+                .map(|shape| shape.galley.text())
+                .filter(|line| line.starts_with("Вклад плоскости "))
+                .collect();
+            let text = ui.copy_balance_result();
+            let predictions = result.expected.unwrap();
+            for (support, ((prediction, run), expected)) in
+                predictions.into_iter().zip(runs).zip(oracle).enumerate()
+            {
+                let initial = calibration.measurements.initial[support].vector;
+                let [first, second] = prediction.contributions.map(VibroVector::to_complex);
+                let sum = initial.to_complex() + first + second;
+                assert!((sum - prediction.residual.vector.to_complex()).norm() < 1e-9);
+                assert!((sum - run.vector.to_complex()).norm() < 0.1);
+                for (plane, (contribution, (amplitude, phase))) in
+                    prediction.contributions.into_iter().zip(expected).enumerate()
+                {
+                    let empty = entry.installed[plane].is_empty();
+                    let prefix = format!("Вклад плоскости {} в 1× · опора {} · ", plane + 1, support + 1);
+                    let line = text.lines().find(|line| line.starts_with(&prefix)).unwrap();
+                    assert!(shown.contains(&line), "{line} · показано {shown:?}");
+                    if empty {
+                        assert_eq!(contribution.amplitude, 0.0);
+                        assert!(!line.contains("фаза"), "{line}");
+                    } else {
+                        let expected = VibroVector::new(amplitude, phase.to_radians());
+                        assert!((contribution - expected).amplitude < 0.1, "{line}");
+                        assert!(line.ends_with(&format!("фаза {phase:.1}°")), "{line}");
+                    }
+                    assert_copied_residual(&text, &prefix, if empty { 0.0 } else { amplitude });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn copy_two_plane_control_history() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -7416,6 +7502,11 @@ mod tests {
             assert_shown_amplitudes(&output, "Прогноз 1× · опора 1 · ", &[154.11]);
             assert_shown_amplitudes(&output, "Прогноз 1× · опора 2 · ", &[337.96]);
             let preview = previewed_residuals(&output);
+            let contributions: Vec<_> = text_shapes(&output)
+                .map(|shape| shape.galley.text())
+                .filter(|line| line.starts_with("Вклад плоскости "))
+                .collect();
+            assert_eq!(contributions.len(), 4);
             ui.click(TRANSFER_PREVIEW_LABEL, 0);
             ui.scroll(TRANSFER_PREVIEW_LABEL, 200.0);
             ui.click("Прогноз остатка 1×", 0);
@@ -7425,6 +7516,9 @@ mod tests {
                 ui.view_run(first_control + i, rec.selection.clone());
                 ui.click("Назначить", first_control + i);
             }
+            let output = ui.frame(Vec::new());
+            let over = button_pos(&output, "Две плоскости", 0) + egui::vec2(200.0, 340.0);
+            ui.scroll_to(over, "Рассчитать");
             ui.click("Рассчитать", 0);
             let check_prediction = |text: &str| {
                 let expected: Vec<_> = text
@@ -7432,6 +7526,7 @@ mod tests {
                     .filter_map(|line| line.strip_prefix("Ожидаемый 1× · "))
                     .collect();
                 assert_eq!(expected, preview);
+                assert_copied_lines(text, &contributions);
             };
             ui.scroll("Рассчитать", -250.0);
             check_prediction(&ui.copy_balance_result());

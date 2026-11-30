@@ -954,7 +954,11 @@ fn print_two_plane_control(
             );
         }
         if let Some(expected) = prediction {
-            print_control_prediction(format_args!("опора {} · ", i + 1), expected[i], &control.runs[i]);
+            print_control_prediction(
+                format_args!("опора {} · ", i + 1),
+                expected[i].residual,
+                &control.runs[i],
+            );
         }
         let comparison = AmplitudeComparison::between(&runs.initial[i], &control.runs[i]);
         println!("Изменение 1× · опора {} · {comparison}", i + 1);
