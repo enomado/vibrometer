@@ -84,7 +84,8 @@ struct Cli {
     list_windows: bool,
 
     /// Показать 1× каждого полного оборота, расстояние до среднего IQ,
-    /// долю амплитуды после усреднения, сравнение половин окна и число оборотов вне допуска скорости.
+    /// долю амплитуды после усреднения, сравнение половин окна, число оборотов вне допуска скорости
+    /// и самую длинную последовательность оборотов с насыщением.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
 
@@ -387,6 +388,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 }
                 for segment in analysis.rejected_segments {
                     writeln!(out, "{num:>3}  {comment:<16}  {segment}")?;
+                }
+                if let Some(sequence) = RunRevolution::longest_saturated_sequence(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {sequence}")?;
                 }
                 if let Some(extrema) = RunRevolution::amplitude_extrema(&analysis.revolutions) {
                     for (label, revolution) in ["Минимум", "Максимум"].into_iter().zip(extrema) {
@@ -1420,6 +1424,35 @@ mod tests {
                 };
                 assert_eq!(distance, format!("{expected}{marker}"), "{row}");
             }
+        }
+    }
+
+    #[test]
+    fn run_longest_saturated_revolution_sequence_cli() {
+        const LABEL: &str = "Самая длинная последовательность с насыщением ADS1256";
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_saturated_revolution_sequences();
+        write_parquet(&dir.path().join("001.parquet"), &rec);
+
+        for (channel, sequence) in [
+            ("ch0", "оборотов 2 · 0.100000–0.140000 с"),
+            ("ch1", "оборотов 3 · 0.140000–0.200000 с"),
+        ] {
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--list-revolutions",
+                "--channel",
+                channel,
+                "1",
+            ])
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            let rows: Vec<_> = out.lines().filter(|line| line.contains(LABEL)).collect();
+            assert_eq!(rows, [format!("  1  {LABEL} · {sequence}")], "{out}");
         }
     }
 

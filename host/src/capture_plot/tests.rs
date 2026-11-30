@@ -1701,6 +1701,49 @@ fn run_saturated_revolution_count_panel() {
 }
 
 #[test]
+fn run_longest_saturated_revolution_sequence_on_chart() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_saturated_revolution_sequences());
+    let window = rec.selection.clone().unwrap();
+    let duration = seconds(rec.samples.last().unwrap().tick, rec.samples[0].tick);
+    let (mut app, _) = render(rec, false, &[]);
+
+    for (channel, header, revolutions, from, to) in [
+        (Channel::Ch0, "Обороты в оценке 1× · CH0 · 8", 2, 0.10, 0.14),
+        (Channel::Ch1, "Обороты в оценке 1× · CH1 · 8", 3, 0.14, 0.20),
+    ] {
+        app.chart.open_run(
+            crate::strip::RunPreview {
+                window: window.clone(),
+                channel,
+            },
+            duration,
+        );
+        let label = format!(
+            "Самая длинная последовательность с насыщением ADS1256 · оборотов {revolutions} · {from:.6}–{to:.6} с"
+        );
+        let output = render_app(&mut app, &[header, &label]);
+        assert_shown(&output, &label);
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(
+            estimate.focused_run_range,
+            Some(Selection {
+                t_from: from,
+                t_to:   to,
+            })
+        );
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, channel);
+        assert_eq!(app.chart.selection.as_ref(), Some(&window));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        assert_eq!(app.chart.locked_cursor_t, Some(from.midpoint(to)));
+        assert_eq!(
+            graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn run_adc_headroom_panel() {
     let rec = parquet_round_trip(&steady_rig::recording_with_adc_headroom());
     let window = rec.selection.clone().unwrap();

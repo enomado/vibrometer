@@ -343,6 +343,21 @@ pub struct RunRevolution {
     pub saturated_samples: SampleCount,
 }
 
+pub struct RunSaturatedRevolutionSequence {
+    pub bounds:  Selection,
+    revolutions: usize,
+}
+
+impl std::fmt::Display for RunSaturatedRevolutionSequence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Самая длинная последовательность с насыщением ADS1256 · оборотов {} · {:.6}–{:.6} с",
+            self.revolutions, self.bounds.t_from, self.bounds.t_to,
+        )
+    }
+}
+
 pub struct RunIqMeanAmplitudeRatio(Option<f64>);
 
 impl std::fmt::Display for RunIqMeanAmplitudeRatio {
@@ -460,6 +475,21 @@ impl std::fmt::Display for RunHalfWindowIq {
 }
 
 impl RunRevolution {
+    /// Список оценки содержит смежные полные обороты в порядке времени.
+    pub fn longest_saturated_sequence(revolutions: &[Self]) -> Option<RunSaturatedRevolutionSequence> {
+        // max_by_key берёт последний из равных. Обратный обход сохраняет раннюю группу.
+        let sequence = revolutions
+            .rsplit(|revolution| revolution.saturated_samples == SampleCount::ZERO)
+            .max_by_key(|sequence| sequence.len())?;
+        Some(RunSaturatedRevolutionSequence {
+            bounds:      Selection {
+                t_from: sequence.first()?.bounds.t_from,
+                t_to:   sequence.last().unwrap().bounds.t_to,
+            },
+            revolutions: sequence.len(),
+        })
+    }
+
     /// Средний вектор и список полных оборотов берутся из одной оценки канала.
     pub fn iq_mean_amplitude_ratio(revolutions: &[Self], mean: VibroVector) -> RunIqMeanAmplitudeRatio {
         let amplitude_sum: f64 = revolutions.iter().map(|rev| rev.vector.amplitude).sum();

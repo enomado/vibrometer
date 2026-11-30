@@ -123,6 +123,19 @@ pub(super) fn recording_with_run_saturated_revolutions() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Общий сценарий CLI и графика.
+pub(super) fn recording_with_saturated_revolution_sequences() -> Recording {
+    let mut rec = recording_with_run_saturated_revolutions();
+    // CH0: 5–6 и 8–9. CH1: 3–4 и 7–9, плюс отсчёты на неполных краях окна.
+    for revolution in [6, 8, 9] {
+        rec.samples[revolution * (FAST_REV as usize / SAMPLE_STEP)].ch0 = AdcCount(8_388_607);
+    }
+    for revolution in 7..=9 {
+        rec.samples[revolution * (FAST_REV as usize / SAMPLE_STEP)].ch1 = AdcCount(-8_388_608);
+    }
+    rec
+}
+
 #[allow(dead_code)] // Сценарий для CLI и графика.
 pub(super) fn recording_with_adc_headroom() -> Recording {
     let mut rec = continuous_plateaus(&[(11, FAST_REV, 1200.0, 0.6)]);

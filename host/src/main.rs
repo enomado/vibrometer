@@ -338,6 +338,14 @@ impl ViewedRunEstimate {
         .id_salt("run_estimate_revolutions")
         .show(ui, |ui| {
             let mut focused = None;
+            if let Some(sequence) = RunRevolution::longest_saturated_sequence(revolutions)
+                && ui
+                    .link(sequence.to_string())
+                    .on_hover_text("Показать границы последовательности на графике")
+                    .clicked()
+            {
+                focused = Some(sequence.bounds);
+            }
             ui.horizontal_wrapped(|ui| {
                 for (label, rpm) in [("Минимум", run.rpm_min), ("Максимум", run.rpm_max)] {
                     // Диапазон оценки вычислен по этому же списку полных оборотов.
