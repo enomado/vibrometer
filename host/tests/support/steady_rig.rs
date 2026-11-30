@@ -206,6 +206,22 @@ pub(super) fn recording_with_rpm_range() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий для analyze_phase.
+pub(super) fn recording_with_window_speed_change(first_period: u64, last_period: u64) -> Recording {
+    let middle_period = (first_period + last_period) / 2;
+    let mut rec = continuous_plateaus(&[
+        (18, first_period, 1200.0, 0.6),
+        (20, middle_period, 1200.0, 0.6),
+        (22, last_period, 1200.0, 0.6),
+    ]);
+    rec.filename = "001.parquet".into();
+    rec.selection = Some(Selection {
+        t_from: 0.145,
+        t_to:   1.10,
+    });
+    rec
+}
+
 #[allow(dead_code)] // Сценарий скоростного допуска панели балансировки.
 pub(super) fn recording_with_speed_excursion() -> Recording {
     // 3000 об/мин и короткий спад до ≈2927 об/мин. Средняя скорость
@@ -274,9 +290,10 @@ pub(super) fn speed_report_from_revolutions(rpm: impl Iterator<Item = f64> + Clo
     let max = rpm.clone().max_by(f64::total_cmp).unwrap();
     let count = rpm.clone().count();
     let mean = rpm.clone().sum::<f64>() / count as f64;
+    let change = rpm.clone().last().unwrap() - rpm.clone().next().unwrap();
     let cv = (rpm.map(|rpm| (rpm - mean).powi(2)).sum::<f64>() / count as f64).sqrt() / mean;
     format!(
-        "{mean:.1} ({min:.1}–{max:.1}) об/мин · {count} обор. · CV {:.2} %",
+        "{mean:.1} ({min:.1}–{max:.1}) об/мин · {count} обор. · CV {:.2} % · от начала к концу {change:+.1} об/мин",
         100.0 * cv
     )
 }

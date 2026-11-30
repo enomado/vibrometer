@@ -424,6 +424,7 @@ mod tests {
             rpm: Rpm::new(3000.0),
             rpm_min: Rpm::new(3000.0),
             rpm_max: Rpm::new(3000.0),
+            rpm_change: Rpm::ZERO,
             rpm_cv: 0.0,
             amplitude_std: iq_std,
             phase_std: None,

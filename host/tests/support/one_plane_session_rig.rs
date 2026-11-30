@@ -98,6 +98,37 @@ pub(super) fn write_fixture(dir: &Path) -> OnePlaneSession {
     write_fixture_with_second_load(dir, None)
 }
 
+// При 3000 об/мин полные обороты ограничены метками 2,25 + 20·n мс.
+pub(super) const PARTIAL_WINDOW_REPORT_EDGES: [&str; 3] = [
+    "Вне оценки 1× · в начале 7.250000 мс · в конце 8.750000 мс",
+    "Вне оценки 1× · в начале 9.250000 мс · в конце 10.750000 мс",
+    "Вне оценки 1× · в начале 13.250000 мс · в конце 14.750000 мс",
+];
+
+pub(super) fn write_partial_window_fixture(dir: &Path) -> OnePlaneSession {
+    let mut session = write_fixture(dir);
+    session.setup.initial.window = Selection {
+        t_from: 0.295,
+        t_to:   0.571,
+    };
+    session.setup.with_trial.window = Selection {
+        t_from: 0.313,
+        t_to:   0.553,
+    };
+    session.history.entries[1].runs.window = Selection {
+        t_from: 0.349,
+        t_to:   0.577,
+    };
+    session.history.selected = Some(ControlIndex(1));
+    let calibration = session
+        .setup
+        .calibrate(None, |run| run.measure_parquet(dir, session.setup.channel))
+        .unwrap();
+    session.influence = calibration.balance.influence.components();
+    write_session(dir, &session);
+    session
+}
+
 pub(super) fn write_fixture_with_second_load(dir: &Path, second_load: Option<Mass>) -> OnePlaneSession {
     let bias = Mass {
         grams: 0.08,

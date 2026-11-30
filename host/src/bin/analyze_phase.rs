@@ -605,6 +605,54 @@ mod tests {
     }
 
     #[test]
+    fn run_window_speed_change_matches_listed_revolutions() {
+        let dir = tempfile::tempdir().unwrap();
+        for (first, last, change) in [
+            (323_200, 320_000, 1),
+            (320_000, 323_200, -1),
+            (320_000, 320_000, 0),
+        ] {
+            let rec = steady_rig::recording_with_window_speed_change(first, last);
+            write_parquet(&dir.path().join(&rec.filename), &rec);
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--list-revolutions",
+            ])
+            .unwrap();
+            let mut output = Vec::new();
+            assert_eq!(run(cli, &mut output).unwrap(), ExitCode::SUCCESS);
+            let output = String::from_utf8(output).unwrap();
+            let listed_rpm: Vec<f64> = output
+                .lines()
+                .filter_map(|line| line.split_once("  оборот "))
+                .map(|(_, row)| {
+                    row.split(" · ")
+                        .nth(1)
+                        .unwrap()
+                        .strip_suffix(" об/мин")
+                        .unwrap()
+                        .parse()
+                        .unwrap()
+                })
+                .collect();
+            // Список печатается с тремя десятичными знаками, сводка — с одним.
+            let expected = listed_rpm.last().unwrap() - listed_rpm.first().unwrap();
+            assert_eq!(expected.partial_cmp(&0.0), Some(change.cmp(&0)));
+            let reported = output
+                .split_once(" · от начала к концу ")
+                .expect(&output)
+                .1
+                .split_once(" об/мин")
+                .unwrap()
+                .0;
+            assert_eq!(reported, format!("{expected:+.1}"), "{output}");
+        }
+    }
+
+    #[test]
     fn rejected_window_speed_report_in_cli() {
         let dir = tempfile::tempdir().unwrap();
         let rec = steady_rig::recording_with_selected_acceleration();

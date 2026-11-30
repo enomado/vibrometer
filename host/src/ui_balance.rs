@@ -908,10 +908,10 @@ fn run_row(
 
 fn show_run(ui: &mut egui::Ui, label: &str, run: &RunMeasurement) {
     let intervals = RunIqIntervals::from_measurement(run);
+    let speed = run.speed();
     ui.label(format!(
-        "{label} · 1× {:.2} LSB · {intervals:#} · {}",
-        run.vector.amplitude,
-        run.speed_report()
+        "{label} · 1× {:.2} LSB · {intervals:#} · {speed:#}",
+        run.vector.amplitude
     ))
     .on_hover_text(format!("{intervals}\nРазброс по оборотам · {run}"));
     ui.small(format!("Запас ADS1256 · {} LSB АЦП", run.adc_headroom.remaining_lsb()))
@@ -932,9 +932,10 @@ fn write_run_iq_intervals(
     }
     writeln!(
         text,
-        "  {}\n  Обороты · {}\n  {intervals}",
+        "  {}\n  Обороты · {}\n  {}\n  {intervals}",
         run.capture_report(),
         run.speed_report(),
+        run.partial_edges,
     )
     .unwrap();
     if let Some(warning) = run.iq_warning() {
@@ -1972,6 +1973,11 @@ mod tests {
             format!("  Обороты · {}", measured.speed_report()),
             "{source}"
         );
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("  {}", measured.partial_edges),
+            "{source}"
+        );
         assert_eq!(lines.next().unwrap(), format!("  {intervals}"), "{source}");
     }
 
@@ -2115,7 +2121,7 @@ mod tests {
                     let speed = steady_rig::speed_report_from_revolutions(
                         revolutions.iter().map(|rev| rev.rpm.as_f64()),
                     );
-                    assert!(!speed.ends_with("CV 0.00 %"));
+                    assert!(!speed.contains("CV 0.00 %"));
                     (format!("{role} · {}", run.source_label(channel)), speed)
                 })
                 .collect()
@@ -2127,6 +2133,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(shown.len(), expected.len(), "{shown:?}");
         for (line, (source, speed)) in shown.into_iter().zip(&expected) {
+            let (speed, _) = speed.split_once(" · от начала к концу ").unwrap();
             assert!(line.ends_with(speed), "{source} · ожидалось {speed:?} в {line:?}");
         }
 
@@ -2697,7 +2704,7 @@ mod tests {
     }
 
     #[test]
-    fn run_rpm_range_panel_uses_only_complete_revolutions() {
+    fn run_window_speed_change_panel_uses_only_complete_revolutions() {
         let dir = tempfile::tempdir().unwrap();
         let rec = steady_rig::recording_with_rpm_range();
         let path = dir.path().join(&rec.filename);
@@ -2721,6 +2728,9 @@ mod tests {
         assert_eq!((run.rpm_min.as_f64(), run.rpm_max.as_f64()), (min, max));
         assert!((run.rpm.as_f64() - mean).abs() < 1e-9);
         assert!((run.rpm_cv - cv).abs() < 1e-12);
+        let change = revolutions.last().unwrap().rpm.as_f64() - revolutions[0].rpm.as_f64();
+        assert_eq!(run.rpm_change.as_f64(), change);
+        assert!(change < 0.0);
         let edge = |time| {
             all_revolutions
                 .iter()
@@ -2743,9 +2753,10 @@ mod tests {
         let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
         ui.view_run(0, Some(window));
         let chart = ui.frame(Vec::new());
+        let chart_speed = format!("{speed} · от начала к концу {change:+.1} об/мин");
         assert!(text_shapes(&chart).any(|shape| {
             let text = shape.galley.text();
-            text.starts_with("1× ") && text.ends_with(&speed)
+            text.starts_with("1× ") && text.ends_with(&chart_speed)
         }));
 
         ui.click("Балансировка", 0);
@@ -5252,6 +5263,44 @@ mod tests {
     }
 
     #[test]
+    fn balance_partial_window_report_copied_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let session = session_rig::write_partial_window_fixture(dir);
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .runs()
+            .chain(session.history.runs())
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.open_session(session_rig::NAME);
+        let copied = ui.copy_balance_result();
+        let runs = [
+            ("Начальный пуск", &session.setup.initial),
+            ("Пробный пуск", &session.setup.with_trial),
+            ("Контрольный пуск", &session.history.entries[1].runs),
+        ];
+        for ((role, run), edges) in runs.into_iter().zip(session_rig::PARTIAL_WINDOW_REPORT_EDGES) {
+            let source = format!("{role} · {}", run.source_label(session.setup.channel));
+            let mut rows = copied.lines();
+            assert!(rows.any(|row| row == source), "{copied}");
+            assert!(
+                rows.take_while(|row| row.starts_with("  "))
+                    .any(|row| row.trim_start() == edges),
+                "{source} · ожидалось {edges}\n{copied}"
+            );
+        }
+        assert_eq!(copied.matches("Вне оценки 1×").count(), 3, "{copied}");
+        assert!(
+            !copied.contains(&session.history.entries[0].runs.filename),
+            "{copied}"
+        );
+    }
+
+    #[test]
     fn copied_control_installed_loads_one_plane() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
@@ -6950,7 +6999,7 @@ mod tests {
                     .take_while(|line| line.starts_with("  "))
                     .any(|line| {
                         line.starts_with("  Обороты · 3000.0 (3000.0–3000.0) об/мин")
-                            && line.ends_with("CV 0.00 %")
+                            && line.contains("CV 0.00 %")
                     })
             );
         }

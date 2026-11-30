@@ -186,11 +186,14 @@ impl std::error::Error for RunError {
 }
 
 /// Скорость по полным оборотам окна, включая окна, отклонённые по CV.
+/// Формат `{:#}` сокращает строку для списка назначений.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunSpeed {
     pub rpm:         Rpm,
     pub rpm_min:     Rpm,
     pub rpm_max:     Rpm,
+    /// Сглаженная скорость последнего полного оборота минус скорость первого.
+    pub rpm_change:  Rpm,
     pub revolutions: usize,
     pub rpm_cv:      f64,
 }
@@ -205,7 +208,11 @@ impl std::fmt::Display for RunSpeed {
             self.rpm_max.as_f64(),
             self.revolutions,
             self.rpm_cv * 100.0,
-        )
+        )?;
+        if !f.alternate() {
+            write!(f, " · от начала к концу {:+.1} об/мин", self.rpm_change.as_f64())?;
+        }
+        Ok(())
     }
 }
 
@@ -224,6 +231,7 @@ pub struct RunMeasurement {
     /// Границы сглаженных RPM по полным оборотам, вошедшим в оценку 1×.
     pub rpm_min:           Rpm,
     pub rpm_max:           Rpm,
+    pub rpm_change:        Rpm,
     /// Отношение СКО сглаженных RPM к среднему.
     pub rpm_cv:            f64,
     /// Разброс амплитуд отдельных оборотов, LSB при PGA 1.
@@ -358,11 +366,12 @@ impl RunMeasurement {
         self.speed().to_string()
     }
 
-    fn speed(&self) -> RunSpeed {
+    pub fn speed(&self) -> RunSpeed {
         RunSpeed {
             rpm:         self.rpm,
             rpm_min:     self.rpm_min,
             rpm_max:     self.rpm_max,
+            rpm_change:  self.rpm_change,
             revolutions: self.revolutions,
             rpm_cv:      self.rpm_cv,
         }
@@ -1059,6 +1068,7 @@ impl<'a> RunWindow<'a> {
 
     fn speed_summary(&self) -> RunSpeed {
         let first = self.points[0].rpm;
+        let last = self.points.last().unwrap().rpm;
         let (min, max) = self.points[1..].iter().fold((first, first), |(min, max), point| {
             (min.min(point.rpm), max.max(point.rpm))
         });
@@ -1066,6 +1076,7 @@ impl<'a> RunWindow<'a> {
             rpm:         Rpm::new(self.speed.mean),
             rpm_min:     Rpm::new(min),
             rpm_max:     Rpm::new(max),
+            rpm_change:  Rpm::new(last - first),
             revolutions: self.speed.n,
             rpm_cv:      self.speed.cv(),
         }
@@ -1181,6 +1192,7 @@ impl<'a> RunWindow<'a> {
             rpm: speed.rpm,
             rpm_min: speed.rpm_min,
             rpm_max: speed.rpm_max,
+            rpm_change: speed.rpm_change,
             rpm_cv: speed.rpm_cv,
             amplitude_std: (amps.m2.max(0.0) / dof).sqrt(),
             phase_std,

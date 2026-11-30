@@ -145,6 +145,43 @@ fn assert_run_iq_intervals(output: &str, source: &str, expected: &str) {
 }
 
 #[test]
+fn balance_partial_window_report_replay_and_direct() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let session = session_rig::write_partial_window_fixture(dir);
+    let replay = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME]));
+    let history = assert_success(cli(dir, &["replay-one-plane", session_rig::NAME, "--history"]));
+    let runs = [
+        ("Начальный пуск", &session.setup.initial, "010 · окно"),
+        ("Пробный пуск", &session.setup.with_trial, "011 · окно"),
+        (
+            "Контрольный пуск 2",
+            &session.history.entries[1].runs,
+            "013 · контрольный пуск",
+        ),
+    ];
+    for (_, run, _) in runs {
+        select_saved_window(dir, run);
+    }
+    let direct = assert_success(one_plane_cli(dir, "11", &["--channel", "ch1", "--control", "13"]));
+    for ((role, run, direct_label), edges) in runs.into_iter().zip(session_rig::PARTIAL_WINDOW_REPORT_EDGES) {
+        let saved_label = format!("{role} · {} · ", run.source_label(session.setup.channel));
+        for (output, label) in [
+            (&replay, saved_label.as_str()),
+            (&history, &saved_label),
+            (&direct, direct_label),
+        ] {
+            let row = output.lines().find(|row| row.starts_with(label)).expect(output);
+            assert!(row.contains(edges), "ожидалось {edges}\n{row}");
+        }
+    }
+    for (output, count) in [(&replay, 3), (&history, 4), (&direct, 3)] {
+        assert_eq!(output.matches("Вне оценки 1×").count(), count, "{output}");
+    }
+    assert!(!replay.contains("012.parquet"), "{replay}");
+}
+
+#[test]
 fn balance_run_iq_intervals_one_plane() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
