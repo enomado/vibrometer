@@ -66,6 +66,7 @@ use self::controls::{
     TRANSFER_PREVIEW_STATUS,
     new_session,
     recommended_load,
+    show_predicted_relative_reduction,
     show_prediction_preview,
     show_residual_comparison,
 };
@@ -1201,14 +1202,15 @@ impl Report {
             let prediction = balance.predict_control(initial, with_trial, *trial, &[load.weight()?])?;
             Ok((load, prediction))
         });
-        let initial = initial.vector;
         match predicted {
             Ok((load, prediction)) => {
+                let vector = initial.vector;
                 ui.label(format!(
                     "Начальный 1× · {}",
-                    residual_vector_text(initial, initial.amplitude)
+                    residual_vector_text(vector, vector.amplitude)
                 ));
-                show_prediction_preview(prediction, ui, None, initial.amplitude);
+                show_prediction_preview(prediction, ui, None, vector.amplitude);
+                show_predicted_relative_reduction(ui, None, initial, prediction);
                 ui.button(TRANSFER_PREVIEW_LABEL)
                     .on_hover_text("Заменить грузы черновика грузом из прогноза")
                     .clicked()
@@ -4894,34 +4896,32 @@ mod tests {
         assert_shown_amplitudes(&output, "Ожидаемый 1× · ", &[1000.0]);
     }
 
-    #[test]
-    fn balance_panel_predicts_candidate_weight_before_a_control_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let dir = dir.path();
-        let rig = Rig {
-            gain:       150.0,
-            sensor_deg: 70.0,
-            lag_deg:    35.0,
-        };
-        let unbalance = Mass {
-            grams:     4.0,
-            angle_deg: 200.0,
-        };
-        let trial = Mass {
-            grams:     3.0,
-            angle_deg: 60.0,
-        };
+    const PREVIEW_RIG: Rig = Rig {
+        gain:       150.0,
+        sensor_deg: 70.0,
+        lag_deg:    35.0,
+    };
+    const PREVIEW_UNBALANCE: Mass = Mass {
+        grams:     4.0,
+        angle_deg: 200.0,
+    };
+    const PREVIEW_TRIAL: Mass = Mass {
+        grams:     3.0,
+        angle_deg: 60.0,
+    };
+
+    fn one_plane_preview_panel(dir: &Path, initial_scatter: f64) -> Harness {
         let mut shared = Shared::new();
         for (name, masses, iq_amplitude) in [
-            ("010.parquet", &[unbalance][..], 24.0),
-            ("011.parquet", &[unbalance, trial][..], 12.0),
+            ("010.parquet", &[PREVIEW_UNBALANCE][..], initial_scatter),
+            ("011.parquet", &[PREVIEW_UNBALANCE, PREVIEW_TRIAL][..], 12.0),
         ] {
             let path = dir.join(name);
             let recording = phase_aligned_recording(8, name, 5, |psi| {
                 // Цикл отклонений −A, 0, +A повторяется каждые три оборота.
                 let turn = psi.div_euclid(TAU) as i64;
                 let delta = (turn.rem_euclid(3) - 1) as f64 * iq_amplitude;
-                [rig.displacement(masses, psi) + delta * psi.sin(), 0.0]
+                [PREVIEW_RIG.displacement(masses, psi) + delta * psi.sin(), 0.0]
             });
             write_parquet(&path, &recording);
             shared.recordings.push(load_recording(&path, None));
@@ -4940,6 +4940,13 @@ mod tests {
         ui.fill("Масса", "3");
         ui.fill("Угол", "60");
         ui.click("Рассчитать", 0);
+        ui
+    }
+
+    #[test]
+    fn balance_panel_predicts_candidate_weight_before_a_control_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = one_plane_preview_panel(dir.path(), 24.0);
         let report = ui.app.balance.report.as_ref().unwrap();
         assert_correction(report.calibration.balance.correction, 4.0, 20.0);
         assert!(report.control.is_none());
@@ -4965,15 +4972,15 @@ mod tests {
         ] {
             ui.fill(field, value);
             let output = ui.frame(Vec::new());
-            let masses = [unbalance, Mass { grams, angle_deg }];
-            let x = rig.displacement(&masses, 0.0);
-            let y = rig.displacement(&masses, TAU / 4.0);
+            let masses = [PREVIEW_UNBALANCE, Mass { grams, angle_deg }];
+            let x = PREVIEW_RIG.displacement(&masses, 0.0);
+            let y = PREVIEW_RIG.displacement(&masses, TAU / 4.0);
             let amplitude = x.hypot(y);
             assert_shown_amplitudes(&output, "Начальный 1× · ", &[600.0]);
             assert_shown_amplitudes(&output, "Прогноз 1× · ", &[amplitude]);
             // Модуль коэффициента начального пуска — расстояние от 1 до r.
-            let ratio = grams / trial.grams;
-            let angle = (angle_deg - trial.angle_deg).to_radians();
+            let ratio = grams / PREVIEW_TRIAL.grams;
+            let angle = (angle_deg - PREVIEW_TRIAL.angle_deg).to_radians();
             let radius =
                 initial_iq * (1.0 - ratio * angle.cos()).hypot(ratio * angle.sin()) + trial_iq * ratio;
             assert_prediction_interval(&output, interval_prefix, amplitude, radius);
@@ -4995,6 +5002,57 @@ mod tests {
         }));
         assert!(ui.app.balance.control.assigned.is_none());
         assert!(ui.app.balance.history.is_empty());
+    }
+
+    #[test]
+    fn one_plane_predicted_relative_reduction() {
+        let prefix = "Ожидаемое относительное снижение 1× · ";
+        for initial_scatter in [24.0, 800.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ui = one_plane_preview_panel(dir.path(), initial_scatter);
+            ui.click("Прогноз остатка 1×", 0);
+            ui.fill("Масса", "3.5");
+            // При угле 20° остаток равен 150 LSB на грамм отклонения от 4 г.
+            for (field, value, mass, angle, amplitude) in [
+                ("Угол", "20", 3.5, 20.0_f64, 75.0),
+                ("3.5", "4", 4.0, 20.0, 0.0),
+                ("4", "9", 9.0, 20.0, 750.0),
+                ("20", "200", 9.0, 200.0, 1950.0),
+            ] {
+                ui.fill(field, value);
+                let output = ui.frame(Vec::new());
+                let row = text_shapes(&output)
+                    .find_map(|shape| shape.galley.text().strip_prefix(prefix))
+                    .expect("диапазон ожидаемого снижения виден в прогнозе");
+                // В девяти полных оборотах шесть ненулевых отклонений от среднего.
+                let factor = (6.0_f64 / 8.0).sqrt();
+                let initial_radius = initial_scatter * factor;
+                if initial_radius >= 600.0 {
+                    assert_eq!(
+                        row,
+                        "диапазон не определён (нижняя граница начальной амплитуды равна нулю)"
+                    );
+                } else {
+                    let ratio = mass / 3.0;
+                    let angle = (angle - 60.0).to_radians();
+                    let radius = initial_radius * (1.0 + ratio * ratio - 2.0 * ratio * angle.cos()).sqrt()
+                        + 12.0 * factor * ratio;
+                    let low = 100.0 * (1.0 - (amplitude + radius) / (600.0 - initial_radius));
+                    let high = 100.0 * (1.0 - (amplitude - radius).max(0.0) / (600.0 + initial_radius));
+                    let (shown_low, shown_high) = row.strip_suffix(" %").unwrap().split_once('–').unwrap();
+                    let shown_low: f64 = shown_low.parse().unwrap();
+                    let shown_high: f64 = shown_high.parse().unwrap();
+                    assert!(
+                        (shown_low - low).abs() < 0.05 && (shown_high - high).abs() < 0.05,
+                        "{row}"
+                    );
+                    assert_eq!(shown_high < 0.0, mass == 9.0, "{row}");
+                }
+            }
+            ui.fill("9", "0");
+            assert!(text_shapes(&ui.frame(Vec::new())).all(|shape| !shape.galley.text().starts_with(prefix)));
+            assert!(ui.app.balance.control.assigned.is_none());
+        }
     }
 
     fn previewed_residuals(output: &egui::FullOutput) -> Vec<String> {

@@ -938,6 +938,23 @@ fn capture_unconfirmed_journal_duration_cli() {
 }
 
 #[test]
+fn capture_longest_unconfirmed_journal_range_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    for (rec, expected) in capture_rig::capture_longest_unconfirmed_journal_range_cases() {
+        write_parquet(&path, &rec);
+        let out = read_capture_summary(dir.path());
+        let rows: Vec<_> = out
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("  Самый длинный интервал без подтверждённого покрытия журнала · ")
+            })
+            .collect();
+        assert_eq!(rows, [expected], "{out}");
+    }
+}
+
+#[test]
 fn capture_summary_frame_gaps_keep_counts_separate_from_rdata_losses() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("001.parquet");

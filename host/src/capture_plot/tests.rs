@@ -1145,6 +1145,17 @@ fn capture_unconfirmed_journal_duration_panel() {
 }
 
 #[test]
+fn capture_longest_unconfirmed_journal_range_panel() {
+    for (rec, expected) in capture_rig::capture_longest_unconfirmed_journal_range_cases() {
+        let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+        assert_shown(
+            &output,
+            &format!("Самый длинный интервал без подтверждённого покрытия журнала · {expected}"),
+        );
+    }
+}
+
+#[test]
 fn capture_plot_epoch_interval_stats_matches_cli_rows() {
     let rec = parquet_round_trip(&recording_with_epoch_interval_stats());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);

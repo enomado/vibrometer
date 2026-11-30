@@ -400,6 +400,21 @@ pub(super) fn show_prediction_preview(
         .on_hover_text("Оценка по разбросу IQ отдельных оборотов начального и пробных пусков.");
 }
 
+pub(super) fn show_predicted_relative_reduction(
+    ui: &mut egui::Ui,
+    support: Option<usize>,
+    initial: &RunMeasurement,
+    prediction: ResidualPrediction,
+) {
+    let support = support.map_or_else(String::new, |support| format!("опора {support} · "));
+    let comparison = AmplitudeComparison::against_prediction(initial, prediction);
+    let range = comparison.relative_reduction_range();
+    ui.label(format!("Ожидаемое относительное снижение 1× · {support}{range}"))
+        .on_hover_text(
+            "Границы рассчитаны по крайним амплитудам начального пуска и прогноза. Отрицательное снижение соответствует росту.",
+        );
+}
+
 pub(super) fn show_residual_comparison(
     ui: &mut egui::Ui,
     support: Option<usize>,

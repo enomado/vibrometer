@@ -731,6 +731,39 @@ pub(super) fn capture_unconfirmed_journal_duration_cases() -> [(Recording, &'sta
 }
 
 #[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.
+pub(super) fn capture_longest_unconfirmed_journal_range_cases() -> [(Recording, String); 6] {
+    let [(partial, _), (full, _), (legacy, _)] = capture_unconfirmed_journal_duration_cases();
+    let mut leading = full.clone();
+    leading.capture.as_mut().unwrap().journal_coverage = Some(BASE + 40_000..END - 8000);
+    let mut trailing = partial.clone();
+    trailing.capture.as_mut().unwrap().journal_coverage = Some(BASE + 8000..END - 48_000);
+    let mut tied = partial.clone();
+    tied.capture.as_mut().unwrap().journal_coverage = Some(BASE + 8000..END - 32_000);
+    let interior = format!(
+        "тики {}–{} · 32000 тиков (0.002000000 с)",
+        BASE + 32_000,
+        BASE + 64_000
+    );
+    [
+        (
+            leading,
+            format!("тики {BASE}–{} · 40000 тиков (0.002500000 с)", BASE + 40_000),
+        ),
+        (partial, interior.clone()),
+        (
+            trailing,
+            format!("тики {}–{END} · 48000 тиков (0.003000000 с)", END - 48_000),
+        ),
+        (tied, interior),
+        (full, "0 тиков (0.000000000 с)".into()),
+        (
+            legacy,
+            format!("тики {BASE}–{} · 3832000 тиков (0.239500000 с)", BOUNDARY - 8000),
+        ),
+    ]
+}
+
+#[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.
 pub(super) fn assert_capture_pause_end<'a>(rows: impl Iterator<Item = &'a str>, omitted_transitions: u64) {
     let pause = BOUNDARY - 32_000;
     let gap_end = BOUNDARY - 16_000;

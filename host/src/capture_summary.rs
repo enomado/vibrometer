@@ -301,19 +301,51 @@ fn recording_duration_ticks(samples: &[Sample]) -> u64 {
         .map_or(0, |(first, last)| last.tick.saturating_sub(first.tick))
 }
 
-/// Дополнение непересекающихся диапазонов `CaptureSummary::confirmed_journal`.
+/// Дополнение упорядоченных непересекающихся диапазонов `CaptureSummary::confirmed_journal`.
+fn unconfirmed_journal_ranges<'a>(
+    samples: &[Sample],
+    confirmed_journal: &'a [Range<u64>],
+) -> impl Iterator<Item = Range<u64>> + use<'a> {
+    let first = samples.first().map_or(0, |sample| sample.tick);
+    let last = samples.last().map_or(first, |sample| sample.tick);
+    let starts = std::iter::once(first).chain(confirmed_journal.iter().map(|span| span.end));
+    let ends = confirmed_journal.iter().map(|span| span.start).chain([last]);
+    // Подтверждённый диапазон может включать последний сэмпл, а длительность
+    // записи измеряется между тиками крайних сэмплов.
+    starts
+        .zip(ends)
+        .map(move |(start, end)| start.max(first)..end.min(last))
+        .filter(|span| !span.is_empty())
+}
+
 /// В старой записи без журнала подтверждённых диапазонов нет.
 pub fn unconfirmed_journal_duration_label(samples: &[Sample], confirmed_journal: &[Range<u64>]) -> String {
-    let covered: u64 = samples.last().map_or(0, |last| {
-        // Верхняя граница диапазонов может включать последний сэмпл.
-        // Длительность записи измеряем между тиками крайних сэмплов.
-        confirmed_journal
-            .iter()
-            .map(|span| span.end.min(last.tick).saturating_sub(span.start))
-            .sum()
-    });
-    let unconfirmed = IntervalTicks(recording_duration_ticks(samples) - covered);
+    let unconfirmed = IntervalTicks(
+        unconfirmed_journal_ranges(samples, confirmed_journal)
+            .map(|span| span.end - span.start)
+            .sum(),
+    );
     format!("Время без подтверждённого покрытия журнала · {unconfirmed}")
+}
+
+pub fn longest_unconfirmed_journal_range_label(
+    samples: &[Sample],
+    confirmed_journal: &[Range<u64>],
+) -> String {
+    const TITLE: &str = "Самый длинный интервал без подтверждённого покрытия журнала";
+    match unconfirmed_journal_ranges(samples, confirmed_journal)
+        .max_by_key(|span| (span.end - span.start, Reverse(span.start)))
+    {
+        Some(span) => {
+            format!(
+                "{TITLE} · тики {}–{} · {}",
+                span.start,
+                span.end,
+                IntervalTicks(span.end - span.start),
+            )
+        }
+        None => format!("{TITLE} · {}", IntervalTicks(0)),
+    }
 }
 
 pub const VERIFIED_DURATION: &str = "Длительность подтверждённых участков";

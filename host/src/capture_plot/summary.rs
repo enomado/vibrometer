@@ -18,6 +18,7 @@ use vibro_receiver::capture_summary::{
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
     VerifiedRangeRow,
+    longest_unconfirmed_journal_range_label,
     loss_details,
     unconfirmed_journal_duration_label,
 };
@@ -223,6 +224,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {VERIFIED_DURATION} неизвестна"
         ));
         ui.label(unconfirmed_journal_duration_label(&view.samples, &[]));
+        ui.label(longest_unconfirmed_journal_range_label(&view.samples, &[]));
         ui.label(UNKNOWN_VERIFIED_COUNTS);
         ui.label(UNKNOWN_EPOCH_KEYPHASOR_COUNTS);
         return None;
@@ -235,6 +237,10 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         .id_salt("recording_integrity")
         .show(ui, |ui| {
             ui.label(unconfirmed_journal_duration_label(
+                &view.samples,
+                &summary.confirmed_journal,
+            ));
+            ui.label(longest_unconfirmed_journal_range_label(
                 &view.samples,
                 &summary.confirmed_journal,
             ));
