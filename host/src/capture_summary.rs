@@ -39,6 +39,7 @@ use crate::run_estimate::capture::{
     CaptureIssue,
     VerifiedCaptureRange,
     check_sample_order,
+    epoch_settings_conflicts,
     frame_gap_resumes,
     journal_cuts,
     journal_spans,
@@ -664,14 +665,15 @@ pub fn clip_capture_ticks(cut: &Range<u64>, recording: &RangeInclusive<u64>) -> 
 }
 
 pub struct Period<'a> {
-    epoch:        Option<CaptureEpoch>,
-    sample_rate:  SampleRateHz,
-    pga:          u8,
-    armed_at:     Option<u64>,
-    sample_ticks: Option<&'a RangeInclusive<u64>>,
-    sample_span:  Option<Range<u64>>,
-    sample_count: usize,
-    saturation:   [Saturation; 2],
+    epoch:             Option<CaptureEpoch>,
+    sample_rate:       SampleRateHz,
+    pga:               u8,
+    armed_at:          Option<u64>,
+    sample_ticks:      Option<&'a RangeInclusive<u64>>,
+    sample_span:       Option<Range<u64>>,
+    sample_count:      usize,
+    saturation:        [Saturation; 2],
+    settings_conflict: Option<CaptureIssue>,
 }
 
 impl Period<'_> {
@@ -735,7 +737,12 @@ impl Period<'_> {
         marks: &EpochKeyphasorStats,
         verified: Option<&VerifiedRanges>,
     ) -> String {
-        let label = self.label_with_keyphasor_count(marks);
+        use std::fmt::Write as _;
+
+        let mut label = self.label_with_keyphasor_count(marks);
+        if let Some(conflict) = &self.settings_conflict {
+            write!(label, " · {conflict}").unwrap();
+        }
         let duration = verified.map_or_else(
             || format!("{VERIFIED_DURATION} неизвестна"),
             |verified| verified.epoch_duration_label(intervals),
@@ -840,6 +847,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                     sample_span: None,
                     sample_count: 0,
                     saturation: [Saturation::default(); 2],
+                    settings_conflict: None,
                 },
             );
         }
@@ -857,6 +865,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
             (std::ptr::from_ref(&period.ticks), (ticks, stats))
         })
         .collect();
+    let conflicts = epoch_settings_conflicts(capture);
     let mut periods: Vec<_> = capture
         .periods
         .iter()
@@ -873,6 +882,7 @@ fn periods<'a>(capture: &'a RecordingCapture, samples: &[Sample]) -> Vec<Period<
                 sample_span: span.map(|(ticks, _)| ticks.clone()),
                 sample_count,
                 saturation,
+                settings_conflict: period.epoch.and_then(|epoch| conflicts.get(&epoch.0).cloned()),
             }
         })
         .collect();

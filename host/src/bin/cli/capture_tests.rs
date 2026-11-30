@@ -326,6 +326,18 @@ fn capture_epoch_verified_duration_cli() {
 }
 
 #[test]
+fn capture_epoch_settings_conflict_summary_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("001.parquet");
+    for conflict in [true, false] {
+        let rec = capture_rig::recording_for_epoch_settings_conflict_summary(conflict);
+        write_parquet(&path, &rec);
+        let output = read_capture_summary(dir.path());
+        capture_rig::assert_epoch_settings_conflict_rows(output.lines().map(str::trim), conflict);
+    }
+}
+
+#[test]
 fn capture_epoch_verified_sample_counts_cli() {
     let dir = tempfile::tempdir().unwrap();
     let rec = recording_with_epoch_verified_sample_counts();

@@ -1369,6 +1369,10 @@ impl<'a> RunWindow<'a> {
 
 #[cfg(test)]
 mod tests {
+    use vibro_protocol::{
+        CaptureEvent,
+        CaptureState,
+    };
     use vibro_types::SampleRateHz;
 
     use super::*;
@@ -1474,6 +1478,80 @@ mod tests {
         assert_eq!(auto.revolutions, first.revolutions);
         assert_eq!(auto.rpm, first.rpm);
         assert_eq!(auto.rpm_cv, first.rpm_cv);
+    }
+
+    #[test]
+    fn capture_epoch_settings_conflict_rejects_manual_window_and_skips_epoch_in_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adc-settings.parquet");
+        let [fast, slow] = steady_rig::plateau_windows();
+        let limits = RunLimits::default();
+        let cases = [Some((4, 2000)), Some((1, 3750)), Some((1, 2000)), None];
+        for admission in cases {
+            let mut rec = steady_rig::recording_with_two_capture_epochs();
+            let capture = rec.capture.as_mut().unwrap();
+            let first = &capture.periods[0];
+            let from_frames = CaptureSettings::from(first);
+            let epoch = first.epoch.unwrap();
+            let frame_tick = *first.ticks.start();
+            let CaptureEvent::Transition { tick: armed_at, .. } = capture.events.remove(0) else {
+                panic!("ожидался допуск DRDY первой эпохи перед записью");
+            };
+            let conflict = admission.and_then(|(pga, rate)| {
+                let sample_rate = SampleRateHz(rate);
+                capture.events.insert(
+                    0,
+                    CaptureEvent::Transition {
+                        tick:  armed_at,
+                        state: CaptureState::Armed {
+                            epoch,
+                            sample_rate,
+                            pga,
+                        },
+                    },
+                );
+                let from_journal = CaptureSettings { pga, sample_rate };
+                (from_frames != from_journal).then_some(CaptureIssue::EpochSettingsConflict {
+                    epoch,
+                    armed_at,
+                    frame_tick,
+                    from_frames,
+                    from_journal,
+                })
+            });
+            write_parquet(&path, &rec);
+            let rec = load_recording(&path, None);
+
+            let manual = measure_recording(&rec, Some(&fast), limits, [Channel::Ch0]);
+            let windows = find_steady_windows(&rec, limits).unwrap();
+            let ([auto], used) = measure_recording(&rec, None, limits, [Channel::Ch0]).unwrap();
+            let (rpm, amplitude, phase) = if let Some(conflict) = conflict {
+                let error = manual.unwrap_err();
+                assert!(matches!(&error, RunError::Capture { issue, .. } if issue == &conflict));
+                let (pga, rate) = admission.unwrap();
+                assert!(error.to_string().contains(&format!(
+                    "расхождение настроек эпохи 1 · кадры с тика {frame_tick}, PGA ×1, 2000 Гц · допуск DRDY на тике {armed_at}, PGA ×{pga}, {rate} Гц"
+                )));
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].bounds, slow);
+                assert_eq!(used, slow);
+                (1500.0, 700.0, -0.4)
+            } else {
+                let ([manual], bounds) = manual.unwrap();
+                assert_eq!(bounds, fast);
+                assert_eq!(manual.capture_integrity, CaptureIntegrity::Verified);
+                assert_eq!(manual.vector, auto.vector);
+                assert_eq!(windows.len(), 2);
+                assert_eq!(windows[0].bounds, fast);
+                assert_eq!(windows[1].bounds, slow);
+                assert_eq!(used, fast);
+                (3000.0, 1200.0, 0.6)
+            };
+            assert_eq!(auto.capture_integrity, CaptureIntegrity::Verified);
+            assert!((auto.rpm.as_f64() - rpm).abs() < 0.01);
+            assert!((auto.vector.amplitude - amplitude).abs() < 0.2);
+            assert!((auto.vector.phase - phase).abs() < 0.001);
+        }
     }
 
     #[test]

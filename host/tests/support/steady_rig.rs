@@ -6,6 +6,7 @@ use vibro_protocol::{
     CaptureEvent,
     CaptureLoss,
     CaptureLossKind,
+    CaptureState,
     Sample,
 };
 use vibro_types::{
@@ -43,6 +44,40 @@ pub(super) fn recording_with_two_plateaus() -> Recording {
         (BASE..=FAST_END, FAST_REV, 1200.0, 0.6),
         (SLOW_START..=END, SLOW_REV, 700.0, -0.4),
     ])
+}
+
+#[allow(dead_code)] // Сценарий проверки оценщика по журналу захвата.
+pub(super) fn recording_with_two_capture_epochs() -> Recording {
+    let mut rec = recording_with_two_plateaus();
+    let capture = rec.capture.as_mut().unwrap();
+    let first = &mut capture.periods[0];
+    first.ticks = BASE..=FAST_END;
+    capture.events.insert(
+        0,
+        CaptureEvent::Transition {
+            tick:  BASE - SAMPLE_STEP as u64,
+            state: CaptureState::Armed {
+                epoch:       first.epoch.unwrap(),
+                sample_rate: first.sample_rate,
+                pga:         first.pga,
+            },
+        },
+    );
+    let second = ReceivedPeriod {
+        epoch: Some(CaptureEpoch(2)),
+        ticks: SLOW_START..=END,
+        ..first.clone()
+    };
+    capture.events.push(CaptureEvent::Transition {
+        tick:  SLOW_START,
+        state: CaptureState::Armed {
+            epoch:       second.epoch.unwrap(),
+            sample_rate: second.sample_rate,
+            pga:         second.pga,
+        },
+    });
+    capture.periods.push(second);
+    rec
 }
 
 #[allow(dead_code)] // Сценарий проверки строк оценки на графике.

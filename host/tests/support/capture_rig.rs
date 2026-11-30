@@ -92,6 +92,51 @@ pub(super) fn recording_with_run_sample_rate() -> (Recording, Selection) {
     (rec, late)
 }
 
+#[allow(dead_code)] // Общий сценарий для сводок в панели и CLI.
+pub(super) fn recording_for_epoch_settings_conflict_summary(conflict: bool) -> Recording {
+    let mut rec = recording_with_gain_change();
+    let capture = rec.capture.as_mut().unwrap();
+    if conflict {
+        capture.events.push(CaptureEvent::Transition {
+            tick:  BASE - 8000,
+            state: CaptureState::Armed {
+                epoch:       CaptureEpoch(1),
+                sample_rate: SampleRateHz(3750),
+                pga:         4,
+            },
+        });
+    }
+    capture.events.push(CaptureEvent::Transition {
+        tick:  BOUNDARY,
+        state: CaptureState::Armed {
+            epoch:       CaptureEpoch(2),
+            sample_rate: SampleRateHz(1000),
+            pga:         8,
+        },
+    });
+    rec
+}
+
+#[allow(dead_code)] // Общая проверка строк панели и CLI.
+pub(super) fn assert_epoch_settings_conflict_rows<'a>(rows: impl Iterator<Item = &'a str>, conflict: bool) {
+    let mut rows = rows.filter(|row| row.starts_with("Эпоха "));
+    let first = rows.next().unwrap();
+    let second = rows.next().unwrap();
+    assert!(rows.next().is_none());
+    assert!(first.starts_with("Эпоха 1 · PGA ×2 · 2000 Гц"), "{first}");
+    assert!(second.starts_with("Эпоха 2 · PGA ×8 · 1000 Гц"), "{second}");
+    assert!(!second.contains("расхождение настроек эпохи"), "{second}");
+    if conflict {
+        let armed_at = BASE - 8000;
+        assert!(first.contains(&format!(
+            "расхождение настроек эпохи 1 · кадры с тика {BASE}, PGA ×2, 2000 Гц · допуск DRDY на тике {armed_at}, PGA ×4, 3750 Гц"
+        )), "{first}");
+    } else {
+        assert!(!first.contains("расхождение настроек эпохи"), "{first}");
+        assert!(first.contains("интервал до первого сэмпла неизвестен"), "{first}");
+    }
+}
+
 pub(super) fn recording_with_epoch_losses() -> Recording {
     let mut rec = recording_with_gain_change();
     let end_first = BOUNDARY - 8000;

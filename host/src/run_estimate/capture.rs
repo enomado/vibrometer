@@ -1,4 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{
+    BTreeMap,
+    HashSet,
+};
 use std::fmt;
 use std::ops::{
     Range,
@@ -85,6 +88,13 @@ pub enum CaptureIssue {
         previous_sample_tick: u64,
         next_sample_tick:     u64,
     },
+    EpochSettingsConflict {
+        epoch:        CaptureEpoch,
+        armed_at:     u64,
+        frame_tick:   u64,
+        from_frames:  CaptureSettings,
+        from_journal: CaptureSettings,
+    },
     MissingPeriod,
     Loss(CaptureLoss),
     FrameGap(ReceivedFrameGap),
@@ -129,6 +139,23 @@ impl fmt::Display for CaptureIssue {
                 write!(
                     f,
                     "смена эпохи или настроек, первый сэмпл нового периода на тике {next_sample_tick}"
+                )
+            }
+            Self::EpochSettingsConflict {
+                epoch,
+                armed_at,
+                frame_tick,
+                from_frames,
+                from_journal,
+            } => {
+                write!(
+                    f,
+                    "расхождение настроек эпохи {} · кадры с тика {frame_tick}, PGA ×{}, {} Гц · допуск DRDY на тике {armed_at}, PGA ×{}, {} Гц",
+                    epoch.0,
+                    from_frames.pga,
+                    from_frames.sample_rate,
+                    from_journal.pga,
+                    from_journal.sample_rate
                 )
             }
             Self::MissingPeriod => write!(f, "окно не покрыто одним периодом захвата"),
@@ -276,6 +303,7 @@ impl CaptureIssue {
             Self::MissingPeriod | Self::ZeroSampleRate => {
                 f.write_str("Выберите окно между сэмплами одного периода с известной частотой захвата.")
             }
+            Self::EpochSettingsConflict { .. } => f.write_str("Выберите окно в другой эпохе захвата."),
             Self::IncompleteJournal { coverage: None } => {
                 f.write_str("Выберите запись с подтверждённым журналом захвата.")
             }
@@ -334,6 +362,11 @@ pub(super) fn validate_capture(
             coverage: capture.journal_coverage.clone(),
         });
     }
+    if let Some(epoch) = period.epoch
+        && let Some(issue) = epoch_settings_conflicts(capture).remove(&epoch.0)
+    {
+        return Err(issue);
+    }
 
     let max_step = max_sample_step(period.sample_rate).ok_or(CaptureIssue::ZeroSampleRate)?;
     for pair in rec.samples.windows(2) {
@@ -356,6 +389,49 @@ pub(super) fn validate_capture(
         }
     }
     Ok((period.into(), CaptureIntegrity::Verified))
+}
+
+/// Расхождение хотя бы в одном периоде ставит под сомнение всю эпоху.
+/// Допуск может быть сохранён как переход перед началом записи.
+pub(crate) fn epoch_settings_conflicts(capture: &RecordingCapture) -> BTreeMap<u32, CaptureIssue> {
+    let admissions: BTreeMap<_, _> = capture
+        .events
+        .iter()
+        .filter_map(|event| {
+            match *event {
+                CaptureEvent::Transition {
+                    tick,
+                    state:
+                        CaptureState::Armed {
+                            epoch,
+                            sample_rate,
+                            pga,
+                        },
+                } => Some((epoch.0, (tick, CaptureSettings { pga, sample_rate }))),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut conflicts = BTreeMap::new();
+    for period in &capture.periods {
+        let from_frames = CaptureSettings::from(period);
+        if let Some(epoch) = period.epoch
+            && let Some(&(armed_at, from_journal)) = admissions.get(&epoch.0)
+            && !period.ticks.is_empty()
+            && from_frames != from_journal
+        {
+            conflicts
+                .entry(epoch.0)
+                .or_insert(CaptureIssue::EpochSettingsConflict {
+                    epoch,
+                    armed_at,
+                    frame_tick: *period.ticks.start(),
+                    from_frames,
+                    from_journal,
+                });
+        }
+    }
+    conflicts
 }
 
 fn max_sample_step(sample_rate: SampleRateHz) -> Option<f64> {
@@ -458,10 +534,13 @@ fn verified_segments_with_cuts<'a>(
     let bounds = coverage.start.max(first.tick)..coverage.end.min(search_end);
     let cuts = capture_cuts(capture, bounds.end);
     let continuous_spans = journal_spans(&cuts, bounds);
+    let conflicts = epoch_settings_conflicts(capture);
 
     let mut segments = Vec::new();
     for (period, bounds) in period_spans(&capture.periods) {
-        if max_sample_step(period.sample_rate).is_none() {
+        if period.epoch.is_some_and(|epoch| conflicts.contains_key(&epoch.0))
+            || max_sample_step(period.sample_rate).is_none()
+        {
             continue;
         }
         let first_span = continuous_spans.partition_point(|span| span.end <= bounds.start);

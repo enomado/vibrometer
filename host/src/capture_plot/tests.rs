@@ -1078,6 +1078,18 @@ fn capture_epoch_verified_duration_panel() {
 }
 
 #[test]
+fn capture_epoch_settings_conflict_summary_panel() {
+    for conflict in [true, false] {
+        let rec = capture_rig::recording_for_epoch_settings_conflict_summary(conflict);
+        let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+        capture_rig::assert_epoch_settings_conflict_rows(
+            text_shapes(&output).map(|shape| shape.galley.text()),
+            conflict,
+        );
+    }
+}
+
+#[test]
 fn capture_epoch_verified_sample_counts_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_verified_sample_counts());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
