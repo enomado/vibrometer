@@ -343,6 +343,23 @@ pub struct RunRevolution {
     pub saturated_samples: SampleCount,
 }
 
+pub struct RunRpmOutOfBandCounts {
+    below: usize,
+    above: usize,
+}
+
+impl std::fmt::Display for RunRpmOutOfBandCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Полные обороты вне допуска ±{:.0} % от средней скорости окна · ниже {} · выше {}",
+            100.0 * MAX_BALANCE_RPM_CHANGE,
+            self.below,
+            self.above,
+        )
+    }
+}
+
 /// Изменение сглаженной скорости от первого оборота пары ко второму.
 pub struct RunRpmStep {
     pub bounds: Selection,
@@ -415,6 +432,21 @@ impl std::fmt::Display for RunHalfWindowIq {
 }
 
 impl RunRevolution {
+    /// Средняя скорость берётся из оценки по этому же списку полных оборотов.
+    /// Границы допуска включены.
+    pub fn rpm_out_of_band_counts(revolutions: &[Self], mean: Rpm) -> RunRpmOutOfBandCounts {
+        let mean = mean.as_f64();
+        let tolerance = mean * MAX_BALANCE_RPM_CHANGE;
+        let (lower, upper) = (mean - tolerance, mean + tolerance);
+        let mut counts = RunRpmOutOfBandCounts { below: 0, above: 0 };
+        for revolution in revolutions {
+            let rpm = revolution.rpm.as_f64();
+            counts.below += usize::from(rpm < lower);
+            counts.above += usize::from(rpm > upper);
+        }
+        counts
+    }
+
     /// Сравниваем равные половины хронологического списка. Средний оборот
     /// нечётного окна остаётся в общей оценке, но не входит в сравнение.
     pub fn half_window_iq(revolutions: &[Self]) -> Option<RunHalfWindowIq> {

@@ -365,6 +365,7 @@ impl ViewedRunEstimate {
                     focused = Some(revolution.bounds.clone());
                 }
             });
+            ui.label(RunRevolution::rpm_out_of_band_counts(revolutions, run.rpm).to_string());
             if let Some(extrema) = RunRevolution::amplitude_extrema(revolutions) {
                 for (label, revolution) in ["Минимум", "Максимум"].into_iter().zip(extrema) {
                     if ui

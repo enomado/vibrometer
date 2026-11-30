@@ -19,6 +19,7 @@ use vibro_receiver::capture_summary::{
     VERIFIED_RANGES_TITLE,
     VerifiedRangeRow,
     loss_details,
+    unconfirmed_journal_duration_label,
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::Selection;
@@ -221,6 +222,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
         ui.label(format!(
             "{TITLE} · покрытие журнала неизвестно · число потерь неизвестно · {VERIFIED_DURATION} неизвестна"
         ));
+        ui.label(unconfirmed_journal_duration_label(&view.samples, &[]));
         ui.label(UNKNOWN_VERIFIED_COUNTS);
         ui.label(UNKNOWN_EPOCH_KEYPHASOR_COUNTS);
         return None;
@@ -232,6 +234,10 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     egui::CollapsingHeader::new(format!("{TITLE} · {coverage}"))
         .id_salt("recording_integrity")
         .show(ui, |ui| {
+            ui.label(unconfirmed_journal_duration_label(
+                &view.samples,
+                &summary.confirmed_journal,
+            ));
             let mut boundary = None;
             if capture.ended_by_disconnect && !view.samples.is_empty() {
                 let mark = CaptureMark::disconnect(&recording_ticks);

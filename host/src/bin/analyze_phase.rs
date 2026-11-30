@@ -83,7 +83,8 @@ struct Cli {
     #[arg(long)]
     list_windows: bool,
 
-    /// Показать 1× каждого полного оборота, расстояние до среднего IQ и сравнение половин окна.
+    /// Показать 1× каждого полного оборота, расстояние до среднего IQ,
+    /// сравнение половин окна и число оборотов вне допуска скорости.
     #[arg(long, conflicts_with = "list_windows")]
     list_revolutions: bool,
 
@@ -374,6 +375,11 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                     writeln!(out, "{num:>3}  {comment:<16}  {row}")?;
                     if let Some(warning) = row.run.iq_warning() {
                         writeln!(out, "{num:>3}  {warning}")?;
+                    }
+                    if cli.list_revolutions {
+                        let counts =
+                            RunRevolution::rpm_out_of_band_counts(&analysis.revolutions, row.run.rpm);
+                        writeln!(out, "{num:>3}  {counts}")?;
                     }
                 }
                 for segment in analysis.rejected_segments {
@@ -1069,6 +1075,86 @@ mod tests {
         // Каждая напечатанная скорость и сама разность округлены до 0,001 об/мин.
         assert!((reported.parse::<f64>().unwrap() - change).abs() < 0.0015);
         assert_eq!(steps.next(), None);
+    }
+
+    #[test]
+    fn run_rpm_out_of_band_counts_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = steady_rig::recording_with_rpm_out_of_band_counts();
+        let wide = Selection {
+            t_from: 0.550,
+            t_to:   1.655,
+        };
+        for (revolutions, below, above) in [(52, 5, 3), (54, 6, 4)] {
+            write_parquet(&dir.path().join(&rec.filename), &rec);
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--list-revolutions",
+            ])
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            let rows: Vec<_> = out
+                .lines()
+                .filter_map(|line| line.strip_prefix("  1  оборот "))
+                .map(|row| {
+                    let (times, rest) = row.split_once(" с · ").unwrap();
+                    let (from, to) = times.split_once('–').unwrap();
+                    let (rpm, _) = rest.split_once(" об/мин · ").unwrap();
+                    (
+                        from.parse::<f64>().unwrap(),
+                        to.parse::<f64>().unwrap(),
+                        rpm.parse::<f64>().unwrap(),
+                    )
+                })
+                .collect();
+            let window = rec.selection.as_ref().unwrap();
+            assert_eq!(rows.len(), revolutions, "{out}");
+            assert!(rows.first().unwrap().0 > window.t_from, "{out}");
+            assert!(rows.last().unwrap().1 < window.t_to, "{out}");
+            let mean = rows.iter().map(|row| row.2).sum::<f64>() / rows.len() as f64;
+            assert_eq!(
+                rows.iter().filter(|row| row.2 < 0.99 * mean).count(),
+                below,
+                "{out}"
+            );
+            assert_eq!(
+                rows.iter().filter(|row| row.2 > 1.01 * mean).count(),
+                above,
+                "{out}"
+            );
+            let label = "  1  Полные обороты вне допуска ±1 % от средней скорости окна";
+            let counts: Vec<_> = out.lines().filter_map(|line| line.strip_prefix(label)).collect();
+            assert_eq!(counts, [format!(" · ниже {below} · выше {above}")], "{out}");
+            rec.selection = Some(wide.clone());
+        }
+    }
+
+    #[test]
+    fn run_rpm_out_of_band_counts_accepts_both_limits() {
+        let rec = steady_rig::recording_with_rpm_out_of_band_counts();
+        let (_, _, mut revolutions) = measure_recording_with_revolutions(
+            &rec,
+            rec.selection.as_ref(),
+            RunLimits::default(),
+            Channel::Ch0,
+        )
+        .unwrap();
+        let revolutions = &mut revolutions[..5];
+        for (revolution, rpm) in revolutions
+            .iter_mut()
+            .zip([2969.999, 2970.0, 3000.0, 3030.0, 3030.001])
+        {
+            revolution.rpm = Rpm::new(rpm);
+        }
+        assert_eq!(
+            RunRevolution::rpm_out_of_band_counts(revolutions, Rpm::new(3000.0)).to_string(),
+            "Полные обороты вне допуска ±1 % от средней скорости окна · ниже 1 · выше 1"
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ use vibro_receiver::capture_summary::{
     VERIFIED_DURATION,
     VERIFIED_RANGES_TITLE,
     loss_details,
+    unconfirmed_journal_duration_label,
 };
 use vibro_receiver::recording_file::{
     Recording,
@@ -31,12 +32,18 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
             out,
             "  Журнал захвата отсутствует · покрытие журнала неизвестно · число потерь неизвестно"
         )?;
+        writeln!(out, "  {}", unconfirmed_journal_duration_label(&rec.samples, &[]))?;
         writeln!(out, "  {UNKNOWN_FRAME_GAPS}")?;
         writeln!(out, "  {UNKNOWN_EPOCH_KEYPHASOR_COUNTS}")?;
         return write_unknown_ranges(out, "в записи нет журнала захвата");
     };
     let summary = CaptureSummary::new(capture, &rec.samples);
     writeln!(out, "  {}", summary.coverage_title())?;
+    writeln!(
+        out,
+        "  {}",
+        unconfirmed_journal_duration_label(&rec.samples, &summary.confirmed_journal)
+    )?;
     if !summary.confirmed_journal.is_empty() {
         writeln!(out, "  Подтверждённые тики журнала (верхняя граница исключена)")?;
         for span in &summary.confirmed_journal {

@@ -269,11 +269,7 @@ impl<'a> CaptureSummary<'a> {
             .iter()
             .map(|range| range.ticks.end() - range.ticks.start())
             .sum();
-        let recording_duration_ticks = self
-            .samples
-            .first()
-            .zip(self.samples.last())
-            .map_or(0, |(first, last)| last.tick.saturating_sub(first.tick));
+        let recording_duration_ticks = recording_duration_ticks(self.samples);
         let inside = ranges.iter().map(|range| range.sample_count).sum();
         let rows = ranges
             .into_iter()
@@ -296,6 +292,28 @@ impl<'a> CaptureSummary<'a> {
             outside: self.samples.len() - inside,
         })
     }
+}
+
+fn recording_duration_ticks(samples: &[Sample]) -> u64 {
+    samples
+        .first()
+        .zip(samples.last())
+        .map_or(0, |(first, last)| last.tick.saturating_sub(first.tick))
+}
+
+/// Дополнение непересекающихся диапазонов `CaptureSummary::confirmed_journal`.
+/// В старой записи без журнала подтверждённых диапазонов нет.
+pub fn unconfirmed_journal_duration_label(samples: &[Sample], confirmed_journal: &[Range<u64>]) -> String {
+    let covered: u64 = samples.last().map_or(0, |last| {
+        // Верхняя граница диапазонов может включать последний сэмпл.
+        // Длительность записи измеряем между тиками крайних сэмплов.
+        confirmed_journal
+            .iter()
+            .map(|span| span.end.min(last.tick).saturating_sub(span.start))
+            .sum()
+    });
+    let unconfirmed = IntervalTicks(recording_duration_ticks(samples) - covered);
+    format!("Время без подтверждённого покрытия журнала · {unconfirmed}")
 }
 
 pub const VERIFIED_DURATION: &str = "Длительность подтверждённых участков";

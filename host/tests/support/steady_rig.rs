@@ -404,6 +404,25 @@ pub(super) fn recording_with_largest_rpm_step() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_rpm_out_of_band_counts() -> Recording {
+    let mut rec = continuous_plateaus(&[
+        (24, FAST_REV, 1200.0, 0.6),
+        (6, 328_000, 1200.0, 0.6),
+        (45, FAST_REV, 1200.0, 0.6),
+        (7, 312_000, 1200.0, 0.6),
+        (24, FAST_REV, 1200.0, 0.6),
+    ]);
+    rec.filename = "001.parquet".into();
+    // Обрезаем один оборот на спаде и один на подскоке. Оба
+    // пересекают границы допуска, если включить их целиком.
+    rec.selection = Some(Selection {
+        t_from: 0.575,
+        t_to:   1.630,
+    });
+    rec
+}
+
 #[allow(dead_code)] // Сценарий для тестов общего оценщика.
 pub(super) fn recording_with_speed_excursion_and_short_plateau() -> Recording {
     recording_with_speed_excursion_and_short_plateau_at(FAST_REV)

@@ -1129,6 +1129,22 @@ fn capture_pause_totals_panel() {
 }
 
 #[test]
+fn capture_unconfirmed_journal_duration_panel() {
+    for (rec, expected) in capture_rig::capture_unconfirmed_journal_duration_cases() {
+        let (_, output) = render(parquet_round_trip(&rec), false, &[SUMMARY_TITLE]);
+        let rows: Vec<_> = text_shapes(&output)
+            .filter_map(|shape| {
+                shape
+                    .galley
+                    .text()
+                    .strip_prefix("Время без подтверждённого покрытия журнала · ")
+            })
+            .collect();
+        assert_eq!(rows, [expected]);
+    }
+}
+
+#[test]
 fn capture_plot_epoch_interval_stats_matches_cli_rows() {
     let rec = parquet_round_trip(&recording_with_epoch_interval_stats());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
@@ -1488,6 +1504,32 @@ fn run_rpm_extrema_navigation() {
                 .all(|(rect, [top, _])| rect.x_range().contains(top.x))
         );
     }
+}
+
+#[test]
+fn run_rpm_out_of_band_counts_panel() {
+    let rec = parquet_round_trip(&steady_rig::recording_with_rpm_out_of_band_counts());
+    let window = rec.selection.clone().unwrap();
+    let duration = seconds(rec.samples.last().unwrap().tick, rec.samples[0].tick);
+    let (app, output) = render_with_chart(rec, false, &["Обороты в оценке 1×"], |chart| {
+        chart.open_run(
+            crate::strip::RunPreview {
+                window,
+                channel: Channel::Ch0,
+            },
+            duration,
+        );
+    });
+    let (run, _) = app.run_estimate.as_ref().unwrap().result.as_ref().unwrap();
+    assert_eq!(run.revolutions, 52);
+    let counts: Vec<_> = text_shapes(&output)
+        .map(|shape| shape.galley.text())
+        .filter(|row| row.starts_with("Полные обороты вне допуска"))
+        .collect();
+    assert_eq!(
+        counts,
+        ["Полные обороты вне допуска ±1 % от средней скорости окна · ниже 5 · выше 3"]
+    );
 }
 
 #[test]

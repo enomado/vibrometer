@@ -701,6 +701,36 @@ pub(super) fn capture_pause_totals_cases() -> [(Recording, &'static [&'static st
 }
 
 #[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.
+pub(super) fn capture_unconfirmed_journal_duration_cases() -> [(Recording, &'static str); 3] {
+    let full = recording_with_gain_change();
+    let mut partial = full.clone();
+    let capture = partial.capture.as_mut().unwrap();
+    capture.journal_coverage = Some(BASE + 8000..END - 16_000);
+    capture.events = [(40_000, 63_999), (32_000, 55_999)]
+        .map(|(first, last)| {
+            CaptureEvent::JournalGap(CaptureJournalGap {
+                first_tick:          BASE + first,
+                last_tick:           BASE + last,
+                omitted_transitions: 1,
+                losses:              CaptureLosses::default(),
+            })
+        })
+        .to_vec();
+    capture.events.push(CaptureEvent::Loss(CaptureLoss {
+        kind:       CaptureLossKind::SampleSpi,
+        first_tick: BASE + 80_000,
+        last_tick:  BASE + 88_000,
+        count:      2,
+    }));
+    [
+        // 8000 + 32000 (объединение пропусков) + 16000.
+        (partial, "56000 тиков (0.003500000 с)"),
+        (full.clone(), "0 тиков (0.000000000 с)"),
+        (legacy_recording(&full), "3832000 тиков (0.239500000 с)"),
+    ]
+}
+
+#[allow(dead_code)] // Общая проверка строк сводки CLI и приёмника.
 pub(super) fn assert_capture_pause_end<'a>(rows: impl Iterator<Item = &'a str>, omitted_transitions: u64) {
     let pause = BOUNDARY - 32_000;
     let gap_end = BOUNDARY - 16_000;
