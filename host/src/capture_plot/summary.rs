@@ -375,7 +375,10 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
                                 }
                             },
                         );
-                        ui.label(period.journal_coverage_label(&summary.confirmed_journal));
+                        ui.horizontal(|ui| {
+                            ui.label(period.journal_coverage_label(&summary.confirmed_journal));
+                            ui.label(period.longest_unconfirmed_journal_label(&summary.confirmed_journal));
+                        });
                         if let Some(details) = epoch_losses
                             .as_ref()
                             .and_then(|losses| period.journal_losses(losses))

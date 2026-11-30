@@ -292,6 +292,79 @@ pub(super) fn assert_epoch_journal_coverage_rows<'a>(rows: impl Iterator<Item = 
     assert!(rows.next().is_none());
 }
 
+#[allow(dead_code)] // Общий сценарий для CLI и панели сводки.
+pub(super) fn recording_with_epoch_journal_gaps() -> Recording {
+    let mut rec = recording_with_gain_change();
+    let capture = rec.capture.as_mut().unwrap();
+    let [first, second] = capture.periods.as_slice() else {
+        unreachable!("синтетическая запись содержит две настройки АЦП");
+    };
+    let middle_second = BOUNDARY + 6 * REV;
+    capture.periods = [
+        // Метаданные на стыке шире диапазона реально принятых сэмплов.
+        (first, BASE..=BOUNDARY - 4_000),
+        (second, BOUNDARY - 3_000..=middle_second - 16_000),
+        (second, middle_second..=END),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (period, ticks))| {
+        ReceivedPeriod {
+            epoch: Some(CaptureEpoch(index as u32 + 1)),
+            ticks,
+            ..period.clone()
+        }
+    })
+    .collect();
+    capture.events = [
+        BASE + 32_000..BASE + 64_000,
+        BASE + 96_000..BASE + 128_000,
+        BOUNDARY - 40_000..BOUNDARY + 48_000,
+    ]
+    .map(|gap| {
+        CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          gap.start,
+            last_tick:           gap.end - 1,
+            omitted_transitions: 1,
+            losses:              CaptureLosses::default(),
+        })
+    })
+    .into();
+    rec
+}
+
+#[allow(dead_code)] // Общая проверка строк CLI и панели сводки.
+pub(super) fn assert_epoch_longest_unconfirmed_journal_rows<'a>(rows: impl Iterator<Item = &'a str>) {
+    const PREFIX: &str = "Самый длинный интервал без подтверждённого покрытия журнала в эпохе · ";
+    let mut rows = rows.filter(|row| row.starts_with("Эпоха ") || row.starts_with(PREFIX));
+    for (index, expected) in [
+        format!(
+            "тики {}–{} · 32000 тиков (0.002000000 с)",
+            BASE + 32_000,
+            BASE + 64_000
+        ),
+        format!(
+            "тики {BOUNDARY}–{} · 48000 тиков (0.003000000 с)",
+            BOUNDARY + 48_000
+        ),
+        "0 тиков (0.000000000 с)".into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            rows.next()
+                .unwrap()
+                .starts_with(&format!("Эпоха {} ·", index + 1))
+        );
+        assert_eq!(
+            rows.next().and_then(|row| row.strip_prefix(PREFIX)),
+            Some(expected.as_str())
+        );
+    }
+    assert!(rows.next().is_none());
+}
+
 pub(super) const LONGEST_VERIFIED_BOUNDS: [(u64, u64, &str); 2] = [
     (
         BASE + REV + 8_000,

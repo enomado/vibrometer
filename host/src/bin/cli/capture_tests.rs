@@ -335,6 +335,15 @@ fn capture_epoch_journal_coverage_cli() {
 }
 
 #[test]
+fn capture_epoch_longest_unconfirmed_journal_range_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = capture_rig::recording_with_epoch_journal_gaps();
+    write_parquet(&dir.path().join("001.parquet"), &rec);
+    let output = read_capture_summary(dir.path());
+    capture_rig::assert_epoch_longest_unconfirmed_journal_rows(output.lines().map(str::trim));
+}
+
+#[test]
 fn capture_epoch_verified_duration_cli() {
     let dir = tempfile::tempdir().unwrap();
     let rec = recording_with_epoch_verified_duration();

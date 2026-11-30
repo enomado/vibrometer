@@ -1197,6 +1197,15 @@ fn capture_epoch_journal_coverage_panel() {
 }
 
 #[test]
+fn capture_epoch_longest_unconfirmed_journal_range_panel() {
+    let rec = parquet_round_trip(&capture_rig::recording_with_epoch_journal_gaps());
+    let (_, output) = render(rec, false, &[SUMMARY_TITLE]);
+    capture_rig::assert_epoch_longest_unconfirmed_journal_rows(
+        text_shapes(&output).map(|shape| shape.galley.text()),
+    );
+}
+
+#[test]
 fn capture_epoch_verified_duration_panel() {
     let rec = parquet_round_trip(&recording_with_epoch_verified_duration());
     let (_, output) = render(rec, false, &[SUMMARY_TITLE]);

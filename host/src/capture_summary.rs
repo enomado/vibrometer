@@ -295,19 +295,27 @@ impl<'a> CaptureSummary<'a> {
 }
 
 fn recording_duration_ticks(samples: &[Sample]) -> u64 {
-    samples
-        .first()
-        .zip(samples.last())
-        .map_or(0, |(first, last)| last.tick.saturating_sub(first.tick))
+    let ticks = sample_duration_range(samples);
+    ticks.end.saturating_sub(ticks.start)
+}
+
+fn sample_duration_range(samples: &[Sample]) -> Range<u64> {
+    match (samples.first(), samples.last()) {
+        (Some(first), Some(last)) => first.tick..last.tick,
+        _ => 0..0,
+    }
 }
 
 /// Дополнение упорядоченных непересекающихся диапазонов `CaptureSummary::confirmed_journal`.
 fn unconfirmed_journal_ranges<'a>(
-    samples: &[Sample],
+    ticks: Range<u64>,
     confirmed_journal: &'a [Range<u64>],
 ) -> impl Iterator<Item = Range<u64>> + use<'a> {
-    let first = samples.first().map_or(0, |sample| sample.tick);
-    let last = samples.last().map_or(first, |sample| sample.tick);
+    let (first, last) = (ticks.start, ticks.end);
+    let from = confirmed_journal.partition_point(|span| span.end <= first);
+    let spans = &confirmed_journal[from..];
+    let to = spans.partition_point(|span| span.start < last);
+    let confirmed_journal = &spans[..to];
     let starts = std::iter::once(first).chain(confirmed_journal.iter().map(|span| span.end));
     let ends = confirmed_journal.iter().map(|span| span.start).chain([last]);
     // Подтверждённый диапазон может включать последний сэмпл, а длительность
@@ -321,7 +329,7 @@ fn unconfirmed_journal_ranges<'a>(
 /// В старой записи без журнала подтверждённых диапазонов нет.
 pub fn unconfirmed_journal_duration_label(samples: &[Sample], confirmed_journal: &[Range<u64>]) -> String {
     let unconfirmed = IntervalTicks(
-        unconfirmed_journal_ranges(samples, confirmed_journal)
+        unconfirmed_journal_ranges(sample_duration_range(samples), confirmed_journal)
             .map(|span| span.end - span.start)
             .sum(),
     );
@@ -332,19 +340,28 @@ pub fn longest_unconfirmed_journal_range_label(
     samples: &[Sample],
     confirmed_journal: &[Range<u64>],
 ) -> String {
-    const TITLE: &str = "Самый длинный интервал без подтверждённого покрытия журнала";
-    match unconfirmed_journal_ranges(samples, confirmed_journal)
+    longest_unconfirmed_journal_label_in(sample_duration_range(samples), confirmed_journal, "")
+}
+
+const LONGEST_UNCONFIRMED_JOURNAL: &str = "Самый длинный интервал без подтверждённого покрытия журнала";
+
+fn longest_unconfirmed_journal_label_in(
+    ticks: Range<u64>,
+    confirmed_journal: &[Range<u64>],
+    scope: &str,
+) -> String {
+    match unconfirmed_journal_ranges(ticks, confirmed_journal)
         .max_by_key(|span| (span.end - span.start, Reverse(span.start)))
     {
         Some(span) => {
             format!(
-                "{TITLE} · тики {}–{} · {}",
+                "{LONGEST_UNCONFIRMED_JOURNAL}{scope} · тики {}–{} · {}",
                 span.start,
                 span.end,
                 IntervalTicks(span.end - span.start),
             )
         }
-        None => format!("{TITLE} · {}", IntervalTicks(0)),
+        None => format!("{LONGEST_UNCONFIRMED_JOURNAL}{scope} · {}", IntervalTicks(0)),
     }
 }
 
@@ -850,6 +867,13 @@ impl Period<'_> {
             .sum::<u64>();
         let percent = 100.0 * covered as f64 / (last - first) as f64;
         format!("{TITLE} · {percent:.2} % времени эпохи")
+    }
+
+    pub fn longest_unconfirmed_journal_label(&self, confirmed_journal: &[Range<u64>]) -> String {
+        let Some([first, last]) = self.sample_bounds else {
+            return format!("{LONGEST_UNCONFIRMED_JOURNAL} в эпохе · нет принятых сэмплов");
+        };
+        longest_unconfirmed_journal_label_in(first..last, confirmed_journal, " в эпохе")
     }
 
     pub fn first_saturated_tick(&self, channel: Channel) -> Option<u64> {
