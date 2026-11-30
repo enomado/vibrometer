@@ -298,6 +298,41 @@ pub(super) fn selected_journal_coverage_fixture() -> (Recording, [(u64, u64, &'s
 }
 
 #[allow(dead_code)] // Общий сценарий для CLI и графика.
+pub(super) fn selected_longest_unconfirmed_journal_fixture() -> (Recording, [(u64, u64, String); 4]) {
+    let mut rec = recording_with_gain_change();
+    rec.kp_ticks.clear();
+    let capture = rec.capture.as_mut().unwrap();
+    for start in [BASE + 32_000, BASE + 80_000] {
+        capture.events.push(CaptureEvent::JournalGap(CaptureJournalGap {
+            first_tick:          start,
+            last_tick:           start + 31_999,
+            omitted_transitions: 1,
+            losses:              CaptureLosses::default(),
+        }));
+    }
+    let row = |from, to, duration| format!("тики {}–{} · {duration}", BASE + from, BASE + to);
+    let windows = [
+        (
+            BASE + 40_000,
+            BASE + 96_000,
+            row(40_000, 64_000, "24000 тиков (0.001500000 с)"),
+        ),
+        (
+            BASE + 48_000,
+            BASE + 100_000,
+            row(80_000, 100_000, "20000 тиков (0.001250000 с)"),
+        ),
+        (
+            BASE + 48_000,
+            BASE + 96_000,
+            row(48_000, 64_000, "16000 тиков (0.001000000 с)"),
+        ),
+        (BASE + 64_000, BASE + 80_000, "0 тиков (0.000000000 с)".into()),
+    ];
+    (rec, windows)
+}
+
+#[allow(dead_code)] // Общий сценарий для CLI и графика.
 pub(super) fn selected_epoch_journal_coverage_fixture() -> (Recording, u64, u64) {
     let mut rec = recording_with_gain_change();
     let from = BOUNDARY - 72_000;

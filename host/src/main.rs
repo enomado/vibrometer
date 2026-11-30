@@ -352,8 +352,20 @@ impl ViewedRunEstimate {
         .id_salt("run_estimate_revolutions")
         .show(ui, |ui| {
             let mut focused = None;
-            if let Some(counts) = RunRevolution::sample_count_range_label(revolutions) {
-                ui.label(counts);
+            if let Some(extrema) = RunRevolution::sample_count_extrema(revolutions) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Сэмплов в оценке 1× на полный оборот");
+                    for (label, revolution) in ["минимум", "максимум"].into_iter().zip(extrema)
+                    {
+                        if ui
+                            .link(format!("{label} {}", revolution.iq_sample_count))
+                            .on_hover_text("Показать оборот на графике")
+                            .clicked()
+                        {
+                            focused = Some(revolution.bounds.clone());
+                        }
+                    }
+                });
             }
             if let Some(sequence) = RunRevolution::longest_saturated_sequence(revolutions)
                 && ui

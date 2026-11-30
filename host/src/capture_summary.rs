@@ -334,6 +334,19 @@ fn relative_tick(origin: u64, tick: u64) -> f64 {
     (i128::from(tick) - i128::from(origin)) as f64
 }
 
+fn format_tick(origin: u64, offset: f64) -> String {
+    // Складываем целые части без f64, чтобы сохранить дробь на графике и точные тики CLI.
+    let whole = offset.floor();
+    let thousandths = ((offset - whole) * 1000.0).round() as i128;
+    let tick = (i128::from(origin) + whole as i128) * 1000 + thousandths;
+    let (whole, fraction) = (tick / 1000, tick % 1000);
+    if fraction == 0 {
+        whole.to_string()
+    } else {
+        format!("{whole}.{fraction:03}")
+    }
+}
+
 fn confirmed_journal_duration(origin: u64, window: Range<f64>, confirmed_journal: &[Range<u64>]) -> f64 {
     let offset = |tick| relative_tick(origin, tick);
     let start = confirmed_journal.partition_point(|span| offset(span.end) <= window.start);
@@ -453,29 +466,34 @@ impl<'a> SelectedJournalSamples<'a> {
 }
 
 /// Дополнение упорядоченных непересекающихся диапазонов `CaptureSummary::confirmed_journal`.
-fn unconfirmed_journal_ranges<'a>(
-    ticks: Range<u64>,
-    confirmed_journal: &'a [Range<u64>],
-) -> impl Iterator<Item = Range<u64>> + use<'a> {
+/// `position` переводит абсолютные тики в систему координат окна, сохраняя порядок.
+fn unconfirmed_journal_ranges<T: Copy + PartialOrd>(
+    ticks: Range<T>,
+    confirmed_journal: &[Range<u64>],
+    position: impl Fn(u64) -> T + Copy,
+) -> impl Iterator<Item = Range<T>> {
     let (first, last) = (ticks.start, ticks.end);
-    let from = confirmed_journal.partition_point(|span| span.end <= first);
+    let from = confirmed_journal.partition_point(|span| position(span.end) <= first);
     let spans = &confirmed_journal[from..];
-    let to = spans.partition_point(|span| span.start < last);
+    let to = spans.partition_point(|span| position(span.start) < last);
     let confirmed_journal = &spans[..to];
-    let starts = std::iter::once(first).chain(confirmed_journal.iter().map(|span| span.end));
-    let ends = confirmed_journal.iter().map(|span| span.start).chain([last]);
-    // Подтверждённый диапазон может включать последний сэмпл, а длительность
-    // записи измеряется между тиками крайних сэмплов.
+    let starts = std::iter::once(first).chain(confirmed_journal.iter().map(move |span| position(span.end)));
+    let ends = confirmed_journal
+        .iter()
+        .map(move |span| position(span.start))
+        .chain([last]);
+    // Если подтверждённый диапазон пересекает край окна, соответствующая дыра пуста.
     starts
         .zip(ends)
-        .map(move |(start, end)| start.max(first)..end.min(last))
+        .map(|(start, end)| start..end)
         .filter(|span| !span.is_empty())
 }
 
 /// В старой записи без журнала подтверждённых диапазонов нет.
 pub fn unconfirmed_journal_duration_label(samples: &[Sample], confirmed_journal: &[Range<u64>]) -> String {
+    let ticks = sample_duration_range(samples);
     let unconfirmed = IntervalTicks(
-        unconfirmed_journal_ranges(sample_duration_range(samples), confirmed_journal)
+        unconfirmed_journal_ranges(ticks, confirmed_journal, std::convert::identity)
             .map(|span| span.end - span.start)
             .sum(),
     );
@@ -496,7 +514,7 @@ fn longest_unconfirmed_journal_label_in(
     confirmed_journal: &[Range<u64>],
     scope: &str,
 ) -> String {
-    match unconfirmed_journal_ranges(ticks, confirmed_journal)
+    match unconfirmed_journal_ranges(ticks, confirmed_journal, std::convert::identity)
         .max_by_key(|span| (span.end - span.start, Reverse(span.start)))
     {
         Some(span) => {
@@ -509,6 +527,36 @@ fn longest_unconfirmed_journal_label_in(
         }
         None => format!("{LONGEST_UNCONFIRMED_JOURNAL}{scope} · {}", IntervalTicks(0)),
     }
+}
+
+/// Границы выделения заданы в тиках относительно `origin` и могут быть дробными.
+pub fn selected_longest_unconfirmed_journal_range_label(
+    origin: u64,
+    window: Range<f64>,
+    confirmed_journal: &[Range<u64>],
+) -> String {
+    let title = format!("{LONGEST_UNCONFIRMED_JOURNAL} в выделении");
+    let duration = window.end - window.start;
+    if !duration.is_finite() || duration <= 0.0 {
+        return format!("{title} · {}", IntervalTicks(0));
+    }
+    let gaps = unconfirmed_journal_ranges(window, confirmed_journal, |tick| relative_tick(origin, tick));
+    let longest = gaps.max_by(|a, b| {
+        (a.end - a.start)
+            .total_cmp(&(b.end - b.start))
+            .then_with(|| b.start.total_cmp(&a.start))
+    });
+    let Some(span) = longest else {
+        return format!("{title} · {}", IntervalTicks(0));
+    };
+    let duration = span.end - span.start;
+    format!(
+        "{title} · тики {}–{} · {} тиков ({:.9} с)",
+        format_tick(origin, span.start),
+        format_tick(origin, span.end),
+        format_tick(0, duration),
+        duration / SYSTIMER_HZ,
+    )
 }
 
 pub const VERIFIED_DURATION: &str = "Длительность подтверждённых участков";
@@ -1029,22 +1077,10 @@ impl Period<'_> {
         let seconds = covered / SYSTIMER_HZ;
         let percent = 100.0 * covered / (to - from);
         let epoch = self.epoch_label();
-        let absolute_tick = |offset: f64| {
-            // Складываем целые части без f64, чтобы сохранить дробь на графике и точные тики CLI.
-            let whole = offset.floor();
-            let thousandths = ((offset - whole) * 1000.0).round() as i128;
-            let tick = (i128::from(origin) + whole as i128) * 1000 + thousandths;
-            let (whole, fraction) = (tick / 1000, tick % 1000);
-            if fraction == 0 {
-                whole.to_string()
-            } else {
-                format!("{whole}.{fraction:03}")
-            }
-        };
         Some(format!(
             "Подтверждённое покрытие журнала в выделении по эпохе · {epoch} · тики {}–{} · {seconds:.9} с · {percent:.2} % части эпохи",
-            absolute_tick(from),
-            absolute_tick(to),
+            format_tick(origin, from),
+            format_tick(origin, to),
         ))
     }
 

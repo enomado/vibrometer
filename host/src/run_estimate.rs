@@ -581,12 +581,17 @@ impl std::fmt::Display for RunHalfWindowSpeed {
 }
 
 impl RunRevolution {
+    /// При равном числе сэмплов выбираем первый оборот хронологического списка.
+    pub fn sample_count_extrema(revolutions: &[Self]) -> Option<[&Self; 2]> {
+        let sample_count = |rev: &&Self| rev.iq_sample_count;
+        let min = revolutions.iter().min_by_key(sample_count)?;
+        // max_by_key выбирает последний из равных, поэтому обходим список с конца.
+        let max = revolutions.iter().rev().max_by_key(sample_count).unwrap();
+        Some([min, max])
+    }
+
     pub fn sample_count_range_label(revolutions: &[Self]) -> Option<String> {
-        let mut counts = revolutions.iter().map(|rev| rev.iq_sample_count);
-        let first = counts.next()?;
-        let (min, max) = counts.fold((first, first), |(min, max), count| {
-            (min.min(count), max.max(count))
-        });
+        let [min, max] = Self::sample_count_extrema(revolutions)?.map(|rev| rev.iq_sample_count);
         Some(format!(
             "Сэмплов в оценке 1× на полный оборот · минимум {min} · максимум {max}"
         ))

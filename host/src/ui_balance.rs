@@ -4152,14 +4152,16 @@ mod tests {
                 .map(|rev| rev.iq_sample_count.as_usize())
                 .eq(counts)
         );
-        let rows: Vec<_> = text_shapes(&output)
-            .map(|shape| shape.galley.text())
-            .filter(|label| label.starts_with("Сэмплов в оценке 1× на полный оборот"))
-            .collect();
-        assert_eq!(
-            rows,
-            ["Сэмплов в оценке 1× на полный оборот · минимум 38 · максимум 41"]
-        );
+        for label in [
+            "Сэмплов в оценке 1× на полный оборот",
+            "минимум 38",
+            "максимум 41",
+        ] {
+            assert!(
+                text_shapes(&output).any(|shape| shape.galley.text() == label),
+                "{label}"
+            );
+        }
     }
 
     #[test]

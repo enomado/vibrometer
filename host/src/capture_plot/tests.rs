@@ -1222,6 +1222,32 @@ fn capture_selected_journal_coverage_panel() {
 }
 
 #[test]
+fn capture_selected_longest_unconfirmed_journal_range_panel() {
+    let (mut rec, windows) = capture_rig::selected_longest_unconfirmed_journal_fixture();
+    let prefix = "Самый длинный интервал без подтверждённого покрытия журнала в выделении";
+    for (from, to, expected) in windows {
+        let window = window_between(from, to);
+        rec.selection = Some(window.clone());
+        let (app, output) = render(parquet_round_trip(&rec), false, &[]);
+        assert!(app.run_estimate.as_ref().unwrap().result.is_err());
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        assert_shown(&output, &format!("{prefix} · {expected}"));
+    }
+    let mut window = window_between(BASE + 40_000, BASE + 96_000);
+    window.t_from += 0.5 / SYSTIMER_HZ;
+    rec.selection = Some(window);
+    let (_, output) = render(parquet_round_trip(&rec), false, &[]);
+    assert_shown(
+        &output,
+        &format!(
+            "{prefix} · тики {}.500–{} · 23999.500 тиков (0.001499969 с)",
+            BASE + 40_000,
+            BASE + 64_000,
+        ),
+    );
+}
+
+#[test]
 fn capture_selected_epoch_journal_coverage_panel() {
     let (rec, _, _) = capture_rig::selected_epoch_journal_coverage_fixture();
     let rec = parquet_round_trip(&rec);
@@ -1517,6 +1543,62 @@ fn shortest_sample_interval_navigation() {
         assert_eq!(estimate.channel, Channel::Ch1);
         assert_eq!(estimate.window, window);
         assert!(estimate.result.is_ok());
+    }
+}
+
+#[test]
+fn run_revolution_sample_count_extrema_links() {
+    let mut rec = steady_rig::recording_with_revolution_sample_count_range();
+    // Переносим первый сэмпл оборота 8 в оборот 7 и удаляем ещё один из оборота 8.
+    // Вместе с оборотами 3 и 5 из исходной записи это даёт два совпадения для каждого экстремума.
+    let mark = rec.kp_ticks[8];
+    let sample = rec.samples.partition_point(|sample| sample.tick < mark);
+    assert_eq!(rec.samples[sample].tick, mark);
+    rec.samples[sample].tick -= 1;
+    rec.samples.remove(sample + 1);
+    let rec = parquet_round_trip(&rec);
+    let window = rec.selection.clone().unwrap();
+    assert_eq!(
+        steady_rig::complete_revolution_sample_counts(&rec),
+        [40, 41, 39, 38, 40, 41, 38, 40],
+    );
+    let origin = rec.samples[0].tick;
+    let duration = seconds(rec.samples.last().unwrap().tick, origin);
+    let channel = Channel::Ch1;
+    for (link, index) in [("минимум 38", 5), ("максимум 41", 3)] {
+        let (app, output) = render_with_chart(
+            rec.clone(),
+            false,
+            &["Обороты в оценке 1× · CH1 · 8", link],
+            |chart| {
+                chart.open_run(
+                    crate::strip::RunPreview {
+                        window: window.clone(),
+                        channel,
+                    },
+                    duration,
+                );
+            },
+        );
+        let from = seconds(rec.kp_ticks[index], origin);
+        let to = seconds(rec.kp_ticks[index + 1], origin);
+        let estimate = app.run_estimate.as_ref().unwrap();
+        assert_eq!(
+            estimate.focused_run_range,
+            Some(Selection {
+                t_from: from,
+                t_to:   to,
+            }),
+        );
+        assert_eq!(app.chart.locked_cursor_t, Some(from.midpoint(to)));
+        assert_eq!(
+            graph_lines(&output, egui::Color32::from_rgb(106, 220, 181)).count(),
+            2
+        );
+        assert_eq!(app.chart.selection.as_ref(), Some(&window));
+        assert_eq!(app.chart.visible_selection(), Some(&window));
+        assert_eq!(estimate.window, window);
+        assert_eq!(estimate.channel, channel);
     }
 }
 

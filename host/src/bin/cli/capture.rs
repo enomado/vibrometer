@@ -22,6 +22,7 @@ use vibro_receiver::capture_summary::{
     longest_unconfirmed_journal_range_label,
     loss_details,
     selected_journal_coverage_label,
+    selected_longest_unconfirmed_journal_range_label,
     unconfirmed_journal_duration_label,
 };
 use vibro_receiver::recording_file::{
@@ -51,6 +52,8 @@ pub(super) fn write_summary(
     if let Some((origin, ticks)) = &selected_ticks {
         let label = selected_journal_coverage_label(*origin, ticks.clone(), confirmed);
         writeln!(out, "  {label}")?;
+        let longest = selected_longest_unconfirmed_journal_range_label(*origin, ticks.clone(), confirmed);
+        writeln!(out, "  {longest}")?;
     }
     if let Some(samples) = &selected_samples {
         writeln!(out, "  {}", samples.label())?;

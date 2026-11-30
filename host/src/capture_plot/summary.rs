@@ -23,6 +23,7 @@ use vibro_receiver::capture_summary::{
     longest_unconfirmed_journal_range_label,
     loss_details,
     selected_journal_coverage_label,
+    selected_longest_unconfirmed_journal_range_label,
     unconfirmed_journal_duration_label,
 };
 use vibro_receiver::order_tracking::Channel;
@@ -238,6 +239,11 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &ViewData, current: Option<&Selectio
     });
     if let Some(ticks) = &selected_ticks {
         ui.label(selected_journal_coverage_label(
+            view.start_tick(),
+            ticks.clone(),
+            confirmed,
+        ));
+        ui.label(selected_longest_unconfirmed_journal_range_label(
             view.start_tick(),
             ticks.clone(),
             confirmed,
