@@ -28,6 +28,7 @@ use control_history_rig::{
     write_phase_history,
     write_two_plane_phase_history,
     write_two_plane_prediction_history,
+    write_two_plane_relative_control_reduction,
 };
 use rig::{
     Mass,
@@ -202,16 +203,48 @@ fn relative_control_reduction_operator_report() {
             .filter_map(|row| row.strip_prefix("Относительное снижение 1× · "));
         let range = rows.next().unwrap_or_else(|| panic!("{stdout}"));
         assert!(rows.next().is_none(), "{stdout}");
-        if let Some(expected) = expected {
-            let (lower, upper) = range.strip_suffix(" %").unwrap().split_once('–').unwrap();
-            for (shown, expected) in [lower, upper].into_iter().zip(expected) {
-                assert!((shown.parse::<f64>().unwrap() - expected).abs() < 0.1, "{range}");
+        assert_relative_reduction_range(range, expected);
+    }
+}
+
+fn assert_relative_reduction_range(range: &str, expected: Option<[f64; 2]>) {
+    if let Some(expected) = expected {
+        let (lower, upper) = range.strip_suffix(" %").unwrap().split_once('–').unwrap();
+        for (shown, expected) in [lower, upper].into_iter().zip(expected) {
+            assert!((shown.parse::<f64>().unwrap() - expected).abs() < 0.1, "{range}");
+        }
+    } else {
+        assert_eq!(
+            range,
+            "диапазон не определён (нижняя граница начальной амплитуды равна нулю)"
+        );
+    }
+}
+
+#[test]
+fn two_plane_relative_control_reduction_operator_report() {
+    for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for (second_initial, second_expected) in
+            [([600.0, 140.0], Some([-14.31, 19.30])), ([25.0, 100.0], None)]
+        {
+            let session = write_two_plane_relative_control_reduction(dir, acquisition, second_initial);
+            write_two_plane_session(dir, &session);
+            let stdout =
+                assert_operator_report(dir, "replay-two-plane", TWO_PLANE_SESSION_NAME, Mode::TwoPlanes);
+
+            let mut rows = stdout
+                .lines()
+                .filter_map(|row| row.strip_prefix("Относительное снижение 1× · "));
+            for (support, expected) in [(1, Some([52.73, 63.63])), (2, second_expected)] {
+                let range = rows
+                    .next()
+                    .and_then(|row| row.strip_prefix(&format!("опора {support} · ")))
+                    .unwrap_or_else(|| panic!("отсутствует диапазон опоры {support}\n{stdout}"));
+                assert_relative_reduction_range(range, expected);
             }
-        } else {
-            assert_eq!(
-                range,
-                "диапазон не определён (нижняя граница начальной амплитуды равна нулю)"
-            );
+            assert_eq!(rows.next(), None, "{stdout}");
         }
     }
 }

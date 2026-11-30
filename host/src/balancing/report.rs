@@ -716,7 +716,5 @@ fn write_control_residual(
     }
     let comparison = AmplitudeComparison::between(initial, control);
     writeln!(text, "{}", amplitude_comparison_text(support, &comparison)).unwrap();
-    if support.is_none() {
-        writeln!(text, "{}", comparison.relative_reduction_label()).unwrap();
-    }
+    writeln!(text, "{}", comparison.relative_reduction_label(&support_label)).unwrap();
 }

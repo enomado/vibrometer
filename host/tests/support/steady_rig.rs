@@ -165,6 +165,41 @@ pub(super) fn recording_with_run_amplitude_extrema() -> Recording {
     rec
 }
 
+#[allow(dead_code)] // Сценарий панели оборотов и analyze_phase.
+pub(super) fn recording_with_largest_phase_step() -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.selection = Some(PARTIAL_WINDOW_CASES[0].0.clone());
+    // Для CH0 наибольшая дуга между полными оборотами идёт от 325° к 40°.
+    // Нулевой оборот разрывает пару 100° → 220°. Для CH1 все сигнальные обороты изолированы.
+    let phases: [Option<f64>; 12] = [
+        Some(0.0),
+        Some(160.0),
+        Some(325.0),
+        Some(40.0),
+        Some(80.0),
+        Some(100.0),
+        None,
+        Some(220.0),
+        Some(250.0),
+        Some(260.0),
+        Some(90.0),
+        None,
+    ];
+    for sample in &mut rec.samples {
+        let tick = sample.tick - BASE;
+        let revolution = (tick / FAST_REV) as usize;
+        let angle = TAU * (tick % FAST_REV) as f64 / FAST_REV as f64;
+        let signal = |phase: f64| AdcCount((1200.0 * (angle - phase.to_radians()).cos()).round() as i32);
+        sample.ch0 = phases[revolution].map_or(AdcCount(0), signal);
+        sample.ch1 = if revolution.is_multiple_of(2) {
+            signal(35.0)
+        } else {
+            AdcCount(0)
+        };
+    }
+    rec
+}
+
 // Границы оборотов при 3000 об/мин идут через 20 мс от начала записи.
 #[allow(dead_code)] // Строки в отчётах CLI и приёмника.
 pub(super) const PARTIAL_WINDOW_CASES: [(Selection, &str); 3] = [

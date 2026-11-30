@@ -1351,6 +1351,7 @@ mod tests {
         write_relative_control_reduction,
         write_two_plane_phase_history,
         write_two_plane_prediction_history,
+        write_two_plane_relative_control_reduction,
     };
     use super::rig::{
         Mass,
@@ -2939,6 +2940,46 @@ mod tests {
         let focused = estimate.focused_run_range.as_ref().unwrap();
         assert_eq!((focused.t_from, focused.t_to), (from, to));
         assert_eq!(ui.app.chart.locked_cursor_t, Some(from.midpoint(to)));
+        assert_eq!(estimate.window, window);
+        assert_eq!(ui.app.chart.visible_selection(), Some(&window));
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == egui::Color32::from_rgb(106, 220, 181))
+                })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn run_largest_phase_step_link_marks_the_pair_crossing_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_largest_phase_step();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let window = rec.selection.clone().unwrap();
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, Some(window.clone()));
+        ui.click("Обороты в оценке 1× · CH0 · 8", 0);
+        let output = ui.frame(Vec::new());
+        let prefix = "Наибольший скачок фазы 1× между соседними оборотами · ";
+        let label = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .find(|label| label.starts_with(prefix))
+            .unwrap();
+        let output = ui.click(label, 0);
+
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        let focused = estimate.focused_run_range.as_ref().unwrap();
+        assert_eq!((focused.t_from, focused.t_to), (0.04, 0.08));
+        assert_eq!(ui.app.chart.locked_cursor_t, Some(0.06));
         assert_eq!(estimate.window, window);
         assert_eq!(ui.app.chart.visible_selection(), Some(&window));
         assert_eq!(
@@ -6500,6 +6541,43 @@ mod tests {
         let output = ui.scroll_to(calculate, prefix);
         assert!(text_shapes(&output).any(|shape| shape.galley.text() == expected));
         assert!(ui.copy_balance_result().lines().any(|row| row == expected));
+    }
+
+    #[test]
+    fn two_plane_relative_control_reduction_panel_matches_report() {
+        let name = "Ротор Б. Две опоры";
+        let file = SessionFile::Named(SessionName::parse(name).unwrap());
+        for acquisition in [Acquisition::Together, Acquisition::MoveSensor(Channel::Ch1)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let session = write_two_plane_relative_control_reduction(dir, acquisition, [25.0, 100.0]);
+            fs::write(
+                dir.join(file.filename(Mode::TwoPlanes)),
+                serde_json::to_vec(&session).unwrap(),
+            )
+            .unwrap();
+            let mut shared = Shared::new();
+            shared.recordings = session
+                .setup
+                .references()
+                .chain(session.history.runs().flat_map(RunRefs::refs))
+                .map(|run| load_recording(&dir.join(&run.filename), None))
+                .collect();
+            let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+            ui.click("Балансировка", 0);
+            ui.click("Две плоскости", 0);
+            ui.open_session(name);
+
+            let replay = report::replay(dir, &file, Mode::TwoPlanes).unwrap();
+            let calculate = button_pos(&ui.frame(Vec::new()), "Рассчитать", 0);
+            for support in 1..=2 {
+                let prefix = format!("Относительное снижение 1× · опора {support} · ");
+                let expected = replay.lines().find(|row| row.starts_with(&prefix)).unwrap();
+                let output = ui.scroll_to(calculate, &prefix);
+                assert!(text_shapes(&output).any(|shape| shape.galley.text() == expected));
+            }
+            assert_eq!(ui.copy_balance_result(), replay);
+        }
     }
 
     #[test]

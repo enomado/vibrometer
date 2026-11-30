@@ -361,6 +361,24 @@ impl std::fmt::Display for RunRpmStep {
     }
 }
 
+/// Кратчайшее знаковое изменение фазы 1× от первого оборота пары ко второму.
+pub struct RunPhaseStep {
+    pub bounds: Selection,
+    pub change: AngleRad,
+}
+
+impl std::fmt::Display for RunPhaseStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Наибольший скачок фазы 1× между соседними оборотами · {:+.6}° · {:.6}–{:.6} с",
+            self.change.to_degrees().as_f64(),
+            self.bounds.t_from,
+            self.bounds.t_to,
+        )
+    }
+}
+
 /// Евклидово расстояние до среднего IQ-вектора окна в LSB при PGA 1.
 pub struct IqDistance(f64);
 
@@ -384,6 +402,25 @@ impl RunRevolution {
                         t_to:   second.bounds.t_to,
                     },
                     change: Rpm::new(second.rpm.as_f64() - first.rpm.as_f64()),
+                }
+            })
+            .max_by(|a, b| a.change.as_f64().abs().total_cmp(&b.change.as_f64().abs()))
+    }
+
+    /// Обороты с неопределённой фазой исключают обе соседние пары.
+    pub fn largest_phase_step(revolutions: &[Self]) -> Option<RunPhaseStep> {
+        // Как и для скорости, при равенстве модулей остаётся ранняя пара.
+        revolutions
+            .array_windows::<2>()
+            .rev()
+            .filter(|[first, second]| first.vector.amplitude > 0.0 && second.vector.amplitude > 0.0)
+            .map(|[first, second]| {
+                RunPhaseStep {
+                    bounds: Selection {
+                        t_from: first.bounds.t_from,
+                        t_to:   second.bounds.t_to,
+                    },
+                    change: AngleRad::new(second.vector.phase - first.vector.phase).normalized(),
                 }
             })
             .max_by(|a, b| a.change.as_f64().abs().total_cmp(&b.change.as_f64().abs()))

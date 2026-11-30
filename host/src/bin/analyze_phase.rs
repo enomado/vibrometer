@@ -390,6 +390,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                 if let Some(step) = RunRevolution::largest_rpm_step(&analysis.revolutions) {
                     writeln!(out, "{num:>3}  {step}")?;
                 }
+                if let Some(step) = RunRevolution::largest_phase_step(&analysis.revolutions) {
+                    writeln!(out, "{num:>3}  {step}")?;
+                }
                 let farthest = RunRevolution::farthest_from_mean(&analysis.revolutions);
                 for revolution in &analysis.revolutions {
                     let marker = if farthest.is_some_and(|farthest| std::ptr::eq(revolution, farthest)) {
@@ -1088,6 +1091,63 @@ mod tests {
         assert_eq!(step.bounds.t_from, revolutions[0].bounds.t_from);
         assert_eq!(step.bounds.t_to, revolutions[1].bounds.t_to);
         assert_eq!(step.change, Rpm::new(-10.0));
+    }
+
+    #[test]
+    fn run_largest_phase_step_cli_skips_pairs_with_undefined_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_largest_phase_step();
+        write_parquet(&dir.path().join(&rec.filename), &rec);
+        let prefix = "  1  Наибольший скачок фазы 1× между соседними оборотами · ";
+        for channel in ["ch0", "ch1"] {
+            let cli = Cli::try_parse_from([
+                "analyze-phase",
+                "1",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--channel",
+                channel,
+                "--list-revolutions",
+            ])
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run(cli, &mut out).unwrap(), ExitCode::SUCCESS);
+            let out = String::from_utf8(out).unwrap();
+            let mut steps = out.lines().filter_map(|row| row.strip_prefix(prefix));
+            assert!(
+                out.lines()
+                    .any(|row| row.starts_with("  1  оборот 0.040000–0.060000 с"))
+            );
+            assert!(out.contains("0.000000 LSB @ фаза неопределённа"));
+            if channel == "ch0" {
+                let (change, bounds) = steps.next().expect(&out).split_once("° · ").unwrap();
+                assert_eq!(bounds, "0.040000–0.080000 с");
+                assert!(change.starts_with('+') && (change.parse::<f64>().unwrap() - 75.0).abs() < 0.05);
+            }
+            assert_eq!(steps.next(), None, "{out}");
+        }
+    }
+
+    #[test]
+    fn run_largest_phase_step_prefers_earlier_opposite_change_at_tie() {
+        let rec = steady_rig::recording_with_largest_phase_step();
+        let (_, _, mut revolutions) = measure_recording_with_revolutions(
+            &rec,
+            rec.selection.as_ref(),
+            RunLimits::default(),
+            Channel::Ch0,
+        )
+        .unwrap();
+        let revolutions = &mut revolutions[..4];
+        for (revolution, phase) in revolutions.iter_mut().zip([0.0, -1.0, 0.0, 0.5]) {
+            revolution.vector.phase = phase;
+        }
+        assert!(RunRevolution::largest_phase_step(&[]).is_none());
+        assert!(RunRevolution::largest_phase_step(&revolutions[..1]).is_none());
+        let step = RunRevolution::largest_phase_step(revolutions).unwrap();
+        assert_eq!(step.bounds.t_from, revolutions[0].bounds.t_from);
+        assert_eq!(step.bounds.t_to, revolutions[1].bounds.t_to);
+        assert_eq!(step.change.as_f64(), -1.0);
     }
 
     #[test]

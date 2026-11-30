@@ -11,6 +11,7 @@ use vibro_receiver::balancing::session::{
     RunRefs,
     SavedHistory,
     TwoPlaneSession,
+    TwoPlaneSetup,
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::recording_file::{
@@ -73,6 +74,61 @@ pub(super) fn write_relative_control_reduction(
     };
     session_rig::write_session(dir, &session);
     session
+}
+
+pub(super) fn write_two_plane_relative_control_reduction(
+    dir: &Path,
+    acquisition: Acquisition,
+    second_initial: [f64; 2],
+) -> TwoPlaneSession {
+    let write = |number, [first, second]: [[f64; 2]; 2]| {
+        let run = |number, signals| write_adjacent_control(dir, number, signals, false);
+        match acquisition {
+            Acquisition::Together => {
+                RunRefs {
+                    first:  run(number, [first, second]),
+                    second: None,
+                }
+            }
+            Acquisition::MoveSensor(channel) => {
+                let signal = |support| {
+                    match channel {
+                        Channel::Ch0 => [support, [50.0, 0.0]],
+                        Channel::Ch1 => [[50.0, 0.0], support],
+                    }
+                };
+                RunRefs {
+                    first:  run(number, signal(first)),
+                    second: Some(run(number + 1, signal(second))),
+                }
+            }
+        }
+    };
+    let first_initial = [600.0, 40.0];
+    let trial = |[amplitude, scatter]: [f64; 2]| [amplitude + 600.0, scatter];
+    // Каждый пробный груз меняет вектор только своей опоры.
+    let setup = TwoPlaneSetup {
+        acquisition,
+        calibration: [
+            write(10, [first_initial, second_initial]),
+            write(12, [trial(first_initial), second_initial]),
+            write(14, [first_initial, trial(second_initial)]),
+        ],
+        control: None,
+        trials: [Load::parse("2", "0").unwrap(); 2],
+    };
+    let calibration = setup.calibrate(None, |run| run.recording_parquet(dir)).unwrap();
+    TwoPlaneSession {
+        setup,
+        influence: calibration.balance.influence.components(),
+        history: SavedHistory {
+            entries:  vec![Entry {
+                runs:      write(16, [[250.0, 60.0], [575.0, 100.0]]),
+                installed: [vec![], vec![]],
+            }],
+            selected: Some(ControlIndex(0)),
+        },
+    }
 }
 
 fn write_control(dir: &Path, number: u32, signal: [[f64; 3]; 2], half_speed: bool) -> RunRef {
