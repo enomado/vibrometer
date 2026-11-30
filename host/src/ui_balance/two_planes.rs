@@ -36,6 +36,7 @@ use super::controls::{
     DraftControl,
     History,
     InstalledFields,
+    MountingPositions,
     PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
     TRANSFER_PREVIEW_STATUS,
@@ -187,8 +188,9 @@ struct Report {
 
 #[derive(Default)]
 struct ResidualPreview {
-    open:  bool,
-    loads: InstalledFields<2>,
+    open:      bool,
+    loads:     InstalledFields<2>,
+    positions: [MountingPositions; 2],
 }
 
 #[derive(Default)]
@@ -659,9 +661,7 @@ impl Report {
         ui.small("Снимите пробный груз перед установкой коррекции.");
         let transferred = if preview.open
             && let Some((installed, predictions)) = ui
-                .push_id("candidate_loads", |ui| {
-                    self.show_residual_preview(ui, &mut preview.loads)
-                })
+                .push_id("candidate_loads", |ui| self.show_residual_preview(ui, preview))
                 .inner
         {
             fields.fill(&installed);
@@ -725,14 +725,42 @@ impl Report {
     fn show_residual_preview(
         &self,
         ui: &mut egui::Ui,
-        loads: &mut InstalledFields<2>,
+        preview: &mut ResidualPreview,
     ) -> Option<(Installed<2>, [TwoPlaneResidualPrediction; 2])> {
-        if ui.button(PREFILL_PREVIEW_LABEL).clicked() {
-            let installed = self
-                .calibration
-                .balance
-                .correction
-                .map(|correction| recommended_load(correction).into_iter().collect());
+        let mut installed: Installed<2> = Default::default();
+        let mut can_prefill = true;
+        for (i, ((positions, correction), loads)) in preview
+            .positions
+            .iter_mut()
+            .zip(self.calibration.balance.correction)
+            .zip(&mut installed)
+            .enumerate()
+        {
+            ui.push_id(("mounting_positions", i), |ui| {
+                let plane = i + 1;
+                positions.show(
+                    ui,
+                    &format!("Привязать подстановку к позициям · плоскость {plane}"),
+                );
+                if let Some(load) = recommended_load(correction) {
+                    match positions.place(load) {
+                        Ok(load) => loads.push(load),
+                        Err(error) => {
+                            can_prefill = false;
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format!("Плоскость {plane} · {error}"),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        let loads = &mut preview.loads;
+        if ui
+            .add_enabled(can_prefill, egui::Button::new(PREFILL_PREVIEW_LABEL))
+            .clicked()
+        {
             loads.fill(&installed);
         }
         loads.show_loads(ui, "Доступные грузы");

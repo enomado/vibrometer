@@ -352,6 +352,9 @@ impl ViewedRunEstimate {
         .id_salt("run_estimate_revolutions")
         .show(ui, |ui| {
             let mut focused = None;
+            if let Some(counts) = RunRevolution::sample_count_range_label(revolutions) {
+                ui.label(counts);
+            }
             if let Some(sequence) = RunRevolution::longest_saturated_sequence(revolutions)
                 && ui
                     .link(sequence.to_string())

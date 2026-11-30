@@ -380,6 +380,9 @@ fn run(cli: Cli, mut out: impl Write) -> io::Result<ExitCode> {
                         writeln!(out, "{num:>3}  {warning}")?;
                     }
                     if cli.list_revolutions {
+                        if let Some(counts) = RunRevolution::sample_count_range_label(&analysis.revolutions) {
+                            writeln!(out, "{num:>3}  {counts}")?;
+                        }
                         let counts =
                             RunRevolution::rpm_out_of_band_counts(&analysis.revolutions, row.run.rpm);
                         writeln!(out, "{num:>3}  {counts}")?;
@@ -579,6 +582,34 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn run_revolution_sample_count_range_in_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_revolution_sample_count_range();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let counts = steady_rig::complete_revolution_sample_counts(&load_recording(&path).unwrap());
+        assert_eq!(counts, [40, 41, 39, 38, 40, 40, 40, 40]);
+        let min = counts.iter().min().unwrap();
+        let max = counts.iter().max().unwrap();
+        let cli = Cli::try_parse_from([
+            "analyze-phase",
+            "1",
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--list-revolutions",
+        ])
+        .unwrap();
+        let mut output = Vec::new();
+        assert_eq!(run(cli, &mut output).unwrap(), ExitCode::SUCCESS);
+        let output = String::from_utf8(output).unwrap();
+        let rows: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("  1  Сэмплов в оценке 1× на полный оборот"))
+            .collect();
+        assert_eq!(rows, [format!(" · минимум {min} · максимум {max}")], "{output}");
     }
 
     #[test]

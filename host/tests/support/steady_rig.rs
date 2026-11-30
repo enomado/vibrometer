@@ -164,6 +164,36 @@ pub(super) fn recording_with_partial_window_edges() -> Recording {
     rec
 }
 
+pub(super) fn recording_with_revolution_sample_count_range() -> Recording {
+    let mut rec = recording_with_partial_window_edges();
+    rec.capture = None;
+    rec.selection = Some(PARTIAL_WINDOW_CASES[0].0.clone());
+    // Переносим первый сэмпл пятого оборота перед его меткой.
+    rec.samples[160].tick -= 1;
+    rec.samples.drain(200..202);
+    // Прореживаем неполные края окна сильнее любого полного оборота.
+    rec.samples.drain(410..414);
+    rec.samples.drain(55..59);
+    rec
+}
+
+pub(super) fn complete_revolution_sample_counts(rec: &Recording) -> Vec<usize> {
+    let window = rec.selection.as_ref().unwrap();
+    let origin = rec.samples[0].tick;
+    let from = origin + (window.t_from * SYSTIMER_HZ).round() as u64;
+    let to = origin + (window.t_to * SYSTIMER_HZ).round() as u64;
+    rec.kp_ticks
+        .array_windows::<2>()
+        .filter(|&&[start, end]| start >= from && end <= to)
+        .map(|&[start, end]| {
+            rec.samples
+                .iter()
+                .filter(|sample| (start..end).contains(&sample.tick))
+                .count()
+        })
+        .collect()
+}
+
 #[allow(dead_code)] // Сценарий для CLI и графика.
 pub(super) fn recording_with_run_amplitude_extrema() -> Recording {
     let mut rec = recording_with_partial_window_edges();

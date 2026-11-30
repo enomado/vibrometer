@@ -284,8 +284,8 @@ pub(super) struct MountingPositions {
 }
 
 impl MountingPositions {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.enabled, "Привязать подстановку к позициям установки");
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, label: &str) {
+        ui.checkbox(&mut self.enabled, label);
         if self.enabled {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Число позиций");

@@ -1188,7 +1188,9 @@ impl Report {
             trial,
             balance,
         } = &self.calibration;
-        preview.positions.show(ui);
+        preview
+            .positions
+            .show(ui, "Привязать подстановку к позициям установки");
         let load = &mut preview.load;
         if let Some(recommended) = recommended_load(balance.correction) {
             match preview.positions.place(recommended) {
@@ -4125,6 +4127,39 @@ mod tests {
         check(&ui.frame(Vec::new()), partial_label, partial_duration);
         ui.click("Назначить", 0);
         check(&ui.frame(Vec::new()), exact_label, exact_duration);
+    }
+
+    #[test]
+    fn run_revolution_sample_count_range_in_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = steady_rig::recording_with_revolution_sample_count_range();
+        let path = dir.path().join(&rec.filename);
+        write_parquet(&path, &rec);
+        let rec = load_recording(&path, None);
+        let window = rec.selection.clone();
+        let counts = steady_rig::complete_revolution_sample_counts(&rec);
+        assert_eq!(counts, [40, 41, 39, 38, 40, 40, 40, 40]);
+        let mut shared = Shared::new();
+        shared.recordings.push(rec);
+        let mut ui = Harness::new(dir.path(), Arc::new(Mutex::new(shared)));
+        ui.view_run(0, window);
+        let output = ui.click("Обороты в оценке 1× · CH0 · 8", 0);
+        let estimate = ui.app.run_estimate.as_ref().unwrap();
+        let (_, revolutions) = estimate.result.as_ref().unwrap();
+        assert!(
+            revolutions
+                .iter()
+                .map(|rev| rev.iq_sample_count.as_usize())
+                .eq(counts)
+        );
+        let rows: Vec<_> = text_shapes(&output)
+            .map(|shape| shape.galley.text())
+            .filter(|label| label.starts_with("Сэмплов в оценке 1× на полный оборот"))
+            .collect();
+        assert_eq!(
+            rows,
+            ["Сэмплов в оценке 1× на полный оборот · минимум 38 · максимум 41"]
+        );
     }
 
     #[test]
@@ -8532,6 +8567,9 @@ mod tests {
                 ui.view_run(i, selection);
                 ui.click("Назначить", i);
             }
+            let output = ui.frame(Vec::new());
+            let over = button_pos(&output, "Две плоскости", 0) + egui::vec2(200.0, 340.0);
+            ui.scroll_to(over, "Рассчитать");
             ui.scroll_down("Рассчитать");
             for (mass, angle) in [("3.5", "25"), ("2", "140")] {
                 ui.fill("Масса", mass);
@@ -8556,6 +8594,99 @@ mod tests {
             assert_preview_fields(&output, &[(4.0, 20.0), (2.5, 135.0)]);
             assert_eq!(ui.copy_balance_result(), draft_before);
         }
+    }
+
+    #[test]
+    fn correction_preview_mounting_angles_two_planes() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = TwoPlaneRig::new();
+        let mut ui = two_plane_panel(dir.path(), &rig, false, TWO_PLANE_SCATTER);
+        ui.screen_height = 1600.0;
+        let installed = [
+            Mass {
+                grams:     4.0,
+                angle_deg: 350.0,
+            },
+            Mass {
+                grams:     2.5,
+                angle_deg: 160.0,
+            },
+        ];
+        let control = rig.run(installed.map(Some), false, 36, TWO_PLANE_SCATTER[3]);
+        let control = &control[0];
+        let path = dir.path().join(&control.filename);
+        write_parquet(&path, control);
+        ui.app.shared.lock().unwrap().recordings[3] = load_recording(&path, None);
+        ui.view_run(3, control.selection.clone());
+        ui.click("Назначить", 3);
+        ui.click("Рассчитать", 0);
+        assert!(ui.app.balance.two_planes.status.is_none());
+        ui.scroll_down("Рассчитать");
+        let before = ui.copy_balance_result();
+
+        let check_preview = |output: &egui::FullOutput, loads: [Mass; 2], vectors: [(f64, f64); 2]| {
+            assert_preview_fields(output, &loads.map(|load| (load.grams, load.angle_deg)));
+            // Два возмущённых оборота из 12 полных. Разброс контроля не входит в прогноз.
+            let iq = TWO_PLANE_SCATTER.map(|row| row.map(|a| a * (2.0_f64 / 11.0).sqrt()));
+            let spreads = two_plane_spreads(loads, [iq[0], iq[1], iq[2], [0.0; 2]]);
+            for (i, ((amplitude, phase), spread)) in vectors.into_iter().zip(spreads).enumerate() {
+                let support = i + 1;
+                let prefix = format!("Прогноз 1× · опора {support} · ");
+                assert_shown_amplitudes(output, &prefix, &[amplitude]);
+                let row = text_shapes(output)
+                    .find_map(|shape| shape.galley.text().strip_prefix(&prefix))
+                    .unwrap();
+                assert_prediction_phase(row, phase, amplitude, spread);
+                assert_prediction_interval(
+                    output,
+                    &format!("Интервал амплитуды · опора {support} · "),
+                    amplitude,
+                    spread,
+                );
+            }
+        };
+
+        ui.click("Прогноз остатка 1×", 0);
+        ui.scroll("Прогноз остатка 1×", -230.0);
+        ui.click("Привязать подстановку к позициям · плоскость 1", 0);
+        ui.fill("Число", "4");
+        ui.fill("Первый угол", "-10");
+        let first_only = [
+            installed[0],
+            Mass {
+                angle_deg: 135.0,
+                ..installed[1]
+            },
+        ];
+        // Суммы откликов стенда от обеих плоскостей с учётом сдвига метки на 9°.
+        let first_vectors = [(310.58, 29.0), (113.88, -121.0)];
+        check_preview(&ui.click(PREFILL_PREVIEW_LABEL, 0), first_only, first_vectors);
+
+        ui.click("Привязать подстановку к позициям · плоскость 2", 0);
+        ui.fill("Число", "0");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert!(text_shapes(&output).any(|shape| {
+            shape.galley.text() == "Плоскость 2 · Введите целое число позиций больше нуля"
+        }));
+        check_preview(&output, first_only, first_vectors);
+        ui.fill("0", "6");
+        ui.fill("Первый угол", "40");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        check_preview(&output, installed, [(365.96, 41.5), (183.30, -171.1)]);
+        let preview = previewed_residuals(&output);
+        assert_eq!(ui.copy_balance_result(), before);
+
+        ui.click(TRANSFER_PREVIEW_LABEL, 0);
+        let after = ui.copy_balance_result();
+        for (plane, mass, angle) in [(1, "4.00", "350.0"), (2, "2.50", "160.0")] {
+            let line = format!("Установлено в плоскости {plane} · {mass} г @ {angle}°");
+            assert!(after.lines().any(|actual| actual == line), "{after}");
+        }
+        let expected: Vec<_> = after
+            .lines()
+            .filter_map(|line| line.strip_prefix("Ожидаемый 1× · "))
+            .collect();
+        assert_eq!(expected, preview);
     }
 
     #[test]

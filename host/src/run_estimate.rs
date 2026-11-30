@@ -364,6 +364,7 @@ pub struct RunRevolution {
     pub rpm:               Rpm,
     pub vector:            VibroVector,
     pub iq_distance:       IqDistance,
+    pub iq_sample_count:   SampleCount,
     pub saturated_samples: SampleCount,
 }
 
@@ -580,6 +581,17 @@ impl std::fmt::Display for RunHalfWindowSpeed {
 }
 
 impl RunRevolution {
+    pub fn sample_count_range_label(revolutions: &[Self]) -> Option<String> {
+        let mut counts = revolutions.iter().map(|rev| rev.iq_sample_count);
+        let first = counts.next()?;
+        let (min, max) = counts.fold((first, first), |(min, max), count| {
+            (min.min(count), max.max(count))
+        });
+        Some(format!(
+            "Сэмплов в оценке 1× на полный оборот · минимум {min} · максимум {max}"
+        ))
+    }
+
     /// Список оценки содержит смежные полные обороты в порядке времени.
     pub fn longest_saturated_sequence(revolutions: &[Self]) -> Option<RunSaturatedRevolutionSequence> {
         // max_by_key берёт последний из равных. Обратный обход сохраняет раннюю группу.
@@ -1153,6 +1165,7 @@ pub fn measure_recording_with_revolutions(
                         rpm: Rpm::new(p.rpm),
                         vector,
                         iq_distance: IqDistance((vector.to_complex() - mean).norm()),
+                        iq_sample_count: p.iq_sample_count,
                         saturated_samples: p.saturated_samples(channel),
                     }
                 })
