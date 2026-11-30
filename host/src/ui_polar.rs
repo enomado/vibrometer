@@ -1,6 +1,7 @@
 use eframe::egui;
 use vibro_analysis::math::complex::VibroVector;
 use vibro_receiver::balancing::ResidualPrediction;
+use vibro_receiver::balancing::uncertainty::AdjacentControlComparison;
 use vibro_receiver::run_estimate::RunMeasurement;
 
 use crate::format::format_compact_value;
@@ -142,6 +143,7 @@ pub(crate) fn draw_balance_polar<'a>(
     ui: &mut egui::Ui,
     calibration: &[(&str, &'a RunMeasurement)],
     control: Option<ControlVectors<'a>>,
+    previous: Option<&RunMeasurement>,
     all_controls: impl Iterator<Item = ControlVectors<'a>>,
 ) {
     let calibration_colors = [
@@ -153,6 +155,9 @@ pub(crate) fn draw_balance_polar<'a>(
     let expected_color = egui::Color32::from_rgb(90, 215, 215);
     let measured = control.map(|control| control.measured);
     let expected = control.and_then(|control| control.expected);
+    let change = previous
+        .zip(measured)
+        .filter(|(before, after)| AdjacentControlComparison::between(before, after).rpm_matches());
     // Масштаб учитывает края обоих дисков каждого пуска, включая невыбранные.
     let disk_extent = |run: &RunMeasurement| run.vector.amplitude + run.iq_std;
     let max_amp = calibration
@@ -218,6 +223,15 @@ pub(crate) fn draw_balance_polar<'a>(
                     balance_vector_label("Контрольный · прогноз", prediction.vector),
                 )
                 .on_hover_text("Контур прогноза · разброс IQ начального и пробных пусков.");
+            }
+            if let Some((before, after)) = change {
+                let from = endpoint(before.vector);
+                let to = endpoint(after.vector);
+                if from != to {
+                    let color = ui.visuals().strong_text_color();
+                    painter.arrow(from, to - from, egui::Stroke::new(2.0, color));
+                    ui.colored_label(color, "Изменение 1× · предыдущий → выбранный");
+                }
             }
         });
     });

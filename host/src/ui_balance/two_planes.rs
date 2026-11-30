@@ -691,6 +691,7 @@ impl Report {
         });
         ui.collapsing("Векторы пусков 1×", |ui| {
             let [initial, trial1, trial2] = CALIBRATION_LABELS;
+            let previous = history.previous_result();
             for (support, initial_run) in measurements.initial.iter().enumerate() {
                 ui.strong(format!("Опора {}", support + 1));
                 let calibration = [
@@ -706,7 +707,8 @@ impl Report {
                     .map(|(_, result)| result)
                     .or(draft)
                     .map(|result| result.vectors(support));
-                draw_balance_polar(ui, &calibration, control, controls);
+                let previous = previous.map(|result| &result.measured.runs[support]);
+                draw_balance_polar(ui, &calibration, control, previous, controls);
             }
         });
         history.show_amplitudes(ui, measurements.initial, |control| control.measured.runs);

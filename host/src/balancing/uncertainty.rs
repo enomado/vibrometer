@@ -247,7 +247,11 @@ impl AdjacentControlComparison {
         }
     }
 
-    /// При превышении допуска по оборотам интервалы 1× несопоставимы.
+    /// При превышении допуска по оборотам измерения 1× несопоставимы.
+    pub fn rpm_matches(&self) -> bool {
+        self.intervals.is_some()
+    }
+
     pub fn amplitude(&self) -> Option<&AmplitudeComparison> {
         self.intervals.as_ref().map(|(amplitude, _)| amplitude)
     }
@@ -257,7 +261,7 @@ impl AdjacentControlComparison {
     }
 
     pub fn rpm_report(&self) -> String {
-        let verdict = if self.intervals.is_some() {
+        let verdict = if self.rpm_matches() {
             "в допуске"
         } else {
             "превышен допуск"

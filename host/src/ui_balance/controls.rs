@@ -74,6 +74,11 @@ impl<R, L, T> History<R, L, T> {
         })
     }
 
+    pub(super) fn previous_result(&self) -> Option<&T> {
+        let previous = self.selected?.0.checked_sub(1)?;
+        Some(&self.entries[previous].1)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -229,10 +234,7 @@ impl<R, T, const N: usize> History<R, Installed<N>, T> {
         measure: impl Fn(&T) -> [RunMeasurement; N],
     ) -> Option<(ControlIndex, Option<[RunMeasurement; N]>, [RunMeasurement; N])> {
         let index = self.selected?;
-        let previous = index
-            .0
-            .checked_sub(1)
-            .map(|previous| measure(&self.entries[previous].1));
+        let previous = self.previous_result().map(&measure);
         Some((index, previous, measure(&self.entries[index.0].1)))
     }
 

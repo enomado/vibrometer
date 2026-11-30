@@ -1170,7 +1170,7 @@ impl Report {
                 .map(|(_, result)| result)
                 .or(draft)
                 .map(ControlResult::vectors);
-            draw_balance_polar(ui, &calibration, control, controls);
+            draw_balance_polar(ui, &calibration, control, None, controls);
         });
         history.show_amplitudes(ui, [initial], |control| [control.run]);
         transferred
@@ -7152,6 +7152,163 @@ mod tests {
         check(&ui.scroll_down("Векторы пусков 1×"), vectors[3], second_expected);
         ui.click("Контрольный пуск 1", 0);
         check(&ui.frame(Vec::new()), vectors[2], first_expected);
+    }
+
+    #[test]
+    fn adjacent_control_polar_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let acquisition = Acquisition::MoveSensor(Channel::Ch0);
+        let mut session = two_plane_rig::session_fixture(dir, acquisition);
+        for (number, half_speed) in [(40, [true, true]), (42, [true, false])] {
+            session.history.entries.push(Entry {
+                runs:      RunRefs {
+                    first:  write_adjacent_control(
+                        dir,
+                        number,
+                        [[380.0 + f64::from(number), 0.0]; 2],
+                        half_speed[0],
+                    ),
+                    second: Some(write_adjacent_control(
+                        dir,
+                        number + 1,
+                        [[300.0, 0.0]; 2],
+                        half_speed[1],
+                    )),
+                },
+                installed: [Vec::new(), Vec::new()],
+            });
+        }
+        fs::write(dir.join(LEGACY_TWO_PLANES), serde_json::to_vec(&session).unwrap()).unwrap();
+        let controls: Vec<_> = session
+            .history
+            .runs()
+            .map(|runs| {
+                runs.sources(acquisition)
+                    .map(|(run, channel)| run.measure_parquet(dir, channel).unwrap())
+            })
+            .collect();
+        let mut shared = Shared::new();
+        shared.recordings = session
+            .setup
+            .references()
+            .chain(session.history.runs().flat_map(RunRefs::refs))
+            .map(|run| load_recording(&dir.join(&run.filename), None))
+            .collect();
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(shared)));
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_legacy(LEGACY_TWO_PLANES);
+        assert!(
+            matches!(ui.app.balance.two_planes.status, Some(Ok(_))),
+            "{:?}",
+            ui.app.balance.two_planes.status
+        );
+        let stroke = egui::Stroke::new(2.0, ui.ctx.global_style().visuals.strong_text_color());
+        // Рисуем содержимое панели целиком, чтобы проверить обе шкалы и переключатели в одном кадре.
+        let mut frame = |events| {
+            let mut output = ui.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 4500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |egui_ui| {
+                    ui.app
+                        .balance
+                        .two_planes
+                        .ui(egui_ui, None, dir, &ui.app.shared, &mut None)
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let mut click = |text: &str| {
+            let pos = button_pos(&frame(Vec::new()), text, 0);
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            frame(Vec::new())
+        };
+        let check = |output: &egui::FullOutput, selected: usize, supports: &[usize]| {
+            let arrows: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| {
+                    match clipped.shape {
+                        egui::Shape::LineSegment {
+                            points,
+                            stroke: line_stroke,
+                        } if line_stroke == stroke => Some(points),
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert_eq!(arrows.len(), 3 * supports.len(), "пуск {}", selected + 1);
+            assert_eq!(
+                text_shapes(output)
+                    .filter(|shape| {
+                        shape.galley.text() == "Изменение 1× · предыдущий → выбранный"
+                    })
+                    .count(),
+                supports.len()
+            );
+            let rings: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| {
+                    match &clipped.shape {
+                        egui::Shape::Circle(circle)
+                            if circle.stroke == egui::Stroke::new(1.5, egui::Color32::from_gray(90)) =>
+                        {
+                            Some(circle)
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert_eq!(rings.len(), 2);
+            let scales: Vec<f64> = text_shapes(output)
+                .filter_map(|shape| shape.galley.text().strip_prefix("Шкала до "))
+                .map(|label| label.split_whitespace().next().unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(scales.len(), 2);
+            for (segments, &support) in arrows.chunks_exact(3).zip(supports) {
+                let ring = rings[support];
+                let [from, to] = segments[0];
+                let endpoint = |run: RunMeasurement| {
+                    let vector = run.vector;
+                    ring.center
+                        + egui::vec2(vector.phase.sin() as f32, -vector.phase.cos() as f32)
+                            * (ring.radius * (vector.amplitude / scales[support]) as f32)
+                };
+                assert!(from.distance(endpoint(controls[selected - 1][support])) < 0.01);
+                assert!(to.distance(endpoint(controls[selected][support])) < 0.01);
+                for [tip, base] in &segments[1..] {
+                    assert_eq!(*tip, to);
+                    assert!((*base - to).dot(to - from) < 0.0);
+                }
+            }
+        };
+        check(&click("Векторы пусков 1×"), 0, &[]);
+        for (selected, supports) in [(1, &[0, 1][..]), (2, &[][..]), (3, &[0][..])] {
+            check(
+                &click(&format!("Контрольный пуск {}", selected + 1)),
+                selected,
+                supports,
+            );
+        }
     }
 
     #[test]

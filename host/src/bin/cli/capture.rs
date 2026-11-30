@@ -53,11 +53,7 @@ pub(super) fn write_summary(out: &mut impl Write, rec: &Recording) -> io::Result
         }
     };
     for (period, intervals) in periods {
-        let label = if issue.is_some() {
-            period.label_with_keyphasor_count(&marks)
-        } else {
-            period.label_with_interval_stats(intervals, &marks, verified.as_ref().ok())
-        };
+        let label = period.label_with_interval_stats(intervals, &marks, verified.as_ref().ok());
         if let Some(details) = epoch_losses
             .as_ref()
             .and_then(|losses| period.journal_losses(losses))

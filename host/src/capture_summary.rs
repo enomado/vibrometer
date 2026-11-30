@@ -45,6 +45,7 @@ use crate::run_estimate::capture::{
     journal_spans,
     period_spans,
     sample_chunks_with_gaps,
+    sample_rate_from_intervals,
     sample_rate_from_ticks,
     samples_in_ticks,
     verified_capture_ranges_with_settings,
@@ -341,24 +342,6 @@ pub struct VerifiedRanges {
 impl VerifiedRanges {
     pub fn duration_label(&self) -> String {
         verified_duration_label(self.duration_ticks, self.recording_duration_ticks, "записи")
-    }
-
-    fn epoch_duration_label(&self, intervals: Option<SampleIntervalStats>) -> String {
-        let Some(SampleIntervalStats {
-            bounds: [from, to], ..
-        }) = intervals
-        else {
-            return verified_duration_label(0, 0, "эпохи");
-        };
-        // Границы по принятым сэмплам из нормализованного периода.
-        // Участки отсортированы и разделены разрывами, поэтому суммируем только пересечения.
-        let first = self.rows.partition_point(|row| *row.range.ticks.end() <= from);
-        let duration = self.rows[first..]
-            .iter()
-            .take_while(|row| *row.range.ticks.start() < to)
-            .map(|row| to.min(*row.range.ticks.end()) - from.max(*row.range.ticks.start()))
-            .sum();
-        verified_duration_label(duration, to - from, "эпохи")
     }
 
     pub fn sample_counts_label(&self) -> String {
@@ -743,24 +726,39 @@ impl Period<'_> {
         if let Some(conflict) = &self.settings_conflict {
             write!(label, " · {conflict}").unwrap();
         }
-        let duration = verified.map_or_else(
-            || format!("{VERIFIED_DURATION} неизвестна"),
-            |verified| verified.epoch_duration_label(intervals),
-        );
-        let counts = verified.map_or_else(
-            || UNKNOWN_VERIFIED_COUNTS.to_owned(),
+        let (duration, counts, rate) = verified.map_or_else(
+            || {
+                (
+                    format!("{VERIFIED_DURATION} неизвестна"),
+                    UNKNOWN_VERIFIED_COUNTS.to_owned(),
+                    None,
+                )
+            },
             |verified| {
-                let inside = self
-                    .verified_rows(verified)
+                let rows = self.verified_rows(verified);
+                let inside = rows.iter().map(|row| row.range.sample_count).sum::<usize>();
+                let duration_ticks = rows
                     .iter()
-                    .map(|row| row.range.sample_count)
+                    .map(|row| row.range.ticks.end() - row.range.ticks.start())
                     .sum();
-                verified_sample_counts_label(inside, self.sample_count - inside)
+                let epoch_ticks = intervals.map_or(0, |stats| stats.bounds[1] - stats.bounds[0]);
+                // В каждом участке на один интервал меньше, чем сэмплов.
+                (
+                    verified_duration_label(duration_ticks, epoch_ticks, "эпохи"),
+                    verified_sample_counts_label(inside, self.sample_count - inside),
+                    sample_rate_from_intervals(inside - rows.len(), duration_ticks),
+                )
             },
         );
+        let rate = rate.map_or_else(|| "неизвестна".to_owned(), |rate| format!("{rate} Гц"));
+        write!(
+            label,
+            " · {duration} · {counts} · фактическая частота по подтверждённым участкам {rate}"
+        )
+        .unwrap();
         match intervals {
-            Some(stats) => format!("{label} · {duration} · {counts} · {stats}"),
-            None => format!("{label} · {duration} · {counts} · интервалы между сэмплами не измерены"),
+            Some(stats) => format!("{label} · {stats}"),
+            None => format!("{label} · интервалы между сэмплами не измерены"),
         }
     }
 }

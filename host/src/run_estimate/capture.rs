@@ -597,8 +597,12 @@ impl VerifiedCaptureRange {
 
 /// Частота по числу интервалов между строго возрастающими тиками сэмплов.
 pub(crate) fn sample_rate_from_ticks(first: u64, last: u64, sample_count: usize) -> Option<Hertz> {
-    let elapsed_ticks = last - first;
-    (elapsed_ticks != 0).then(|| Hertz::new((sample_count - 1) as f64 * SYSTIMER_HZ / elapsed_ticks as f64))
+    sample_rate_from_intervals(sample_count.saturating_sub(1), last - first)
+}
+
+pub(crate) fn sample_rate_from_intervals(interval_count: usize, elapsed_ticks: u64) -> Option<Hertz> {
+    (elapsed_ticks != 0 && interval_count != 0)
+        .then(|| Hertz::new(interval_count as f64 * SYSTIMER_HZ / elapsed_ticks as f64))
 }
 
 /// Тики первого и последнего сэмплов каждого участка поиска стационарных окон.
