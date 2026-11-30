@@ -63,6 +63,7 @@ pub fn replay(dir: &Path, file: &SessionFile, mode: Mode) -> anyhow::Result<Stri
                 setup,
                 influence,
                 history,
+                ..
             } = file.read(dir, mode)?;
             check_distinct(setup.runs().chain(history.runs()))?;
             let measure = |run: &RunRef| run.measure_parquet(dir, setup.channel).map(|value| [value]);
@@ -83,6 +84,7 @@ pub fn replay(dir: &Path, file: &SessionFile, mode: Mode) -> anyhow::Result<Stri
                 setup,
                 influence,
                 history,
+                ..
             } = file.read(dir, mode)?;
             check_distinct(setup.references().chain(history.runs().flat_map(RunRefs::refs)))?;
             let recording = |run: &RunRef| run.recording_parquet(dir);

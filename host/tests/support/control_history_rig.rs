@@ -69,6 +69,7 @@ pub(super) fn write_relative_control_reduction(
     let session = OnePlaneSession {
         setup,
         influence: calibration.balance.influence.components(),
+        mounting: Default::default(),
         history: SavedHistory {
             entries:  vec![Entry {
                 runs:      write(12, control),
@@ -126,6 +127,7 @@ pub(super) fn write_two_plane_relative_control_reduction(
     TwoPlaneSession {
         setup,
         influence: calibration.balance.influence.components(),
+        mounting: Default::default(),
         history: SavedHistory {
             entries:  vec![Entry {
                 runs:      write(16, [[250.0, 60.0], [575.0, 100.0]]),
@@ -199,7 +201,8 @@ pub(super) fn one_plane_iq_response_session(dir: &Path) -> OnePlaneSession {
     OnePlaneSession {
         setup,
         influence: calibration.balance.influence.components(),
-        history:   SavedHistory {
+        mounting: Default::default(),
+        history: SavedHistory {
             entries:  [
                 (15, [660.0, 450.0], vec![at_zero], false),
                 (13, [103.0, 374.0], vec![at_ninety], false),
@@ -437,6 +440,7 @@ pub(super) fn write_one_plane_prediction_history(dir: &Path) -> OnePlaneSession 
     let session = OnePlaneSession {
         setup,
         influence: calibration.balance.influence.components(),
+        mounting: Default::default(),
         history: SavedHistory {
             // Полный пробный груз даёт прогноз с фазой 355°, половина гасит средний 1×.
             entries:  [

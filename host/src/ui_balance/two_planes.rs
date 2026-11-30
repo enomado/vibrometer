@@ -19,6 +19,7 @@ use vibro_receiver::balancing::session::{
     Installed,
     Load,
     Mode,
+    MountingSetup,
     RunRef,
     RunRefs,
     SessionFile,
@@ -36,13 +37,12 @@ use super::controls::{
     DraftControl,
     History,
     InstalledFields,
-    MassStep,
-    MountingPositions,
     PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
     TRANSFER_PREVIEW_STATUS,
     new_session,
     recommended_load,
+    show_mounting_setup,
     show_predicted_relative_reduction,
     show_prediction_preview,
     show_residual_comparison,
@@ -189,10 +189,9 @@ struct Report {
 
 #[derive(Default)]
 struct ResidualPreview {
-    open:      bool,
-    loads:     InstalledFields<2>,
-    positions: [MountingPositions; 2],
-    mass_step: [MassStep; 2],
+    open:     bool,
+    loads:    InstalledFields<2>,
+    mounting: [MountingSetup; 2],
 }
 
 #[derive(Default)]
@@ -287,6 +286,7 @@ impl Panel {
                 setup,
                 influence: report.calibration.balance.influence.components(),
                 history: self.history.snapshot(),
+                mounting: self.preview.mounting.clone(),
             },
         )
     }
@@ -296,6 +296,7 @@ impl Panel {
             setup,
             influence,
             history,
+            mounting,
         } = file.read(dir, Mode::TwoPlanes)?;
         let influence = InfluenceMatrix::from_components(influence)?;
         let runs = || setup.references().chain(history.runs().flat_map(RunRefs::refs));
@@ -321,7 +322,10 @@ impl Panel {
         self.calibration = setup.calibration.map(RunSlots::from);
         self.control = setup.control.map(RunSlots::from).unwrap_or_default();
         self.installed = InstalledFields::default();
-        self.preview = ResidualPreview::default();
+        self.preview = ResidualPreview {
+            mounting,
+            ..ResidualPreview::default()
+        };
         self.history = history;
         self.masses = setup.trials.map(|load| load.mass_g.as_f64().to_string());
         self.angles = setup.trials.map(|load| load.angle_deg.as_f64().to_string());
@@ -731,26 +735,23 @@ impl Report {
     ) -> Option<(Installed<2>, [TwoPlaneResidualPrediction; 2])> {
         let mut installed: Installed<2> = Default::default();
         let mut can_prefill = true;
-        for (i, (((positions, mass_step), correction), loads)) in preview
-            .positions
+        for (i, ((mounting, correction), loads)) in preview
+            .mounting
             .iter_mut()
-            .zip(&mut preview.mass_step)
             .zip(self.calibration.balance.correction)
             .zip(&mut installed)
             .enumerate()
         {
             ui.push_id(("mounting_positions", i), |ui| {
                 let plane = i + 1;
-                positions.show(
+                show_mounting_setup(
                     ui,
+                    mounting,
                     &format!("Привязать подстановку к позициям · плоскость {plane}"),
-                );
-                mass_step.show(
-                    ui,
                     &format!("Привязать подстановку к шагу массы · плоскость {plane}"),
                 );
                 if let Some(load) = recommended_load(correction) {
-                    match positions.place(load).and_then(|load| mass_step.snap(load)) {
+                    match mounting.place(load) {
                         Ok(load) => loads.extend(load),
                         Err(error) => {
                             can_prefill = false;

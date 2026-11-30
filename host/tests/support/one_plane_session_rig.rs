@@ -240,6 +240,7 @@ pub(super) fn write_fixture_with_second_load(dir: &Path, second_load: Option<Mas
     let session = OnePlaneSession {
         setup,
         influence: calibration.balance.influence.components(),
+        mounting: Default::default(),
         history: SavedHistory {
             entries:  vec![
                 Entry {

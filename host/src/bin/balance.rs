@@ -557,6 +557,7 @@ fn replay_one_plane(dir: &Path, name: &str, file: SessionFile, show_history: boo
         setup,
         influence,
         history,
+        ..
     } = file.read(dir, Mode::OnePlane)?;
     check_distinct(setup.runs().chain(history.runs()))?;
     let controls = replay_controls(&history, setup.control.as_ref(), show_history)?;
@@ -787,6 +788,7 @@ fn replay_two_plane(dir: &Path, name: &str, file: SessionFile, show_history: boo
         setup,
         influence,
         history,
+        ..
     } = file.read(dir, Mode::TwoPlanes)?;
     check_distinct(setup.references().chain(history.runs().flat_map(RunRefs::refs)))?;
     let controls = replay_controls(&history, setup.control.as_ref(), show_history)?;

@@ -22,6 +22,7 @@ use vibro_receiver::balancing::session::{
     Installed,
     Load,
     Mode,
+    MountingSetup,
     OnePlaneCalibration,
     OnePlaneSession,
     OnePlaneSetup,
@@ -62,13 +63,12 @@ use self::controls::{
     DraftControl,
     History,
     InstalledFields,
-    MassStep,
-    MountingPositions,
     PREFILL_PREVIEW_LABEL,
     TRANSFER_PREVIEW_LABEL,
     TRANSFER_PREVIEW_STATUS,
     new_session,
     recommended_load,
+    show_mounting_setup,
     show_predicted_relative_reduction,
     show_prediction_preview,
     show_residual_comparison,
@@ -358,19 +358,17 @@ impl From<&Load> for LoadFields {
 }
 
 struct ResidualPreview {
-    open:      bool,
-    load:      Option<LoadFields>,
-    positions: MountingPositions,
-    mass_step: MassStep,
+    open:     bool,
+    load:     Option<LoadFields>,
+    mounting: MountingSetup,
 }
 
 impl Default for ResidualPreview {
     fn default() -> Self {
         Self {
-            open:      false,
-            load:      Some(LoadFields::default()),
-            positions: MountingPositions::default(),
-            mass_step: MassStep::default(),
+            open:     false,
+            load:     Some(LoadFields::default()),
+            mounting: MountingSetup::default(),
         }
     }
 }
@@ -515,6 +513,7 @@ impl BalancePanel {
             setup,
             influence: report.calibration.balance.influence.components(),
             history: self.history.snapshot(),
+            mounting: self.preview.mounting.clone(),
         };
         self.sessions.write(&self.dir, Mode::OnePlane, name, &session)
     }
@@ -524,6 +523,7 @@ impl BalancePanel {
             setup,
             influence,
             history,
+            mounting,
         } = file.read(&self.dir, Mode::OnePlane)?;
         let influence = InfluenceCoefficient::from_components(influence)?;
         let runs = || setup.runs().chain(history.runs());
@@ -552,7 +552,10 @@ impl BalancePanel {
         self.with_trial.assign(Some(setup.with_trial));
         self.control.assign(setup.control);
         self.installed = InstalledFields::default();
-        self.preview = ResidualPreview::default();
+        self.preview = ResidualPreview {
+            mounting,
+            ..ResidualPreview::default()
+        };
         self.history = history;
         self.channel = setup.channel;
         self.mass = setup.trial.mass_g.as_f64().to_string();
@@ -1199,16 +1202,14 @@ impl Report {
             trial,
             balance,
         } = &self.calibration;
-        preview
-            .positions
-            .show(ui, "Привязать подстановку к позициям установки");
-        preview.mass_step.show(ui, "Привязать подстановку к шагу массы");
+        show_mounting_setup(
+            ui,
+            &mut preview.mounting,
+            "Привязать подстановку к позициям установки",
+            "Привязать подстановку к шагу массы",
+        );
         if let Some(recommended) = recommended_load(balance.correction) {
-            match preview
-                .positions
-                .place(recommended)
-                .and_then(|load| preview.mass_step.snap(load))
-            {
+            match preview.mounting.place(recommended) {
                 Ok(recommended) => {
                     if ui.button(PREFILL_PREVIEW_LABEL).clicked() {
                         preview.load = recommended.as_ref().map(LoadFields::from);
@@ -2522,6 +2523,7 @@ mod tests {
             },
             influence: influence.components(),
             history:   Default::default(),
+            mounting:  Default::default(),
         };
         fs::write(
             dir.join("balance-session--Ротор А.json"),
@@ -5289,6 +5291,24 @@ mod tests {
             .collect()
     }
 
+    fn preview_prediction_rows(output: &egui::FullOutput) -> Vec<String> {
+        text_shapes(output)
+            .map(|shape| shape.galley.text())
+            .filter(|text| text.starts_with("Прогноз 1× · ") || text.starts_with("Интервал амплитуды · "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn write_legacy_without_mounting(dir: &Path, file: &SessionFile, mode: Mode) {
+        let mut json: serde_json::Value = file.read(dir, mode).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("mounting").is_some());
+        fs::write(
+            dir.join(SessionFile::Legacy.filename(mode)),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .unwrap();
+    }
+
     fn assert_preview_fields(output: &egui::FullOutput, expected: &[(f64, f64)]) {
         let values = text_shapes(output)
             .filter_map(|shape| shape.galley.text().parse::<f64>().ok())
@@ -5495,6 +5515,47 @@ mod tests {
         let draft = ui.app.balance.report.as_ref().unwrap().control.as_ref().unwrap();
         assert!(draft.installed.as_ref().unwrap()[0].is_empty());
         assert!((draft.result.expected.unwrap().residual.vector.amplitude - 600.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn correction_preview_mounting_setup_one_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut ui = one_plane_preview_panel(dir, 24.0);
+        ui.click("Прогноз остатка 1×", 0);
+        ui.click("Привязать подстановку к позициям установки", 0);
+        ui.fill("Число", "4");
+        ui.fill("Первый угол", "-10,5");
+        ui.click("Привязать подстановку к шагу массы", 0);
+        ui.fill("Шаг массы", "1,5");
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        let before = preview_prediction_rows(&output);
+        assert_eq!(before.len(), 2);
+        assert_preview_fields(&output, &[(4.5, 349.5)]);
+        assert_shown_amplitudes(&output, "Прогноз 1× · ", &[343.08]);
+
+        let name = "Крепление ротора";
+        ui.name_session("Имя сеанса", name);
+        ui.click("Сохранить сеанс", 0);
+        let file = SessionFile::Named(SessionName::parse(name).unwrap());
+        write_legacy_without_mounting(dir, &file, Mode::OnePlane);
+
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(Shared::new())));
+        ui.click("Балансировка", 0);
+        ui.open_session(name);
+        ui.click("Рассчитать", 0);
+        ui.click("Прогноз остатка 1×", 0);
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_preview_fields(&output, &[(4.5, 349.5)]);
+        assert_eq!(preview_prediction_rows(&output), before);
+
+        ui.open_legacy(LEGACY_ONE_PLANE);
+        ui.click("Рассчитать", 0);
+        ui.click("Прогноз остатка 1×", 0);
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_eq!(ui.app.balance.preview.mounting, MountingSetup::default());
+        assert_preview_fields(&output, &[(4.0, 20.0)]);
+        assert_shown_amplitudes(&output, "Прогноз 1× · ", &[0.0]);
     }
 
     #[test]
@@ -6918,6 +6979,7 @@ mod tests {
             let mut session = TwoPlaneSession {
                 setup,
                 influence: calibration.balance.influence.components(),
+                mounting: Default::default(),
                 history: SavedHistory {
                     entries:  controls
                         .into_iter()
@@ -7479,6 +7541,7 @@ mod tests {
             },
             influence,
             history: Default::default(),
+            mounting: Default::default(),
         };
         let session_path = dir.join(LEGACY_ONE_PLANE);
         let json = serde_json::to_vec(&session).unwrap();
@@ -7798,6 +7861,7 @@ mod tests {
         let session = TwoPlaneSession {
             setup,
             influence: calibration.balance.influence.components(),
+            mounting: Default::default(),
             history: SavedHistory {
                 entries:  [
                     [vec![load(1.0)], vec![]],
@@ -8881,6 +8945,74 @@ mod tests {
             .filter_map(|line| line.strip_prefix("Ожидаемый 1× · "))
             .collect();
         assert_eq!(expected, preview);
+    }
+
+    #[test]
+    fn correction_preview_mounting_setup_two_planes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let rig = TwoPlaneRig::new();
+        let mut ui = two_plane_panel(dir, &rig, false, TWO_PLANE_SCATTER);
+        ui.screen_height = 1600.0;
+        ui.click("Прогноз остатка 1×", 0);
+        ui.scroll("Прогноз остатка 1×", -250.0);
+        ui.click("Привязать подстановку к позициям · плоскость 1", 0);
+        ui.fill("Число", "4");
+        ui.fill("Первый угол", "-10");
+        ui.click("Привязать подстановку к шагу массы · плоскость 1", 0);
+        ui.fill("Шаг массы", "1,5");
+        ui.click("Привязать подстановку к позициям · плоскость 2", 0);
+        ui.fill("Число", "6");
+        ui.fill("Первый угол", "40");
+        let second_mass_step = "Привязать подстановку к шагу массы · плоскость 2";
+        ui.click(second_mass_step, 0);
+        ui.fill("Шаг массы", "2");
+        ui.click(second_mass_step, 0);
+
+        let mixed = [(4.5, 350.0), (2.5, 160.0)];
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_preview_fields(&output, &mixed);
+        let before = preview_prediction_rows(&ui.scroll(PREFILL_PREVIEW_LABEL, -175.0));
+        assert_eq!(before.len(), 4);
+        let name = "Две плоскости ротора";
+        ui.scroll(PREFILL_PREVIEW_LABEL, 400.0);
+        ui.name_session("Имя сеанса", name);
+        ui.click("Сохранить сеанс", 0);
+        let file = SessionFile::Named(SessionName::parse(name).unwrap());
+        write_legacy_without_mounting(dir, &file, Mode::TwoPlanes);
+
+        let mut ui = Harness::new(dir, Arc::new(Mutex::new(Shared::new())));
+        ui.screen_height = 1600.0;
+        ui.click("Балансировка", 0);
+        ui.click("Две плоскости", 0);
+        ui.open_session(name);
+        ui.click("Рассчитать", 0);
+        ui.click("Прогноз остатка 1×", 0);
+        ui.scroll("Прогноз остатка 1×", -250.0);
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_preview_fields(&output, &mixed);
+        assert_eq!(
+            preview_prediction_rows(&ui.scroll(PREFILL_PREVIEW_LABEL, -175.0)),
+            before
+        );
+
+        // Во второй плоскости шаг сохранился даже при выключенной привязке.
+        ui.click(second_mass_step, 0);
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_preview_fields(&output, &[(4.5, 350.0), (2.0, 160.0)]);
+        assert_shown_amplitudes(&output, "Прогноз 1× · опора 1 · ", &[374.49]);
+        assert_shown_amplitudes(&output, "Прогноз 1× · опора 2 · ", &[211.95]);
+
+        ui.scroll(PREFILL_PREVIEW_LABEL, 400.0);
+        ui.open_legacy(LEGACY_TWO_PLANES);
+        ui.click("Рассчитать", 0);
+        ui.click("Прогноз остатка 1×", 0);
+        ui.scroll("Прогноз остатка 1×", -250.0);
+        let output = ui.click(PREFILL_PREVIEW_LABEL, 0);
+        assert_preview_fields(&output, &[(4.0, 20.0), (2.5, 135.0)]);
+        let output = ui.scroll(PREFILL_PREVIEW_LABEL, -175.0);
+        assert_shown_amplitudes(&output, "Прогноз 1× · опора 1 · ", &[0.0]);
+        assert_shown_amplitudes(&output, "Прогноз 1× · опора 2 · ", &[0.0]);
     }
 
     #[test]

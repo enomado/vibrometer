@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write as _;
+use std::num::NonZeroU32;
 use std::path::{
     Path,
     PathBuf,
@@ -372,6 +373,71 @@ pub struct OnePlaneSetup {
     pub trial:      Load,
 }
 
+/// Настройки подстановки для одной плоскости. Поля ввода хранятся текстом,
+/// чтобы восстановить их и при выключенной привязке или незавершённом вводе.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountingSetup {
+    pub positions_enabled: bool,
+    pub position_count:    String,
+    pub first_angle_deg:   String,
+    pub mass_step_enabled: bool,
+    pub mass_step_g:       String,
+}
+
+impl MountingSetup {
+    pub fn place(&self, mut load: Load) -> anyhow::Result<Option<Load>> {
+        if self.positions_enabled {
+            load.angle_deg = self.nearest_position(load.angle_deg)?;
+        }
+        if self.mass_step_enabled {
+            load.mass_g = self.nearest_mass(load.mass_g)?;
+        }
+        Ok((load.mass_g.as_f64() > 0.0).then_some(load))
+    }
+
+    fn nearest_position(&self, angle: AngleDeg) -> anyhow::Result<AngleDeg> {
+        let count: NonZeroU32 = self
+            .position_count
+            .trim()
+            .parse()
+            .context("Введите целое число позиций больше нуля")?;
+        let first: f64 = self
+            .first_angle_deg
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .context("Введите угол первой позиции в градусах")?;
+        ensure!(first.is_finite(), "Угол первой позиции должен быть конечным");
+
+        let first = first.rem_euclid(360.0);
+        let count = f64::from(count.get());
+        let step = 360.0 / count;
+        // За последней позицией снова идёт первая. При равном расстоянии берём следующую по углу.
+        let from_first = (angle.as_f64() - first).rem_euclid(360.0);
+        let position = (from_first / step).round() % count;
+        Ok(AngleDeg::new((first + position * step).rem_euclid(360.0)))
+    }
+
+    fn nearest_mass(&self, mass: MassGrams) -> anyhow::Result<MassGrams> {
+        let message = "Введите конечный шаг массы больше нуля";
+        let step: f64 = self
+            .mass_step_g
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .context(message)?;
+        ensure!(step.is_finite() && step > 0.0, "{message}");
+
+        let mass = mass.as_f64();
+        // Сравниваем расстояния до соседних кратных без деления на малый шаг.
+        let below = mass % step;
+        let above = step - below;
+        let snapped = if below < above { mass - below } else { mass + above };
+        ensure!(snapped.is_finite(), "Кратная масса груза должна быть конечной");
+        Ok(MassGrams::new(snapped))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct OnePlaneSession {
     pub setup:     OnePlaneSetup,
@@ -379,6 +445,8 @@ pub struct OnePlaneSession {
     pub influence: [f64; 2],
     #[serde(default, skip_serializing_if = "SavedHistory::is_empty")]
     pub history:   SavedHistory<RunRef, Installed<1>>,
+    #[serde(default)]
+    pub mounting:  MountingSetup,
 }
 
 pub struct OnePlaneCalibration {
@@ -518,6 +586,8 @@ pub struct TwoPlaneSession {
     pub influence: [[[f64; 2]; 2]; 2],
     #[serde(default, skip_serializing_if = "SavedHistory::is_empty")]
     pub history:   SavedHistory<RunRefs, Installed<2>>,
+    #[serde(default)]
+    pub mounting:  [MountingSetup; 2],
 }
 
 pub struct TwoPlaneCalibration {

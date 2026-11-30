@@ -108,6 +108,7 @@ pub(super) fn session_fixture(dir: &Path, acquisition: Acquisition) -> TwoPlaneS
     TwoPlaneSession {
         setup,
         influence: calibration.balance.influence.components(),
+        mounting: Default::default(),
         history: SavedHistory {
             entries:  vec![
                 Entry {

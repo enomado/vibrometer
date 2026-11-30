@@ -1,5 +1,3 @@
-use std::num::NonZeroU32;
-
 use anyhow::Context as _;
 use eframe::egui;
 use vibro_analysis::balance::influence::Correction;
@@ -23,6 +21,7 @@ use vibro_receiver::balancing::session::{
     Entry,
     Installed,
     Load,
+    MountingSetup,
     RunRef,
     SavedHistory,
 };
@@ -33,10 +32,6 @@ use vibro_receiver::balancing::uncertainty::{
 };
 use vibro_receiver::order_tracking::Channel;
 use vibro_receiver::run_estimate::RunMeasurement;
-use vibro_types::{
-    AngleDeg,
-    MassGrams,
-};
 
 use super::{
     LoadFields,
@@ -279,101 +274,41 @@ pub(super) fn recommended_load(correction: Correction) -> Option<Load> {
     })
 }
 
-#[derive(Default)]
-pub(super) struct MountingPositions {
-    enabled: bool,
-    count:   String,
-    first:   String,
-}
-
-impl MountingPositions {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, label: &str) {
-        ui.checkbox(&mut self.enabled, label);
-        if self.enabled {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Число позиций");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.count)
-                        .desired_width(65.0)
-                        .hint_text("Число"),
-                );
-                ui.label("Угол первой от метки");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.first)
-                        .desired_width(65.0)
-                        .hint_text("Первый угол"),
-                );
-                ui.label("°");
-            });
-        }
-    }
-
-    pub(super) fn place(&self, mut load: Load) -> anyhow::Result<Load> {
-        if !self.enabled {
-            return Ok(load);
-        }
-        let count: NonZeroU32 = self
-            .count
-            .trim()
-            .parse()
-            .context("Введите целое число позиций больше нуля")?;
-        let first: f64 = self
-            .first
-            .trim()
-            .replace(',', ".")
-            .parse()
-            .context("Введите угол первой позиции в градусах")?;
-        anyhow::ensure!(first.is_finite(), "Угол первой позиции должен быть конечным");
-
-        let first = first.rem_euclid(360.0);
-        let count = f64::from(count.get());
-        let step = 360.0 / count;
-        // За последней позицией снова идёт первая. При равном расстоянии берём следующую по углу.
-        let from_first = (load.angle_deg.as_f64() - first).rem_euclid(360.0);
-        let position = (from_first / step).round() % count;
-        load.angle_deg = AngleDeg::new((first + position * step).rem_euclid(360.0));
-        Ok(load)
-    }
-}
-
-#[derive(Default)]
-pub(super) struct MassStep {
-    enabled: bool,
-    grams:   String,
-}
-
-impl MassStep {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, label: &str) {
+pub(super) fn show_mounting_setup(
+    ui: &mut egui::Ui,
+    mounting: &mut MountingSetup,
+    positions_label: &str,
+    mass_step_label: &str,
+) {
+    ui.checkbox(&mut mounting.positions_enabled, positions_label);
+    if mounting.positions_enabled {
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.enabled, label);
-            if self.enabled {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.grams)
-                        .desired_width(65.0)
-                        .hint_text("Шаг массы"),
-                );
-                ui.label("г");
-            }
+            ui.label("Число позиций");
+            ui.add(
+                egui::TextEdit::singleline(&mut mounting.position_count)
+                    .desired_width(65.0)
+                    .hint_text("Число"),
+            );
+            ui.label("Угол первой от метки");
+            ui.add(
+                egui::TextEdit::singleline(&mut mounting.first_angle_deg)
+                    .desired_width(65.0)
+                    .hint_text("Первый угол"),
+            );
+            ui.label("°");
         });
     }
-
-    pub(super) fn snap(&self, mut load: Load) -> anyhow::Result<Option<Load>> {
-        if !self.enabled {
-            return Ok(Some(load));
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut mounting.mass_step_enabled, mass_step_label);
+        if mounting.mass_step_enabled {
+            ui.add(
+                egui::TextEdit::singleline(&mut mounting.mass_step_g)
+                    .desired_width(65.0)
+                    .hint_text("Шаг массы"),
+            );
+            ui.label("г");
         }
-        let message = "Введите конечный шаг массы больше нуля";
-        let step: f64 = self.grams.trim().replace(',', ".").parse().context(message)?;
-        anyhow::ensure!(step.is_finite() && step > 0.0, "{message}");
-
-        let mass = load.mass_g.as_f64();
-        // Сравниваем расстояния до соседних кратных без деления на малый шаг.
-        let below = mass % step;
-        let above = step - below;
-        let snapped = if below < above { mass - below } else { mass + above };
-        anyhow::ensure!(snapped.is_finite(), "Кратная масса груза должна быть конечной");
-        load.mass_g = MassGrams::new(snapped);
-        Ok((snapped > 0.0).then_some(load))
-    }
+    });
 }
 
 impl<const N: usize> Default for InstalledFields<N> {

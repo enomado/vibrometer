@@ -306,6 +306,7 @@ fn balance_run_actual_sample_rate_in_operator_report() {
         setup,
         influence: calibration.balance.influence.components(),
         history: Default::default(),
+        mounting: Default::default(),
     };
     session_rig::write_session(dir, &session);
 
@@ -648,12 +649,18 @@ fn balance_overlapping_run_windows_one_plane() {
     rec.selection = Some(setup.initial.window.clone());
     write_parquet(&dir.join(&rec.filename), &rec);
     let replay = |setup: &OnePlaneSetup, extra| {
-        let calibration = setup.calibrate(None, |run| run.measure_parquet(dir, setup.channel)).unwrap();
-        session_rig::write_session(dir, &OnePlaneSession {
-            setup: setup.clone(),
-            influence: calibration.balance.influence.components(),
-            history: Default::default(),
-        });
+        let calibration = setup
+            .calibrate(None, |run| run.measure_parquet(dir, setup.channel))
+            .unwrap();
+        session_rig::write_session(
+            dir,
+            &OnePlaneSession {
+                setup:     setup.clone(),
+                influence: calibration.balance.influence.components(),
+                history:   Default::default(),
+                mounting:  Default::default(),
+            },
+        );
         let mut args = vec!["replay-one-plane", session_rig::NAME];
         args.extend(extra);
         cli(dir, &args)
